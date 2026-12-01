@@ -4,7 +4,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import json
-from typing import Any, Dict, Optional
+import os
+from pathlib import Path
+import shutil
+from typing import Any, Dict, List, Optional
 
 
 _SENSITIVE_ENV_MARKERS = (
@@ -32,6 +35,38 @@ def redact_env_overrides(env: Dict[str, str]) -> Dict[str, str]:
         k: ("***redacted***" if is_sensitive_env_key(k) else v)
         for k, v in env.items()
     }
+
+
+def _candidate_binary_paths(name: str) -> List[Path]:
+    home = Path.home()
+    candidates: List[Path] = [
+        home / ".local" / "bin" / name,
+        home / ".claude" / "local" / name,
+        home / ".npm-global" / "bin" / name,
+        Path("/opt/homebrew/bin") / name,
+        Path("/usr/local/bin") / name,
+    ]
+    orca_runtime_dir = home / "Library" / "Application Support" / "orca" / "agent-runtimes" / name
+    if orca_runtime_dir.is_dir():
+        try:
+            versions = sorted(orca_runtime_dir.iterdir(), key=lambda p: p.name, reverse=True)
+        except OSError:
+            versions = []
+        for ver_dir in versions:
+            candidates.append(ver_dir / "bin" / name)
+    return candidates
+
+
+def resolve_binary(name: str) -> Optional[str]:
+    direct = shutil.which(name)
+    if direct:
+        return direct
+    if os.sep in name or (os.altsep and os.altsep in name):
+        return None
+    for candidate in _candidate_binary_paths(name):
+        if candidate.is_file() and os.access(str(candidate), os.X_OK):
+            return str(candidate)
+    return None
 
 
 class SessionStatus(str, Enum):

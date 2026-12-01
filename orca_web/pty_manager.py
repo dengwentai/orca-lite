@@ -26,6 +26,7 @@ from .models import (
     SessionStatus,
     ValidationError,
     redact_env_overrides,
+    resolve_binary,
     utc_now_iso,
 )
 from .websocket import WebSocketConnection
@@ -66,7 +67,7 @@ def detect_agents() -> List[DetectedAgent]:
     ]
     agents: List[DetectedAgent] = []
     for agent_id, label, command in specs:
-        found = shutil.which(command)
+        found = resolve_binary(command)
         agents.append(
             DetectedAgent(
                 id=agent_id,
@@ -107,8 +108,10 @@ def resolve_command(agent_type: str, command_override: Optional[str] = None) -> 
         else:
             raise ValidationError("Custom agent_type requires a command")
 
-    if shutil.which(argv[0]) is None:
+    resolved = resolve_binary(argv[0])
+    if resolved is None:
         raise ValidationError(f"Executable not found on PATH: {argv[0]}")
+    argv[0] = resolved
     return argv
 
 

@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import threading
@@ -26,6 +25,7 @@ from .models import (
     ValidationError,
     Worktree,
     redact_env_overrides,
+    resolve_binary,
     utc_now_iso,
 )
 from .store import Store
@@ -78,7 +78,7 @@ def probe_cli_capabilities(force_refresh: bool = False) -> Dict[str, Any]:
         ):
             return json.loads(json.dumps(_CAPABILITY_CACHE_VAL))
 
-    claude_bin = shutil.which("claude")
+    claude_bin = resolve_binary("claude")
     claude_info: Dict[str, Any] = {
         "available": False,
         "version": "",
@@ -92,7 +92,7 @@ def probe_cli_capabilities(force_refresh: bool = False) -> Dict[str, Any]:
             "stream_json": code == 0,
         }
 
-    codex_bin = shutil.which("codex")
+    codex_bin = resolve_binary("codex")
     codex_info: Dict[str, Any] = {
         "available": False,
         "version": "",
@@ -348,7 +348,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         return self._proc is not None and self._proc.poll() is None and not self._stop_event.is_set()
 
     def _build_argv(self) -> List[str]:
-        claude_bin = shutil.which("claude")
+        claude_bin = resolve_binary("claude")
         if not claude_bin:
             raise ValidationError("Executable not found on PATH: claude")
         rec = self._session.record
@@ -734,12 +734,15 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         is_error = bool(obj.get("is_error", False))
         result_text = obj.get("result")
         if is_error and isinstance(result_text, str) and result_text.strip():
-            self._session.append_message(
-                role="assistant",
-                kind="error",
-                content=result_text.strip(),
-                status="error",
-            )
+            err_clean = result_text.strip()
+            existing = self._session._store.list_chat_messages(self._session.record.id)
+            if not existing or existing[-1].content.strip() != err_clean:
+                self._session.append_message(
+                    role="assistant",
+                    kind="error",
+                    content=err_clean,
+                    status="error",
+                )
         duration_ms = obj.get("duration_ms")
         cost_usd = obj.get("total_cost_usd")
         if cost_usd is None:
@@ -905,7 +908,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
     def start(self) -> None:
         if self.is_alive():
             return
-        codex_bin = shutil.which("codex")
+        codex_bin = resolve_binary("codex")
         if not codex_bin:
             raise ValidationError("Executable not found on PATH: codex")
 
@@ -1317,13 +1320,15 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             is_error = t_status in ("failed", "error")
             err_obj = turn.get("error")
             if is_error and err_obj:
-                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                self._session.append_message(
-                    role="assistant",
-                    kind="error",
-                    content=str(err_msg),
-                    status="error",
-                )
+                err_msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj).strip()
+                existing = self._session._store.list_chat_messages(self._session.record.id)
+                if err_msg and (not existing or existing[-1].content.strip() != err_msg):
+                    self._session.append_message(
+                        role="assistant",
+                        kind="error",
+                        content=err_msg,
+                        status="error",
+                    )
             usage = turn.get("usage") if isinstance(turn.get("usage"), dict) else {}
             self._session.append_message(
                 role="system",
@@ -1342,6 +1347,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             return
 
         if method == "error":
+            if params.get("willRetry"):
+                return
             err_msg = (
                 params.get("message")
                 or (params.get("error", {}).get("message") if isinstance(params.get("error"), dict) else None)
@@ -1452,11 +1459,11 @@ class CodexExecAdapter(_BaseChatAdapter):
 
     def start(self) -> None:
         self._stop_event.clear()
-        if not shutil.which("codex"):
+        if not resolve_binary("codex"):
             raise ValidationError("Executable not found on PATH: codex")
 
     def _build_argv(self) -> List[str]:
-        codex_bin = shutil.which("codex")
+        codex_bin = resolve_binary("codex")
         if not codex_bin:
             raise ValidationError("Executable not found on PATH: codex")
         rec = self._session.record
@@ -2413,7 +2420,7 @@ class ChatManager:
             raise ValidationError(f"Chat mode only supports claude or codex, got: {agent_type}")
         if permission_mode not in _VALID_PERMISSION_MODES:
             raise ValidationError(f"Invalid permission_mode: {permission_mode}")
-        if check_binary and shutil.which(agent_type) is None:
+        if check_binary and resolve_binary(agent_type) is None:
             raise ValidationError(f"Executable not found on PATH: {agent_type}")
 
         clean_env = _validate_env_overrides(env_overrides)
