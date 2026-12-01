@@ -1,0 +1,415 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+from typing import Any, Dict, List, Optional
+import uuid
+
+from .models import DiffNote, NoteStatus, Repo, SessionRecord, Worktree, utc_now_iso
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS repos (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    default_branch TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worktrees (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    branch TEXT NOT NULL,
+    is_main INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    agent_type TEXT NOT NULL,
+    command TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    tmux_session TEXT,
+    env_overrides_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS diff_notes (
+    id TEXT PRIMARY KEY,
+    worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    line_number INTEGER NOT NULL,
+    side TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _row_to_repo(row: sqlite3.Row) -> Repo:
+    return Repo(
+        id=row["id"],
+        name=row["name"],
+        path=row["path"],
+        default_branch=row["default_branch"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_worktree(row: sqlite3.Row) -> Worktree:
+    return Worktree(
+        id=row["id"],
+        repo_id=row["repo_id"],
+        name=row["name"],
+        path=row["path"],
+        branch=row["branch"],
+        is_main=bool(row["is_main"]),
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+    return SessionRecord(
+        id=row["id"],
+        worktree_id=row["worktree_id"],
+        title=row["title"],
+        agent_type=row["agent_type"],
+        command=row["command"],
+        cwd=row["cwd"],
+        tmux_session=row["tmux_session"],
+        env_overrides_json=row["env_overrides_json"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_note(row: sqlite3.Row) -> DiffNote:
+    return DiffNote(
+        id=row["id"],
+        worktree_id=row["worktree_id"],
+        file_path=row["file_path"],
+        line_number=int(row["line_number"]),
+        side=row["side"],
+        body=row["body"],
+        status=row["status"],
+        created_at=row["created_at"],
+    )
+
+
+def _harden_db_permissions(resolved: Path) -> None:
+    parent = resolved.parent
+    protected_parents = {
+        Path("/"),
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    if parent not in protected_parents:
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    for candidate in (resolved, Path(f"{resolved}-wal"), Path(f"{resolved}-shm")):
+        if candidate.exists():
+            try:
+                os.chmod(candidate, 0o600)
+            except OSError:
+                pass
+
+
+class Store:
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        resolved_file: Optional[Path] = None
+        if db_path != ":memory:":
+            resolved_file = Path(db_path).expanduser().resolve()
+            resolved_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not resolved_file.exists():
+                fd = os.open(str(resolved_file), os.O_CREAT | os.O_RDWR, 0o600)
+                os.close(fd)
+            resolved_path = str(resolved_file)
+        else:
+            resolved_path = db_path
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(resolved_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+        if resolved_file is not None:
+            _harden_db_permissions(resolved_file)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def upsert_repo(self, name: str, path: str, default_branch: str) -> Repo:
+        with self._lock:
+            with self._conn:
+                existing = self._conn.execute(
+                    "SELECT * FROM repos WHERE path = ?", (path,)
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute(
+                        "UPDATE repos SET name = ?, default_branch = ? WHERE id = ?",
+                        (name, default_branch, existing["id"]),
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM repos WHERE id = ?", (existing["id"],)
+                    ).fetchone()
+                    return _row_to_repo(row)
+                repo = Repo(
+                    id=_new_id(),
+                    name=name,
+                    path=path,
+                    default_branch=default_branch,
+                    created_at=utc_now_iso(),
+                )
+                self._conn.execute(
+                    "INSERT INTO repos (id, name, path, default_branch, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (repo.id, repo.name, repo.path, repo.default_branch, repo.created_at),
+                )
+                return repo
+
+    def list_repos(self) -> List[Repo]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM repos ORDER BY created_at ASC"
+            ).fetchall()
+            return [_row_to_repo(r) for r in rows]
+
+    def get_repo(self, repo_id: str) -> Optional[Repo]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM repos WHERE id = ?", (repo_id,)
+            ).fetchone()
+            return _row_to_repo(row) if row is not None else None
+
+    def delete_repo(self, repo_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM repos WHERE id = ?", (repo_id,))
+            return cur.rowcount > 0
+
+    def sync_worktrees(self, repo_id: str, live_worktrees: List[Dict[str, Any]]) -> List[Worktree]:
+        with self._lock:
+            with self._conn:
+                existing_rows = self._conn.execute(
+                    "SELECT * FROM worktrees WHERE repo_id = ?", (repo_id,)
+                ).fetchall()
+                existing_by_path = {row["path"]: row for row in existing_rows}
+                live_paths = set()
+                for item in live_worktrees:
+                    wt_path = item["path"]
+                    live_paths.add(wt_path)
+                    is_main_int = 1 if item.get("is_main") else 0
+                    if wt_path in existing_by_path:
+                        wt_id = existing_by_path[wt_path]["id"]
+                        self._conn.execute(
+                            "UPDATE worktrees SET branch = ?, is_main = ? WHERE id = ?",
+                            (item["branch"], is_main_int, wt_id),
+                        )
+                    else:
+                        self._conn.execute(
+                            "INSERT INTO worktrees (id, repo_id, name, path, branch, is_main, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                _new_id(),
+                                repo_id,
+                                item["name"],
+                                wt_path,
+                                item["branch"],
+                                is_main_int,
+                                utc_now_iso(),
+                            ),
+                        )
+                for wt_path, row in existing_by_path.items():
+                    if wt_path not in live_paths:
+                        self._conn.execute("DELETE FROM worktrees WHERE id = ?", (row["id"],))
+            return self.list_worktrees(repo_id)
+
+    def create_worktree_record(
+        self, repo_id: str, name: str, path: str, branch: str, is_main: bool = False
+    ) -> Worktree:
+        with self._lock:
+            with self._conn:
+                existing = self._conn.execute(
+                    "SELECT * FROM worktrees WHERE path = ?", (path,)
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute(
+                        "UPDATE worktrees SET name = ?, branch = ?, is_main = ? WHERE id = ?",
+                        (name, branch, 1 if is_main else 0, existing["id"]),
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM worktrees WHERE id = ?", (existing["id"],)
+                    ).fetchone()
+                    return _row_to_worktree(row)
+                wt = Worktree(
+                    id=_new_id(),
+                    repo_id=repo_id,
+                    name=name,
+                    path=path,
+                    branch=branch,
+                    is_main=is_main,
+                    created_at=utc_now_iso(),
+                )
+                self._conn.execute(
+                    "INSERT INTO worktrees (id, repo_id, name, path, branch, is_main, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (wt.id, wt.repo_id, wt.name, wt.path, wt.branch, 1 if wt.is_main else 0, wt.created_at),
+                )
+                return wt
+
+    def list_worktrees(self, repo_id: Optional[str] = None) -> List[Worktree]:
+        with self._lock:
+            if repo_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM worktrees ORDER BY is_main DESC, created_at ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM worktrees WHERE repo_id = ? ORDER BY is_main DESC, created_at ASC",
+                    (repo_id,),
+                ).fetchall()
+            return [_row_to_worktree(r) for r in rows]
+
+    def get_worktree(self, wt_id: str) -> Optional[Worktree]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM worktrees WHERE id = ?", (wt_id,)
+            ).fetchone()
+            return _row_to_worktree(row) if row is not None else None
+
+    def delete_worktree(self, wt_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM worktrees WHERE id = ?", (wt_id,))
+            return cur.rowcount > 0
+
+    def create_session(self, record: SessionRecord) -> SessionRecord:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO sessions (id, worktree_id, title, agent_type, command, cwd, tmux_session, env_overrides_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        record.id,
+                        record.worktree_id,
+                        record.title,
+                        record.agent_type,
+                        record.command,
+                        record.cwd,
+                        record.tmux_session,
+                        record.env_overrides_json,
+                        record.created_at,
+                    ),
+                )
+            return record
+
+    def list_sessions(self, worktree_id: Optional[str] = None) -> List[SessionRecord]:
+        with self._lock:
+            if worktree_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM sessions ORDER BY created_at ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC",
+                    (worktree_id,),
+                ).fetchall()
+            return [_row_to_session(r) for r in rows]
+
+    def get_session(self, session_id: str) -> Optional[SessionRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            return _row_to_session(row) if row is not None else None
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            return cur.rowcount > 0
+
+    def list_notes(self, worktree_id: str) -> List[DiffNote]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM diff_notes WHERE worktree_id = ? ORDER BY created_at ASC",
+                (worktree_id,),
+            ).fetchall()
+            return [_row_to_note(r) for r in rows]
+
+    def get_note(self, note_id: str) -> Optional[DiffNote]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM diff_notes WHERE id = ?", (note_id,)
+            ).fetchone()
+            return _row_to_note(row) if row is not None else None
+
+    def create_note(
+        self, worktree_id: str, file_path: str, line_number: int, side: str, body: str
+    ) -> DiffNote:
+        note = DiffNote(
+            id=_new_id(),
+            worktree_id=worktree_id,
+            file_path=file_path,
+            line_number=line_number,
+            side=side,
+            body=body,
+            status=NoteStatus.OPEN.value,
+            created_at=utc_now_iso(),
+        )
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO diff_notes (id, worktree_id, file_path, line_number, side, body, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        note.id,
+                        note.worktree_id,
+                        note.file_path,
+                        note.line_number,
+                        note.side,
+                        note.body,
+                        note.status,
+                        note.created_at,
+                    ),
+                )
+        return note
+
+    def delete_note(self, note_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM diff_notes WHERE id = ?", (note_id,))
+            return cur.rowcount > 0
+
+    def mark_notes_sent(self, note_ids: List[str]) -> List[DiffNote]:
+        if not note_ids:
+            return []
+        placeholders = ",".join("?" for _ in note_ids)
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    f"UPDATE diff_notes SET status = ? WHERE id IN ({placeholders})",
+                    [NoteStatus.SENT.value, *note_ids],
+                )
+                rows = self._conn.execute(
+                    f"SELECT * FROM diff_notes WHERE id IN ({placeholders}) ORDER BY created_at ASC",
+                    note_ids,
+                ).fetchall()
+            return [_row_to_note(r) for r in rows]
