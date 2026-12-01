@@ -160,7 +160,7 @@ export const api = {
     });
   },
 
-  updateSession(sessionId, { title, permission_mode, model } = {}) {
+  updateSession(sessionId, { title, permission_mode, model, reasoning_effort } = {}) {
     const body = {};
     if (title !== undefined) {
       body.title = title;
@@ -170,6 +170,9 @@ export const api = {
     }
     if (model !== undefined) {
       body.model = model;
+    }
+    if (reasoning_effort !== undefined) {
+      body.reasoning_effort = reasoning_effort;
     }
     return request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: "PATCH",
@@ -230,10 +233,17 @@ export const api = {
     );
   },
 
-  handoffTerminal(sessionId) {
-    return request(`/api/sessions/${encodeURIComponent(sessionId)}/handoff-terminal`, {
+  steerChatMessage(sessionId, { text } = {}) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/steer`, {
       method: "POST",
-      body: {},
+      body: { text },
+    });
+  },
+
+  rewindChatSession(sessionId, { message_id } = {}) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+      method: "POST",
+      body: { message_id },
     });
   },
 

@@ -45,7 +45,6 @@ const state = {
   visibleIdsByWorktree: new Map(),
   renaming: null,
   importWorktreeId: null,
-  rawCliMenuOpen: false,
   layoutMode: "single",
   visibleGridKey: "",
   inspectorOpen: true,
@@ -99,8 +98,6 @@ const dom = {
   worktreeBreadcrumb: document.getElementById("worktree-breadcrumb"),
   agentLauncher: document.getElementById("agent-launcher"),
   launchCustomBtn: document.getElementById("launch-custom-btn"),
-  rawCliToggle: document.getElementById("raw-cli-toggle"),
-  rawCliMenu: document.getElementById("raw-cli-menu"),
   inspectorToggleBtn: document.getElementById("inspector-toggle-btn"),
   sessionTabs: document.getElementById("session-tabs"),
   quickSendToggle: document.getElementById("quick-send-toggle"),
@@ -175,9 +172,6 @@ const chatManager = new ChatManager({
   },
   onOpenFile(worktreeId, relPath, range) {
     openFileTab(worktreeId, relPath, range || {});
-  },
-  onHandoffTerminal(sessionId) {
-    handoffChatToTerminal(sessionId);
   },
   onToast(message, kind) {
     showToast(message, kind);
@@ -263,9 +257,6 @@ function renderAgentIcon(agentType, size = 12) {
   if (kind === "codex") {
     return `<svg class="agent-svg agent-codex" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"></circle><path d="M8 2.5a3 3 0 0 1 2.6 4.5L5.4 9a3 3 0 0 0 2.6 4.5"></path></svg>`;
   }
-  if (kind === "opencode") {
-    return `<svg class="agent-svg agent-opencode" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 4.5L2.2 8l3.3 3.5M10.5 4.5L13.8 8l-3.3 3.5M9 3.5L7 12.5"></path></svg>`;
-  }
   if (kind === "shell") {
     return `<svg class="agent-svg agent-shell" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
   }
@@ -307,6 +298,7 @@ function applyTheme(theme, { persist = true } = {}) {
     } catch {}
   }
   terminalManager.setTheme(next);
+  chatManager.setTheme(next);
   const nextLabel = next === "dark" ? "Switch to Light theme" : "Switch to Dark theme";
   dom.themeToggleBtn.title = nextLabel;
   dom.footerThemeBtn.title = nextLabel;
@@ -512,13 +504,7 @@ function focusItem(itemId) {
   }
 }
 
-function closeRawCliMenu() {
-  state.rawCliMenuOpen = false;
-  dom.rawCliMenu.classList.add("hidden");
-}
-
 function openModal(modalId) {
-  closeRawCliMenu();
   const el = document.getElementById(modalId);
   if (el) {
     el.classList.remove("hidden");
@@ -533,7 +519,6 @@ function closeModal(modalId) {
 }
 
 function closeAllModals() {
-  closeRawCliMenu();
   for (const id of [
     "add-repo-modal",
     "worktree-modal",
@@ -1809,27 +1794,6 @@ async function launchAgent(agentType, { mode = "", command = "", title = "" } = 
   }
 }
 
-async function handoffChatToTerminal(sessionId) {
-  try {
-    const res = await api.handoffTerminal(sessionId);
-    const created = res.session;
-    await refreshFleet();
-    if (created && created.id) {
-      state.activeSessionId = created.id;
-      state.activeItemId = created.id;
-      state.inspector.targetSessionId = created.id;
-      ensureItemVisible(created.id, { companionId: sessionId });
-      renderSidebarRepos();
-      renderSessionTabs();
-      renderTerminalStage();
-      focusItem(created.id);
-      showToast("Opened conversation in companion CLI Terminal", "success");
-    }
-  } catch (err) {
-    showToast(err.message, "error");
-  }
-}
-
 async function openImportCliModal(worktreeId, branchLabel = "") {
   if (!worktreeId) {
     return;
@@ -2259,25 +2223,9 @@ function bindGlobalEvents() {
     });
   });
 
-  dom.rawCliToggle.addEventListener("click", (event) => {
-    event.stopPropagation();
-    state.rawCliMenuOpen = !state.rawCliMenuOpen;
-    dom.rawCliMenu.classList.toggle("hidden", !state.rawCliMenuOpen);
-  });
-
-  dom.rawCliMenu.addEventListener("click", (event) => {
-    const item = event.target.closest("[data-raw-agent]");
-    if (!item) {
-      return;
-    }
-    closeRawCliMenu();
-    launchAgent(item.dataset.rawAgent, { mode: "terminal" });
-  });
-
   dom.agentLauncher.addEventListener("click", (event) => {
     const btn = event.target.closest("[data-agent]");
     if (btn) {
-      closeRawCliMenu();
       launchAgent(btn.dataset.agent, { mode: btn.dataset.mode || defaultModeForAgent(btn.dataset.agent) });
     }
   });
@@ -2762,9 +2710,6 @@ function bindGlobalEvents() {
   });
 
   document.addEventListener("click", (event) => {
-    if (state.rawCliMenuOpen && !event.target.closest(".raw-cli-dropdown")) {
-      closeRawCliMenu();
-    }
     const closeBtn = event.target.closest("[data-close-modal]");
     if (closeBtn) {
       closeModal(closeBtn.dataset.closeModal);

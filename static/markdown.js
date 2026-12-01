@@ -454,6 +454,9 @@ function parseLocalFileHref(href) {
     } catch {
       return null;
     }
+    if (raw.includes("\u0000")) {
+      return null;
+    }
   } else if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
     return null;
   }
@@ -475,24 +478,168 @@ function parseLocalFileHref(href) {
   }
 
   raw = raw.split("?")[0].split("#")[0].trim();
-  if (!raw || raw.includes("..")) {
+  if (!raw || raw.includes("..") || raw.includes("\u0000")) {
     return null;
   }
   return { path: raw, lineStart, lineEnd };
 }
 
-function renderInline(text) {
-  const codeSpans = [];
-  const withPlaceholders = String(text || "").replace(/`([^`\n]+)`/g, (_, code) => {
-    const token = `\u0000CODE${codeSpans.length}\u0000`;
-    codeSpans.push(`<code class="md-inline-code">${escapeHtml(code)}</code>`);
-    return token;
-  });
+function renderMathExpression(expr, displayMode) {
+  const clean = String(expr ?? "").trim();
+  if (!clean) {
+    return "";
+  }
+  const katexObj =
+    typeof globalThis !== "undefined" &&
+    globalThis.katex &&
+    typeof globalThis.katex.renderToString === "function"
+      ? globalThis.katex
+      : null;
+  if (katexObj) {
+    try {
+      const rendered = katexObj.renderToString(clean, {
+        displayMode: Boolean(displayMode),
+        throwOnError: false,
+      });
+      return displayMode
+        ? `<div class="md-math-block" data-testid="md-math-block">${rendered}</div>`
+        : `<span class="md-math-inline" data-testid="md-math-inline">${rendered}</span>`;
+    } catch {}
+  }
+  return displayMode
+    ? `<div class="md-math-block md-math-fallback" data-testid="md-math-block"><code>${escapeHtml(clean)}</code></div>`
+    : `<span class="md-math-inline md-math-fallback" data-testid="md-math-inline"><code>${escapeHtml(clean)}</code></span>`;
+}
 
-  let html = escapeHtml(withPlaceholders);
+function findUnescapedDelimiter(text, delimiter, fromIdx) {
+  let idx = fromIdx;
+  while (idx < text.length) {
+    const found = text.indexOf(delimiter, idx);
+    if (found === -1) {
+      return -1;
+    }
+    let backslashes = 0;
+    for (let k = found - 1; k >= fromIdx && text[k] === "\\"; k -= 1) {
+      backslashes += 1;
+    }
+    if (backslashes % 2 === 0) {
+      return found;
+    }
+    idx = found + delimiter.length;
+  }
+  return -1;
+}
+
+function extractInlineMath(text, stash) {
+  let out = "";
+  let i = 0;
+  const len = text.length;
+
+  while (i < len) {
+    const ch = text[i];
+
+    if (ch === "\\" && i + 1 < len && text[i + 1] === "$") {
+      out += "$";
+      i += 2;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < len && text[i + 1] === "[") {
+      const end = text.indexOf("\\]", i + 2);
+      if (end !== -1) {
+        const expr = text.slice(i + 2, end);
+        if (expr.trim() && !expr.includes("\u0000")) {
+          out += stash(renderMathExpression(expr, true));
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+
+    if (ch === "\\" && i + 1 < len && text[i + 1] === "(") {
+      const end = text.indexOf("\\)", i + 2);
+      if (end !== -1) {
+        const expr = text.slice(i + 2, end);
+        if (expr.trim() && !expr.includes("\u0000")) {
+          out += stash(renderMathExpression(expr, false));
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+
+    if (ch === "$" && i + 1 < len && text[i + 1] === "$") {
+      const end = findUnescapedDelimiter(text, "$$", i + 2);
+      if (end !== -1) {
+        const expr = text.slice(i + 2, end);
+        if (expr.trim() && !expr.includes("\u0000")) {
+          out += stash(renderMathExpression(expr, true));
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+
+    if (ch === "$" && i + 1 < len && text[i + 1] !== "$" && !/\s/.test(text[i + 1])) {
+      let j = i + 1;
+      let matchedEnd = -1;
+      while (j < len) {
+        if (text[j] === "\\" && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (text[j] === "\u0000" || text[j] === "\n") {
+          break;
+        }
+        if (text[j] === "$") {
+          const prevChar = text[j - 1];
+          const nextChar = j + 1 < len ? text[j + 1] : "";
+          if (!/\s/.test(prevChar) && !/\d/.test(nextChar)) {
+            matchedEnd = j;
+          }
+          break;
+        }
+        j += 1;
+      }
+      if (matchedEnd > i + 1) {
+        const expr = text.slice(i + 1, matchedEnd);
+        if (expr.trim()) {
+          out += stash(renderMathExpression(expr, false));
+          i = matchedEnd + 1;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function renderInline(text) {
+  const cleanText = String(text || "").replace(/\u0000/g, "");
+  const placeholders = [];
+  const stash = (fragment) => {
+    const token = `\u0000PH${placeholders.length}\u0000`;
+    placeholders.push(fragment);
+    return token;
+  };
+
+  const withCodePlaceholders = cleanText.replace(/`([^`\n]+)`/g, (_, code) =>
+    stash(`<code class="md-inline-code">${escapeHtml(code)}</code>`)
+  );
+
+  const withMathPlaceholders = extractInlineMath(withCodePlaceholders, stash);
+
+  let html = escapeHtml(withMathPlaceholders);
 
   html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
     const unescapedHref = href.replace(/&amp;/g, "&");
+    if (unescapedHref.includes("\u0000")) {
+      return label;
+    }
     if (isSafeExternalHref(unescapedHref)) {
       return `<a class="md-link" href="${escapeHtml(unescapedHref)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     }
@@ -511,13 +658,31 @@ function renderInline(text) {
   html = html.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
 
-  for (let i = 0; i < codeSpans.length; i += 1) {
-    html = html.replace(`\u0000CODE${i}\u0000`, codeSpans[i]);
-  }
+  html = html.replace(/\u0000PH(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)] ?? "");
   return html;
 }
 
+function renderMermaidBlock(code) {
+  const escapedSource = escapeHtml(code);
+  return `
+    <div class="md-mermaid-block" data-testid="md-mermaid-block" data-mermaid-source="${escapedSource}">
+      <div class="md-code-header md-mermaid-header">
+        <span class="md-code-lang">mermaid</span>
+        <div class="md-mermaid-actions">
+          <button type="button" class="md-copy-btn" data-action="toggle-mermaid-source" data-testid="mermaid-source-toggle">Source</button>
+          <button type="button" class="md-copy-btn" data-action="copy-code">Copy</button>
+        </div>
+      </div>
+      <div class="md-mermaid-canvas" data-role="mermaid-canvas"></div>
+      <pre class="md-pre md-mermaid-source hidden" data-role="mermaid-source"><code>${escapedSource}</code></pre>
+    </div>
+  `;
+}
+
 function renderCodeBlock(code, lang) {
+  if (String(lang || "").trim().toLowerCase() === "mermaid") {
+    return renderMermaidBlock(code);
+  }
   const normalized = normalizeLanguage(lang);
   const displayLang = lang ? escapeHtml(lang) : "text";
   const highlighted = highlightCode(code, normalized);
@@ -543,6 +708,76 @@ function isTableSeparator(line) {
     return false;
   }
   return /^\|?[\s:-]+(?:\|[\s:-]+)+\|?$/.test(trimmed);
+}
+
+function matchDisplayMathBlock(lines, startIdx) {
+  const trimmed = lines[startIdx].trim();
+
+  if (trimmed.startsWith("$$")) {
+    if (trimmed.length > 4 && findUnescapedDelimiter(trimmed, "$$", 2) === trimmed.length - 2) {
+      return {
+        expr: trimmed.slice(2, -2),
+        nextIdx: startIdx + 1,
+      };
+    }
+    if (trimmed === "$$" || findUnescapedDelimiter(trimmed, "$$", 2) === -1) {
+      for (let j = startIdx + 1; j < lines.length; j += 1) {
+        const endTrim = lines[j].trim();
+        if (endTrim.endsWith("$$") && !endTrim.endsWith("\\$$")) {
+          const parts = [];
+          const first = trimmed.slice(2);
+          if (first) {
+            parts.push(first);
+          }
+          for (let k = startIdx + 1; k < j; k += 1) {
+            parts.push(lines[k]);
+          }
+          const last = endTrim.slice(0, -2);
+          if (last) {
+            parts.push(last);
+          }
+          return {
+            expr: parts.join("\n"),
+            nextIdx: j + 1,
+          };
+        }
+      }
+    }
+  }
+
+  if (trimmed.startsWith("\\[")) {
+    if (trimmed.length > 4 && trimmed.indexOf("\\]", 2) === trimmed.length - 2) {
+      return {
+        expr: trimmed.slice(2, -2),
+        nextIdx: startIdx + 1,
+      };
+    }
+    if (!trimmed.slice(2).includes("\\]")) {
+      for (let j = startIdx + 1; j < lines.length; j += 1) {
+        const endTrim = lines[j].trim();
+        if (endTrim.endsWith("\\]")) {
+          const parts = [];
+          const first = trimmed.slice(2);
+          if (first) {
+            parts.push(first);
+          }
+          for (let k = startIdx + 1; k < j; k += 1) {
+            parts.push(lines[k]);
+          }
+          const last = endTrim.slice(0, -2);
+          if (last) {
+            parts.push(last);
+          }
+          return {
+            expr: parts.join("\n"),
+            nextIdx: j + 1,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 export function renderMarkdown(markdownText) {
@@ -577,6 +812,13 @@ export function renderMarkdown(markdownText) {
         i += 1;
       }
       blocks.push(renderCodeBlock(codeLines.join("\n"), lang));
+      continue;
+    }
+
+    const mathBlock = matchDisplayMathBlock(lines, i);
+    if (mathBlock) {
+      blocks.push(renderMathExpression(mathBlock.expr, true));
+      i = mathBlock.nextIdx;
       continue;
     }
 
@@ -647,19 +889,20 @@ export function renderMarkdown(markdownText) {
     }
 
     const paraLines = [];
-    while (
+    do {
+      paraLines.push(lines[i]);
+      i += 1;
+    } while (
       i < lines.length &&
       lines[i].trim() !== "" &&
       !/^\s*```/.test(lines[i]) &&
+      !matchDisplayMathBlock(lines, i) &&
       !/^#{1,6}\s+/.test(lines[i]) &&
       !lines[i].trim().startsWith(">") &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
       !/^(?:-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim())
-    ) {
-      paraLines.push(lines[i]);
-      i += 1;
-    }
+    );
     blocks.push(`<p class="md-p">${paraLines.map((l) => renderInline(l)).join("<br>")}</p>`);
   }
 

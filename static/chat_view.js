@@ -44,13 +44,52 @@ function saveCustomModel(agentType, model) {
 const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
 const STOP_SQUARE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"></rect></svg>`;
 const SHIELD_SVG = `<svg class="perm-shield-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8z"></path><path d="M8 5.5v3M8 10.6h.01"></path></svg>`;
-const TERMINAL_HANDOFF_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2"></rect><path d="M4.6 6.2L7 8.2 4.6 10.2M8.4 10.2h3"></path></svg>`;
 const CHEVRON_SVG = `<svg class="chat-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
 const FILE_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
 const EDIT_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
 const BASH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
 const SEARCH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"></circle><path d="M10.2 10.2L13.5 13.5"></path></svg>`;
 const SPINNER_SVG = `<svg class="chat-spinner-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg>`;
+
+const COMPOSER_IDLE_PLACEHOLDER = "Ask anything, @ to mention files, / for commands...";
+const COMPOSER_STEER_PLACEHOLDER = "Steer agent mid-turn (Enter to steer)...";
+const COMPOSER_APPROVAL_PLACEHOLDER = "Resolve the pending approval or click Stop first...";
+const APPROVAL_BLOCKED_TOAST = "Resolve the pending approval or click Stop first";
+
+const MERMAID_SVG_CACHE = new Map();
+const MERMAID_CACHE_MAX = 120;
+let mermaidRenderSeq = 0;
+let mermaidInitTheme = null;
+let mermaidRenderChain = Promise.resolve();
+
+function getDocumentTheme() {
+  return typeof document !== "undefined" && document.documentElement.dataset.theme === "light"
+    ? "light"
+    : "dark";
+}
+
+function setCachedMermaidSvg(key, svg) {
+  if (MERMAID_SVG_CACHE.has(key)) {
+    MERMAID_SVG_CACHE.delete(key);
+  }
+  MERMAID_SVG_CACHE.set(key, svg);
+  while (MERMAID_SVG_CACHE.size > MERMAID_CACHE_MAX) {
+    const oldestKey = MERMAID_SVG_CACHE.keys().next().value;
+    MERMAID_SVG_CACHE.delete(oldestKey);
+  }
+}
+
+function cleanupMermaidArtifacts(renderId) {
+  if (typeof document === "undefined") {
+    return;
+  }
+  for (const strayId of [renderId, `d${renderId}`]) {
+    const stray = document.getElementById(strayId);
+    if (stray && stray.parentElement === document.body) {
+      stray.remove();
+    }
+  }
+}
 
 function formatDurationSeconds(msOrSec, isMs = true) {
   const totalSec = Math.max(0, Math.round(isMs ? Number(msOrSec || 0) / 1000 : Number(msOrSec || 0)));
@@ -230,6 +269,8 @@ export class ChatPane {
     this.submittingApprovals = new Set();
     this.expandedIds = new Set();
     this.connectionState = "connecting";
+    this.theme = getDocumentTheme();
+    this.rewinding = false;
     this.disposed = false;
     this.reconnectAttempt = 0;
     this.consecutiveFailedOpens = 0;
@@ -268,7 +309,7 @@ export class ChatPane {
       }
     };
     document.addEventListener("mousedown", this.boundOutsideClick);
-    this.handoffBtn = this.hostEl.querySelector('[data-testid="handoff-terminal-btn"]');
+    this.steerBtn = this.hostEl.querySelector('[data-role="steer-btn"]');
     this.submitBtn = this.hostEl.querySelector('[data-role="submit-btn"]');
 
     this.syncComposerControls();
@@ -327,14 +368,12 @@ export class ChatPane {
               </div>
               <button
                 type="button"
-                class="chat-handoff-btn"
-                data-action="handoff-terminal"
-                data-testid="handoff-terminal-btn"
-                title="Open this conversation in a raw CLI terminal (--resume)"
-              >
-                ${TERMINAL_HANDOFF_SVG}
-                <span>Terminal</span>
-              </button>
+                class="chat-steer-btn hidden"
+                data-action="steer"
+                data-role="steer-btn"
+                data-testid="chat-steer-btn"
+                title="Steer agent mid-turn (Enter)"
+              >Steer</button>
               <button
                 type="button"
                 class="chat-submit-btn"
@@ -380,6 +419,14 @@ export class ChatPane {
     }
   }
 
+  isTurnActive() {
+    return this.session.status === "running" || this.session.status === "needs_input";
+  }
+
+  isBusy() {
+    return this.isTurnActive() || this.rewinding;
+  }
+
   syncComposerControls() {
     const mode = this.session.permission_mode || "default";
     if (this.permissionSelect && this.permissionSelect.value !== mode) {
@@ -398,26 +445,43 @@ export class ChatPane {
       const effort = String(this.session.reasoning_effort || "").trim();
       this.modelLabelEl.textContent = effort ? `${shortModel} · ${effort}` : shortModel;
     }
+    const isRunning = this.session.status === "running";
+    const isNeedsInput = this.session.status === "needs_input";
+    const isTurnActive = this.isTurnActive();
+    const isBusy = this.isBusy();
+    if (this.composerInput) {
+      this.composerInput.disabled = this.rewinding;
+      this.composerInput.placeholder = isRunning
+        ? COMPOSER_STEER_PLACEHOLDER
+        : isNeedsInput
+          ? COMPOSER_APPROVAL_PLACEHOLDER
+          : COMPOSER_IDLE_PLACEHOLDER;
+    }
     if (this.modelBtnEl) {
-      const isRunning = this.session.status === "running";
-      this.modelBtnEl.disabled = isRunning;
+      this.modelBtnEl.disabled = isBusy;
       const effortNote = this.session.reasoning_effort ? ` · effort: ${this.session.reasoning_effort}` : "";
-      this.modelBtnEl.title = isRunning
-        ? "Wait for current turn to finish or Stop to switch model"
-        : this.session.model
-          ? `Model: ${this.session.model}${effortNote} (click to configure)`
-          : `Using CLI default model${effortNote} (click to configure)`;
-      if (isRunning && this.modelMenuOpen) {
+      this.modelBtnEl.title = this.rewinding
+        ? "Rewinding conversation..."
+        : isTurnActive
+          ? "Wait for current turn to finish or Stop to switch model"
+          : this.session.model
+            ? `Model: ${this.session.model}${effortNote} (click to configure)`
+            : `Using CLI default model${effortNote} (click to configure)`;
+      if (isBusy && this.modelMenuOpen) {
         this.closeModelMenu();
       }
     }
+    if (this.steerBtn) {
+      this.steerBtn.classList.toggle("hidden", !isRunning);
+      this.steerBtn.disabled = this.rewinding;
+    }
     if (this.submitBtn) {
-      const isRunning = this.session.status === "running";
-      this.submitBtn.classList.toggle("is-stop", isRunning);
-      this.submitBtn.dataset.testid = isRunning ? "chat-stop-btn" : "chat-send-btn";
-      this.submitBtn.title = isRunning ? "Stop current turn" : "Send message (Enter)";
-      this.submitBtn.setAttribute("aria-label", isRunning ? "Stop current turn" : "Send message");
-      this.submitBtn.innerHTML = isRunning ? STOP_SQUARE_SVG : SEND_ARROW_SVG;
+      this.submitBtn.classList.toggle("is-stop", isTurnActive);
+      this.submitBtn.dataset.testid = isTurnActive ? "chat-stop-btn" : "chat-send-btn";
+      this.submitBtn.title = isTurnActive ? "Stop current turn" : "Send message (Enter)";
+      this.submitBtn.setAttribute("aria-label", isTurnActive ? "Stop current turn" : "Send message");
+      this.submitBtn.innerHTML = isTurnActive ? STOP_SQUARE_SVG : SEND_ARROW_SVG;
+      this.submitBtn.disabled = this.rewinding;
     }
   }
 
@@ -454,6 +518,18 @@ export class ChatPane {
   }
 
   async sendText(rawText) {
+    if (this.rewinding) {
+      return;
+    }
+    if (this.session.status === "needs_input") {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
+      }
+      return;
+    }
+    if (this.session.status === "running") {
+      return;
+    }
     const text = String(rawText ?? "").trim();
     if (!text) {
       return;
@@ -471,6 +547,77 @@ export class ChatPane {
       if (this.callbacks.onToast) {
         this.callbacks.onToast(err.message, "error");
       }
+    }
+  }
+
+  async steerText(rawText) {
+    if (this.rewinding || this.session.status !== "running") {
+      return;
+    }
+    const text = String(rawText ?? "").trim();
+    if (!text) {
+      return;
+    }
+    this.closeMentionMenu();
+    this.pinnedToBottom = true;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "steer", text }));
+      return;
+    }
+    try {
+      await api.steerChatMessage(this.sessionId, { text });
+    } catch (err) {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message, "error");
+      }
+    }
+  }
+
+  async rewindToMessage(messageId) {
+    if (!messageId || this.isBusy()) {
+      return;
+    }
+    const targetMsg = this.messages.find((m) => m.id === messageId);
+    if (targetMsg && targetMsg.metadata && (targetMsg.metadata.steered || targetMsg.metadata.is_steered || targetMsg.metadata.steer)) {
+      return;
+    }
+    this.rewinding = true;
+    this.syncComposerControls();
+    this.renderTimeline();
+    let rewoundText = null;
+    try {
+      const res = await api.rewindChatSession(this.sessionId, { message_id: messageId });
+      if (res.session) {
+        this.session = { ...this.session, ...res.session };
+        if (this.callbacks.onSessionUpdated) {
+          this.callbacks.onSessionUpdated(this.session);
+        }
+      }
+      if (Array.isArray(res.messages)) {
+        this.messages = res.messages.map((m) => ({ ...m }));
+      }
+      if (res.rewound_text !== undefined && res.rewound_text !== null) {
+        rewoundText = String(res.rewound_text);
+      }
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast("Rewound conversation — edit and resend", "info");
+      }
+    } catch (err) {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message, "error");
+      }
+    } finally {
+      this.rewinding = false;
+      this.syncComposerControls();
+      this.renderTimeline();
+    }
+    if (rewoundText !== null && this.composerInput) {
+      this.composerInput.value = rewoundText;
+      this.autoResizeInput();
+      this.composerInput.focus();
+      const end = this.composerInput.value.length;
+      this.composerInput.selectionStart = end;
+      this.composerInput.selectionEnd = end;
     }
   }
 
@@ -529,17 +676,48 @@ export class ChatPane {
     });
 
     this.timelineEl.addEventListener("click", (event) => {
+      const mermaidToggle = event.target.closest('[data-action="toggle-mermaid-source"]');
+      if (mermaidToggle) {
+        const block = mermaidToggle.closest(".md-mermaid-block");
+        if (block) {
+          const canvas = block.querySelector('[data-role="mermaid-canvas"]');
+          const sourceEl = block.querySelector('[data-role="mermaid-source"]');
+          if (canvas && sourceEl) {
+            const showingSource = !sourceEl.classList.contains("hidden");
+            sourceEl.classList.toggle("hidden", showingSource);
+            canvas.classList.toggle("hidden", !showingSource);
+            mermaidToggle.textContent = showingSource ? "Source" : "Diagram";
+          }
+        }
+        return;
+      }
+
       const copyBtn = event.target.closest('[data-action="copy-code"]');
       if (copyBtn) {
-        const block = copyBtn.closest(".md-code-block");
+        const block = copyBtn.closest(".md-code-block, .md-mermaid-block");
         const codeEl = block ? block.querySelector("code") : null;
-        if (codeEl) {
-          copyTextToClipboard(codeEl.textContent || "").then(() => {
+        const textToCopy =
+          block && block.dataset.mermaidSource !== undefined
+            ? block.dataset.mermaidSource
+            : codeEl
+              ? codeEl.textContent || ""
+              : null;
+        if (textToCopy !== null) {
+          copyTextToClipboard(textToCopy).then(() => {
             copyBtn.textContent = "Copied";
             window.setTimeout(() => {
               copyBtn.textContent = "Copy";
             }, 1400);
           });
+        }
+        return;
+      }
+
+      const rewindBtn = event.target.closest('[data-action="rewind-message"]');
+      if (rewindBtn) {
+        const msgId = rewindBtn.dataset.messageId;
+        if (msgId && !rewindBtn.disabled) {
+          this.rewindToMessage(msgId);
         }
         return;
       }
@@ -622,7 +800,13 @@ export class ChatPane {
 
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
-        if (this.session.status === "running") {
+        if (this.rewinding) {
+          return;
+        }
+        if (this.session.status === "needs_input") {
+          if (this.callbacks.onToast) {
+            this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
+          }
           return;
         }
         const value = this.composerInput.value.trim();
@@ -631,6 +815,10 @@ export class ChatPane {
         }
         this.composerInput.value = "";
         this.autoResizeInput();
+        if (this.session.status === "running") {
+          this.steerText(value);
+          return;
+        }
         this.sendText(value);
       }
     });
@@ -646,6 +834,9 @@ export class ChatPane {
     this.hostEl.addEventListener("click", async (event) => {
       const triggerBtn = event.target.closest('[data-action="trigger-mention"]');
       if (triggerBtn) {
+        if (this.rewinding) {
+          return;
+        }
         this.composerInput.focus();
         const start = this.composerInput.selectionStart ?? this.composerInput.value.length;
         const before = this.composerInput.value.slice(0, start);
@@ -703,17 +894,37 @@ export class ChatPane {
         this.closeModelMenu();
       }
 
-      const handoff = event.target.closest('[data-action="handoff-terminal"]');
-      if (handoff) {
-        if (this.callbacks.onHandoffTerminal) {
-          this.callbacks.onHandoffTerminal(this.sessionId);
+      const steerBtn = event.target.closest('[data-action="steer"]');
+      if (steerBtn) {
+        if (this.rewinding) {
+          return;
         }
+        if (this.session.status === "needs_input") {
+          if (this.callbacks.onToast) {
+            this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
+          }
+          return;
+        }
+        if (this.session.status !== "running") {
+          return;
+        }
+        const value = this.composerInput.value.trim();
+        if (!value) {
+          this.composerInput.focus();
+          return;
+        }
+        this.composerInput.value = "";
+        this.autoResizeInput();
+        await this.steerText(value);
         return;
       }
 
       const submitBtn = event.target.closest('[data-role="submit-btn"]');
       if (submitBtn) {
-        if (this.session.status === "running") {
+        if (this.rewinding || submitBtn.disabled) {
+          return;
+        }
+        if (this.isTurnActive()) {
           await this.interruptTurn();
           return;
         }
@@ -1100,6 +1311,7 @@ export class ChatPane {
       const prose = el.querySelector('[data-role="prose"]');
       if (prose) {
         prose.innerHTML = renderMarkdown(msg.content || "");
+        this.renderMermaidBlocks(prose);
         return true;
       }
     }
@@ -1185,7 +1397,7 @@ export class ChatPane {
         <div class="chat-empty-state">
           <div class="chat-empty-title">${escapeHtml(this.session.title || agentName)}</div>
           <p class="chat-empty-desc">
-            Native ${escapeHtml(agentName)} structured chat. Ask a question, type <code>@</code> to reference worktree files, or switch to Terminal anytime.
+            Native ${escapeHtml(agentName)} structured chat. Ask a question or type <code>@</code> to reference worktree files.
           </p>
           ${runningHtml}
         </div>
@@ -1215,9 +1427,34 @@ export class ChatPane {
       }
 
       if (msg.role === "user" && msg.kind === "text") {
+        const meta = msg.metadata || {};
+        const isSteered = Boolean(meta.steered || meta.is_steered || meta.steer);
+        const rewindDisabled = this.isBusy();
+        const rewindTitle = this.isTurnActive()
+          ? "Stop the current turn before rewinding"
+          : this.rewinding
+            ? "Rewinding conversation..."
+            : "Rewind conversation to this message";
+        const actionsHtml = isSteered
+          ? ""
+          : `<div class="chat-user-actions">
+              <button
+                type="button"
+                class="chat-rewind-btn"
+                data-action="rewind-message"
+                data-message-id="${escapeHtml(msg.id)}"
+                data-testid="chat-rewind-btn"
+                title="${escapeHtml(rewindTitle)}"
+                ${rewindDisabled ? "disabled" : ""}
+              >↺ Rewind</button>
+            </div>`;
         parts.push(`
-          <div class="chat-msg chat-msg-user" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-user">
-            <div class="chat-user-bubble">${renderUserPrompt(msg.content || "")}</div>
+          <div class="chat-msg chat-msg-user${isSteered ? " is-steered" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-user">
+            ${actionsHtml}
+            <div class="chat-user-bubble">
+              ${isSteered ? `<span class="chat-steered-tag" data-testid="chat-steered-tag">Steered</span>` : ""}
+              <div class="chat-user-content">${renderUserPrompt(msg.content || "")}</div>
+            </div>
           </div>
         `);
         continue;
@@ -1388,10 +1625,124 @@ export class ChatPane {
     }
 
     this.timelineEl.innerHTML = `<div class="chat-timeline-inner">${parts.join("")}</div>`;
+    this.renderMermaidBlocks();
 
     if (shouldStick) {
       this.scrollToBottom();
     }
+  }
+
+  setTheme(themeName) {
+    this.theme = themeName === "light" ? "light" : "dark";
+    this.renderMermaidBlocks();
+  }
+
+  renderMermaidBlocks(rootEl = this.timelineEl) {
+    if (!rootEl || this.disposed) {
+      return;
+    }
+    const currentTheme = this.theme || getDocumentTheme();
+    const mermaidApi =
+      typeof window !== "undefined" &&
+      window.mermaid &&
+      typeof window.mermaid.render === "function"
+        ? window.mermaid
+        : null;
+    const blocks = rootEl.querySelectorAll(".md-mermaid-block");
+    if (blocks.length === 0) {
+      return;
+    }
+
+    const pending = [];
+    for (const block of blocks) {
+      if (block.dataset.mermaidTheme === currentTheme && block.dataset.mermaidRendered === "1") {
+        continue;
+      }
+      const source = block.dataset.mermaidSource || "";
+      const canvas = block.querySelector('[data-role="mermaid-canvas"]');
+      if (!canvas) {
+        continue;
+      }
+      if (!source.trim()) {
+        canvas.innerHTML = `<pre class="md-pre md-mermaid-fallback"><code></code></pre>`;
+        block.dataset.mermaidTheme = currentTheme;
+        block.dataset.mermaidRendered = "1";
+        continue;
+      }
+      const cacheKey = `${currentTheme}\0${source}`;
+      const cachedSvg = MERMAID_SVG_CACHE.get(cacheKey);
+      if (cachedSvg) {
+        canvas.innerHTML = cachedSvg;
+        block.dataset.mermaidTheme = currentTheme;
+        block.dataset.mermaidRendered = "1";
+        continue;
+      }
+      if (!mermaidApi) {
+        canvas.innerHTML = `<pre class="md-pre md-mermaid-fallback"><code>${escapeHtml(source)}</code></pre>`;
+        block.dataset.mermaidTheme = currentTheme;
+        block.dataset.mermaidRendered = "1";
+        continue;
+      }
+      pending.push({ block, canvas, source, cacheKey, currentTheme });
+    }
+
+    if (pending.length > 0) {
+      this.renderMermaidPending(mermaidApi, pending);
+    }
+  }
+
+  renderMermaidPending(mermaidApi, pending) {
+    mermaidRenderChain = mermaidRenderChain
+      .then(async () => {
+        for (const item of pending) {
+          if (this.disposed || !item.block.isConnected) {
+            continue;
+          }
+          const activeTheme = this.theme || getDocumentTheme();
+          if (activeTheme !== item.currentTheme) {
+            continue;
+          }
+          const cachedSvg = MERMAID_SVG_CACHE.get(item.cacheKey);
+          if (cachedSvg) {
+            item.canvas.innerHTML = cachedSvg;
+            item.block.dataset.mermaidTheme = item.currentTheme;
+            item.block.dataset.mermaidRendered = "1";
+            continue;
+          }
+          const mermaidTheme = item.currentTheme === "light" ? "default" : "dark";
+          if (mermaidInitTheme !== mermaidTheme && typeof mermaidApi.initialize === "function") {
+            mermaidApi.initialize({
+              startOnLoad: false,
+              securityLevel: "strict",
+              theme: mermaidTheme,
+            });
+            mermaidInitTheme = mermaidTheme;
+          }
+          const renderId = `orca-mmd-${++mermaidRenderSeq}`;
+          try {
+            const result = await mermaidApi.render(renderId, item.source);
+            const svg = typeof result === "string" ? result : result && result.svg;
+            if (!svg) {
+              throw new Error("Empty mermaid SVG");
+            }
+            setCachedMermaidSvg(item.cacheKey, svg);
+            if (!this.disposed && item.block.isConnected && (this.theme || getDocumentTheme()) === item.currentTheme) {
+              item.canvas.innerHTML = svg;
+              item.block.dataset.mermaidTheme = item.currentTheme;
+              item.block.dataset.mermaidRendered = "1";
+              if (this.pinnedToBottom) {
+                this.scrollToBottom();
+              }
+            }
+          } catch {
+            cleanupMermaidArtifacts(renderId);
+            if (!this.disposed && item.block.isConnected) {
+              item.canvas.innerHTML = `<pre class="md-pre md-mermaid-fallback"><code>${escapeHtml(item.source)}</code></pre>`;
+            }
+          }
+        }
+      })
+      .catch(() => {});
   }
 
   getModelEntries() {
@@ -1539,7 +1890,7 @@ export class ChatPane {
   }
 
   openModelMenu() {
-    if (!this.modelMenuEl || this.session.status === "running") {
+    if (!this.modelMenuEl || this.isBusy()) {
       return;
     }
     this.closeMentionMenu();
@@ -1556,6 +1907,10 @@ export class ChatPane {
   }
 
   async selectModel(nextModel) {
+    if (this.isBusy()) {
+      this.closeModelMenu();
+      return;
+    }
     const clean = String(nextModel || "").trim();
     const prevModel = this.session.model || "";
     if (clean === prevModel) {
@@ -1588,6 +1943,10 @@ export class ChatPane {
   }
 
   async selectReasoningEffort(nextEffort) {
+    if (this.isBusy()) {
+      this.closeModelMenu();
+      return;
+    }
     const clean = String(nextEffort || "").trim();
     const prevEffort = this.session.reasoning_effort || "";
     if (clean === prevEffort) {
@@ -1647,17 +2006,26 @@ export class ChatManager {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;
     this.panes = new Map();
+    this.theme = getDocumentTheme();
   }
 
   ensure(session) {
     let pane = this.panes.get(session.id);
     if (!pane) {
       pane = new ChatPane(session, this.callbacks);
+      pane.theme = this.theme;
       this.panes.set(session.id, pane);
     } else {
       pane.updateSession(session);
     }
     return pane;
+  }
+
+  setTheme(themeName) {
+    this.theme = themeName === "light" ? "light" : "dark";
+    for (const pane of this.panes.values()) {
+      pane.setTheme(this.theme);
+    }
   }
 
   mount(session, container) {

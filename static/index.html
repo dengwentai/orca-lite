@@ -16,6 +16,7 @@
     })();
   </script>
   <link rel="stylesheet" href="./vendor/xterm.css">
+  <link rel="stylesheet" href="./vendor/katex/katex.min.css">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -247,12 +248,6 @@
             </svg>
             <span>Codex</span>
           </button>
-          <button type="button" class="btn-launch" data-agent="opencode" data-mode="terminal" data-testid="launch-opencode-btn">
-            <svg class="agent-svg agent-opencode" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M5.5 4.5L2.2 8l3.3 3.5M10.5 4.5L13.8 8l-3.3 3.5M9 3.5L7 12.5"></path>
-            </svg>
-            <span>OpenCode</span>
-          </button>
           <button type="button" class="btn-launch" data-agent="shell" data-mode="terminal" data-testid="launch-shell-btn">
             <svg class="agent-svg agent-shell" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path>
@@ -262,19 +257,6 @@
           <button type="button" class="btn-launch btn-launch-custom" id="launch-custom-btn" data-testid="launch-custom-btn">
             <span>+ Custom</span>
           </button>
-          <div class="raw-cli-dropdown">
-            <button type="button" class="btn-launch btn-raw-cli" id="raw-cli-toggle" data-testid="raw-cli-btn" title="Launch raw CLI in PTY terminal">
-              <span>Raw CLI</span>
-              <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4.5 6.5L8 10l3.5-3.5"></path>
-              </svg>
-            </button>
-            <div id="raw-cli-menu" class="raw-cli-menu hidden" data-testid="raw-cli-menu">
-              <button type="button" class="raw-cli-item" data-raw-agent="claude" data-testid="raw-cli-claude-btn">Claude (Raw Terminal)</button>
-              <button type="button" class="raw-cli-item" data-raw-agent="codex" data-testid="raw-cli-codex-btn">Codex (Raw Terminal)</button>
-              <button type="button" class="raw-cli-item" data-raw-agent="shell" data-testid="raw-cli-shell-btn">Shell Terminal</button>
-            </div>
-          </div>
         </div>
 
         <button type="button" id="quick-send-toggle" class="btn-launch btn-direct-toggle" data-testid="quick-send-toggle" title="Toggle Direct PTY Input bar">
@@ -430,7 +412,6 @@
             <option value="">None (open worktree only)</option>
             <option value="claude">Claude Code (Native Chat)</option>
             <option value="codex">Codex (Native Chat)</option>
-            <option value="opencode">OpenCode (Terminal)</option>
             <option value="shell">Shell (Terminal)</option>
           </select>
         </div>
@@ -508,6 +489,8 @@
 
   <script src="./vendor/xterm.js"></script>
   <script src="./vendor/addon-fit.js"></script>
+  <script src="./vendor/katex/katex.min.js"></script>
+  <script src="./vendor/mermaid.min.js"></script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
