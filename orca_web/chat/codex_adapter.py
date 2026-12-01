@@ -1,0 +1,747 @@
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import threading
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+from ..models import (
+    ConflictError,
+    NotFoundError,
+    PendingApproval,
+    PermissionMode,
+    SessionStatus,
+    ValidationError,
+    resolve_binary,
+    utc_now_iso,
+)
+from .common import (
+    _AppServerRpcError,
+    _AppServerUnavailableError,
+    _BaseChatAdapter,
+    _build_tool_metadata,
+    _close_proc_pipes,
+    _drain_stderr_stream,
+    _extract_text_blocks,
+    _iter_json_stream,
+    _kill_process_group,
+    _new_id,
+    _spawn_pipe_process,
+    _stop_pipe_process,
+    _summarize_tool_call,
+)
+
+if TYPE_CHECKING:
+    from .session import ChatSession
+
+_DECISION_MAP = {
+    "allow": "accept",
+    "allow_session": "acceptForSession",
+    "deny": "decline",
+    "cancel": "cancel",
+}
+
+
+class CodexAppServerAdapter(_BaseChatAdapter):
+    def __init__(
+        self,
+        session: ChatSession,
+        env_overrides: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self._session = session
+        self._env_overrides = dict(env_overrides or {})
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._write_lock = threading.Lock()
+        self._rpc_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._next_rpc_id = 1
+        self._pending_rpc: Dict[Any, Tuple[threading.Event, Dict[str, Any]]] = {}
+        self._thread_id: str = session.record.provider_session_id
+        self._turn_id: Optional[str] = None
+        self._active_user_msg_id: Optional[str] = None
+        self._item_msgs: Dict[str, Dict[str, Any]] = {}
+        self._approval_rpc_ids: Dict[str, Any] = {}
+        self._reader_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._stderr_tail: List[str] = []
+        self._handshake_done = False
+
+    def is_alive(self) -> bool:
+        return (
+            self._handshake_done
+            and self._proc is not None
+            and self._proc.poll() is None
+            and not self._stop_event.is_set()
+        )
+
+    def _permission_policy(self) -> Tuple[str, str]:
+        mode = self._session.record.permission_mode
+        if mode == PermissionMode.FULL.value:
+            return "never", "danger-full-access"
+        if mode == PermissionMode.PLAN.value:
+            return "on-request", "read-only"
+        return "on-request", "workspace-write"
+
+    def _write_json(self, obj: Dict[str, Any]) -> None:
+        raw = json.dumps(obj, separators=(",", ":")) + "\n"
+        with self._write_lock:
+            proc = self._proc
+            if proc is None or proc.stdin is None or proc.poll() is not None:
+                raise _AppServerUnavailableError("codex app-server is not running")
+            try:
+                proc.stdin.write(raw)
+                proc.stdin.flush()
+            except OSError as exc:
+                raise _AppServerUnavailableError(f"Failed writing to codex app-server: {exc}") from exc
+
+    def _rpc_call(self, method: str, params: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
+        ev = threading.Event()
+        box: Dict[str, Any] = {}
+        with self._rpc_lock:
+            req_id = self._next_rpc_id
+            self._next_rpc_id += 1
+            self._pending_rpc[req_id] = (ev, box)
+        try:
+            self._write_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            if not ev.wait(timeout=timeout):
+                raise _AppServerUnavailableError(f"codex app-server RPC timeout for {method}")
+        finally:
+            with self._rpc_lock:
+                self._pending_rpc.pop(req_id, None)
+        if "closed" in box:
+            raise _AppServerUnavailableError(f"codex app-server exited during {method}")
+        if "error" in box:
+            err = box["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise _AppServerRpcError(f"codex app-server error in {method}: {msg}")
+        res = box.get("result")
+        return res if isinstance(res, dict) else {}
+
+    def start(self, allow_new_fallback: bool = True) -> None:
+        if self.is_alive():
+            return
+        codex_bin = resolve_binary("codex")
+        if not codex_bin:
+            raise ValidationError("Executable not found on PATH: codex")
+        self._stop_event.clear()
+        self._handshake_done = False
+        try:
+            self._proc = _spawn_pipe_process(
+                [codex_bin, "app-server"], self._session.record.cwd, self._env_overrides
+            )
+        except OSError as exc:
+            raise _AppServerUnavailableError(f"Failed launching codex app-server: {exc}") from exc
+
+        sid = self._session.record.id
+        self._reader_thread = threading.Thread(target=self._read_stdout, name=f"orca-codex-out-{sid}", daemon=True)
+        self._stderr_thread = threading.Thread(target=self._read_stderr, name=f"orca-codex-err-{sid}", daemon=True)
+        self._reader_thread.start()
+        self._stderr_thread.start()
+
+        try:
+            init_params = {
+                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": "0.2.0"},
+                "capabilities": {"experimentalApi": True},
+            }
+            self._rpc_call("initialize", init_params, timeout=6.0)
+            self._write_json({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+            rec = self._session.record
+            approval_policy, sandbox = self._permission_policy()
+            base_params: Dict[str, Any] = {"cwd": rec.cwd, "approvalPolicy": approval_policy, "sandbox": sandbox}
+            if rec.model:
+                base_params["model"] = rec.model
+
+            thread_res: Optional[Dict[str, Any]] = None
+            if rec.provider_session_id:
+                try:
+                    thread_res = self._rpc_call(
+                        "thread/resume", {"threadId": rec.provider_session_id, **base_params}, timeout=8.0
+                    )
+                except _AppServerUnavailableError:
+                    if not allow_new_fallback or self._proc is None or self._proc.poll() is not None:
+                        raise
+            if thread_res is None:
+                if not allow_new_fallback:
+                    raise _AppServerRpcError("Cannot resume Codex thread without provider_session_id")
+                thread_res = self._rpc_call("thread/start", base_params, timeout=8.0)
+
+            thread_obj = thread_res.get("thread") if isinstance(thread_res.get("thread"), dict) else {}
+            thread_id = str(
+                thread_obj.get("id") or thread_res.get("threadId") or thread_res.get("id") or rec.provider_session_id or ""
+            )
+            model = str(thread_obj.get("model") or thread_res.get("model") or "")
+            self._thread_id = thread_id
+            if thread_id or model:
+                self._session.update_provider_metadata(provider_session_id=thread_id or None, model=model or None)
+            self._handshake_done = True
+        except Exception:
+            self.stop()
+            raise
+
+    def _record_user_turn_id(self, turn_id: str) -> None:
+        if not turn_id:
+            return
+        with self._state_lock:
+            msg_id = self._active_user_msg_id
+        if not msg_id:
+            return
+        existing = self._session.store.get_chat_message(msg_id)
+        if existing is None or existing.metadata.get("turn_id") == turn_id:
+            return
+        meta = dict(existing.metadata)
+        meta["turn_id"] = turn_id
+        self._session.update_message(msg_id, metadata=meta)
+
+    def send_user_message(self, text: str, user_msg_id: Optional[str] = None) -> None:
+        if not self.is_alive():
+            self.start()
+        with self._state_lock:
+            self._active_user_msg_id = user_msg_id
+        approval_policy, sandbox = self._permission_policy()
+        params: Dict[str, Any] = {
+            "threadId": self._thread_id,
+            "input": [{"type": "text", "text": text}],
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox,
+        }
+        if self._session.record.model:
+            params["model"] = self._session.record.model
+        if self._session.record.reasoning_effort:
+            params["effort"] = self._session.record.reasoning_effort
+        try:
+            res = self._rpc_call("turn/start", params, timeout=10.0)
+        except _AppServerUnavailableError as exc:
+            raise ValidationError(str(exc)) from exc
+        turn_obj = res.get("turn") if isinstance(res.get("turn"), dict) else {}
+        turn_id = turn_obj.get("id") or res.get("turnId") or res.get("id")
+        if isinstance(turn_id, str) and turn_id:
+            with self._state_lock:
+                self._turn_id = turn_id
+            self._record_user_turn_id(turn_id)
+
+    def validate_steer(self) -> None:
+        if not self.is_alive():
+            raise ValidationError("codex app-server is not running")
+        with self._state_lock:
+            thread_id, active_turn_id = self._thread_id, self._turn_id
+        if not thread_id or not active_turn_id:
+            raise ConflictError("No active turn to steer")
+
+    def steer(self, text: str) -> None:
+        self.validate_steer()
+        with self._state_lock:
+            thread_id, active_turn_id = self._thread_id, self._turn_id
+        if not thread_id or not active_turn_id:
+            raise ConflictError("No active turn to steer")
+        params = {
+            "threadId": thread_id,
+            "expectedTurnId": active_turn_id,
+            "input": [{"type": "text", "text": text}],
+        }
+        try:
+            self._rpc_call("turn/steer", params, timeout=10.0)
+        except _AppServerUnavailableError as exc:
+            raise ValidationError(str(exc)) from exc
+
+    def rewind(self, anchor: Optional[str] = None) -> bool:
+        if not anchor:
+            return False
+        if not self.is_alive():
+            self.start(allow_new_fallback=False)
+        with self._state_lock:
+            thread_id = self._thread_id or self._session.record.provider_session_id
+        if not thread_id:
+            return False
+        self._rpc_call("thread/revert", {"threadId": thread_id, "beforeTurnId": anchor}, timeout=10.0)
+        with self._state_lock:
+            self._item_msgs.clear()
+            self._turn_id = None
+            self._active_user_msg_id = None
+        return True
+
+    def resolve_approval(self, request_id: str, decision: str, message: str = "") -> None:
+        with self._state_lock:
+            rpc_id = self._approval_rpc_ids.pop(request_id, None)
+        if rpc_id is None:
+            raise NotFoundError(f"Approval request not found: {request_id}")
+        mapped = _DECISION_MAP.get(decision, "decline")
+        try:
+            self._write_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"decision": mapped}})
+        except _AppServerUnavailableError as exc:
+            raise ValidationError(str(exc)) from exc
+
+    def interrupt(self) -> None:
+        with self._state_lock:
+            thread_id, turn_id = self._thread_id, self._turn_id
+        if not turn_id:
+            return
+        if thread_id and self.is_alive():
+            try:
+                self._rpc_call("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=3.0)
+                return
+            except _AppServerRpcError:
+                return
+            except _AppServerUnavailableError:
+                pass
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+            except OSError:
+                pass
+
+    def stop(self) -> Optional[int]:
+        self._stop_event.set()
+        self._handshake_done = False
+        self._wake_pending_rpcs()
+        proc = self._proc
+        if proc is None:
+            return None
+        code = _stop_pipe_process(proc, self._write_lock, self._reader_thread, self._stderr_thread)
+        self._proc = None
+        return code
+
+    def _wake_pending_rpcs(self) -> None:
+        with self._rpc_lock:
+            pending = list(self._pending_rpc.values())
+            self._pending_rpc.clear()
+        for ev, box in pending:
+            box["closed"] = True
+            ev.set()
+
+    def _read_stderr(self) -> None:
+        proc = self._proc
+        if proc is not None:
+            _drain_stderr_stream(proc.stderr, self._stderr_tail, self._state_lock)
+
+    def _ensure_item_message(
+        self,
+        item_id: str,
+        kind: str,
+        initial_content: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+        status: str = "streaming",
+    ) -> Dict[str, Any]:
+        with self._state_lock:
+            existing = self._item_msgs.get(item_id)
+            if existing is not None:
+                return existing
+        msg = self._session.append_message(
+            role="assistant", kind=kind, content=initial_content, metadata=metadata, status=status
+        )
+        entry = {"msg_id": msg.id, "kind": kind, "content": initial_content, "metadata": dict(metadata or {})}
+        with self._state_lock:
+            self._item_msgs[item_id] = entry
+        return entry
+
+    def _summarize_codex_item(self, item: Dict[str, Any]) -> Tuple[str, str, Dict[str, Any]]:
+        itype = str(item.get("type") or "")
+        cwd = self._session.record.cwd
+        if itype == "commandExecution":
+            cmd = item.get("command") or ""
+            summary = _summarize_tool_call("commandExecution", {"command": cmd})
+            extra: Dict[str, Any] = {}
+            if isinstance(item.get("aggregatedOutput"), str):
+                extra["output"] = item["aggregatedOutput"]
+            elif isinstance(item.get("output"), str):
+                extra["output"] = item["output"]
+            if "exitCode" in item:
+                extra["exit_code"] = item["exitCode"]
+            return "tool_use", summary, _build_tool_metadata("commandExecution", {"command": cmd}, cwd, summary, extra)
+        if itype == "fileChange":
+            changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+            summary = _summarize_tool_call("fileChange", {"changes": changes}, cwd=cwd)
+            extra = {"output": item["output"]} if isinstance(item.get("output"), str) else None
+            return "tool_use", summary, _build_tool_metadata("fileChange", {"changes": changes}, cwd, summary, extra)
+        if itype == "mcpToolCall":
+            tool_name = str(item.get("tool") or item.get("name") or "mcpToolCall")
+            args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+            summary = _summarize_tool_call(tool_name, args)
+            extra = {"server": item.get("server", "")}
+            if "result" in item:
+                res = item["result"]
+                extra["output"] = res if isinstance(res, str) else json.dumps(res, separators=(",", ":"))
+            return "tool_use", summary, _build_tool_metadata(tool_name, args, cwd, summary, extra)
+        if itype == "reasoning":
+            return "thinking", _extract_text_blocks(item.get("summary") or item.get("text") or item.get("content")), {}
+        return "text", _extract_text_blocks(item.get("text") or item.get("content")), {}
+
+    def _handle_notification(self, method: str, params: Dict[str, Any]) -> None:
+        if method == "turn/started":
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            tid = turn.get("id") or params.get("turnId")
+            if isinstance(tid, str) and tid:
+                with self._state_lock:
+                    self._turn_id = tid
+                self._record_user_turn_id(tid)
+            self._session.set_status(SessionStatus.RUNNING)
+            return
+
+        if method == "thread/name/updated":
+            name = params.get("name") or params.get("title")
+            if isinstance(name, str) and name.strip() and self._session.record.title_source != "user":
+                self._session.update_title(name.strip(), source="auto")
+            return
+
+        if method == "item/started":
+            item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if item.get("type") == "userMessage":
+                return
+            item_id = str(item.get("id") or params.get("itemId") or _new_id())
+            kind, content, meta = self._summarize_codex_item(item)
+            self._ensure_item_message(
+                item_id, kind, content, meta, status="running" if kind == "tool_use" else "streaming"
+            )
+            return
+
+        if method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+            is_reasoning = "reasoning" in method
+            default_id = "reasoning_default" if is_reasoning else "agent_default"
+            item_id = str(params.get("itemId") or params.get("id") or default_id)
+            delta = str(params.get("delta") or params.get("text") or "")
+            if not delta:
+                return
+            entry = self._ensure_item_message(
+                item_id, "thinking" if is_reasoning else "text", "", status="streaming"
+            )
+            entry["content"] += delta
+            self._session.emit_message_delta(entry["msg_id"], "content", delta, entry["content"])
+            return
+
+        if method in ("item/commandExecution/outputDelta", "item/fileChange/outputDelta"):
+            item_id = str(params.get("itemId") or params.get("id") or "")
+            delta = str(params.get("delta") or params.get("output") or "")
+            if not item_id or not delta:
+                return
+            is_cmd = "command" in method
+            entry = self._ensure_item_message(
+                item_id,
+                "tool_use",
+                "Run command" if is_cmd else "Edit files",
+                metadata={"tool_name": "commandExecution" if is_cmd else "fileChange"},
+                status="running",
+            )
+            entry["metadata"]["output"] = str(entry["metadata"].get("output") or "") + delta
+            self._session.update_message(entry["msg_id"], metadata=entry["metadata"], status="running")
+            return
+
+        if method == "item/completed":
+            item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if item.get("type") == "userMessage":
+                return
+            item_id = str(item.get("id") or params.get("itemId") or _new_id())
+            kind, content, meta = self._summarize_codex_item(item)
+            failed = item.get("status") == "failed" or (
+                isinstance(item.get("exitCode"), int) and item.get("exitCode") != 0
+            )
+            final_status = "error" if failed else "done"
+            with self._state_lock:
+                existing = self._item_msgs.pop(item_id, None)
+            if existing is not None:
+                merged_meta = {**existing["metadata"], **meta}
+                self._session.update_message(
+                    existing["msg_id"],
+                    content=content or existing["content"],
+                    metadata=merged_meta,
+                    status=final_status,
+                )
+            else:
+                self._session.append_message(
+                    role="assistant", kind=kind, content=content, metadata=meta, status=final_status
+                )
+            return
+
+        if method == "turn/completed":
+            with self._state_lock:
+                open_items = list(self._item_msgs.values())
+                self._item_msgs.clear()
+                self._turn_id = None
+                self._active_user_msg_id = None
+            for entry in open_items:
+                self._session.update_message(
+                    entry["msg_id"], content=entry["content"], metadata=entry["metadata"], status="done"
+                )
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else params
+            t_status = str(turn.get("status") or "completed")
+            is_error = t_status in ("failed", "error")
+            err_obj = turn.get("error")
+            if is_error and err_obj:
+                err_msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj).strip()
+                existing = self._session.store.list_chat_messages(self._session.record.id)
+                if err_msg and (not existing or existing[-1].content.strip() != err_msg):
+                    self._session.append_message(role="assistant", kind="error", content=err_msg, status="error")
+            usage = turn.get("usage") if isinstance(turn.get("usage"), dict) else {}
+            self._session.append_message(
+                role="system",
+                kind="turn_summary",
+                content="Turn failed" if is_error else "Turn completed",
+                metadata={"status": t_status, "usage": usage, "thread_id": self._thread_id, "is_error": is_error},
+                status="error" if is_error else "done",
+            )
+            self._session.clear_pending_approvals()
+            self._session.set_status(SessionStatus.IDLE)
+            return
+
+        if method == "error" and not params.get("willRetry"):
+            err_msg = (
+                params.get("message")
+                or (params.get("error", {}).get("message") if isinstance(params.get("error"), dict) else None)
+                or json.dumps(params, separators=(",", ":"))
+            )
+            self._session.append_message(role="assistant", kind="error", content=str(err_msg), status="error")
+
+    def _handle_server_request(self, rpc_id: Any, method: str, params: Dict[str, Any]) -> None:
+        req_id = f"rpc-{rpc_id}"
+        with self._state_lock:
+            self._approval_rpc_ids[req_id] = rpc_id
+        if "commandExecution" in method:
+            tool_name, title = "commandExecution", "Approve Command"
+            summary = _summarize_tool_call("commandExecution", params)
+        elif "fileChange" in method:
+            tool_name, title = "fileChange", "Approve File Change"
+            summary = _summarize_tool_call("fileChange", params)
+        else:
+            tool_name, title = method, f"Approve {method}"
+            summary = str(params.get("reason") or _summarize_tool_call(method, params))
+        self._session.register_approval(
+            PendingApproval(
+                request_id=req_id,
+                session_id=self._session.record.id,
+                tool_name=tool_name,
+                title=title,
+                summary=summary,
+                input=params,
+                status="pending",
+                created_at=utc_now_iso(),
+            )
+        )
+
+    def _read_stdout(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            for obj in _iter_json_stream(proc.stdout, self._stop_event):
+                has_id = "id" in obj and obj["id"] is not None
+                has_method = isinstance(obj.get("method"), str)
+                if has_id and not has_method:
+                    with self._rpc_lock:
+                        waiter = self._pending_rpc.get(obj["id"])
+                    if waiter is not None:
+                        ev, box = waiter
+                        if "error" in obj:
+                            box["error"] = obj["error"]
+                        else:
+                            box["result"] = obj.get("result")
+                        ev.set()
+                elif has_id and has_method:
+                    params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
+                    self._handle_server_request(obj["id"], obj["method"], params)
+                elif has_method:
+                    params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
+                    self._handle_notification(obj["method"], params)
+        finally:
+            self._wake_pending_rpcs()
+            exit_code = _kill_process_group(proc, timeout=0.5) if self._stop_event.is_set() else proc.wait()
+            if not self._stop_event.is_set() and self._handshake_done:
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=1.0)
+                _close_proc_pipes(proc)
+                with self._state_lock:
+                    err_lines = list(self._stderr_tail[-5:])
+                self._session.on_adapter_exit(self, exit_code, "\n".join(err_lines))
+
+
+class CodexExecAdapter(_BaseChatAdapter):
+    def __init__(self, session: ChatSession, env_overrides: Optional[Dict[str, str]] = None) -> None:
+        self._session = session
+        self._env_overrides = dict(env_overrides or {})
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._worker: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+
+    def is_alive(self) -> bool:
+        return not self._stop_event.is_set()
+
+    def start(self) -> None:
+        self._stop_event.clear()
+        if not resolve_binary("codex"):
+            raise ValidationError("Executable not found on PATH: codex")
+
+    def validate_steer(self) -> None:
+        raise ValidationError("Mid-turn steer requires codex app-server")
+
+    def steer(self, text: str) -> None:
+        raise ValidationError("Mid-turn steer requires codex app-server")
+
+    def rewind(self, anchor: Optional[str] = None) -> bool:
+        return False
+
+    def _build_argv(self) -> List[str]:
+        codex_bin = resolve_binary("codex")
+        if not codex_bin:
+            raise ValidationError("Executable not found on PATH: codex")
+        rec = self._session.record
+        perm_flags: List[str] = []
+        if rec.permission_mode == PermissionMode.FULL.value:
+            perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
+        elif rec.permission_mode == PermissionMode.PLAN.value:
+            perm_flags.extend(["--sandbox", "read-only"])
+        if rec.reasoning_effort:
+            perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
+        if rec.provider_session_id:
+            argv = [codex_bin, "exec", "resume", "--json"]
+            if rec.model:
+                argv.extend(["--model", rec.model])
+            return argv + perm_flags + [rec.provider_session_id, "-"]
+        argv = [codex_bin, "exec", "--json", "--cd", rec.cwd]
+        if rec.model:
+            argv.extend(["--model", rec.model])
+        return argv + perm_flags + ["-"]
+
+    def send_user_message(self, text: str, user_msg_id: Optional[str] = None) -> None:
+        with self._lock:
+            if (self._proc is not None and self._proc.poll() is None) or (
+                self._worker is not None and self._worker.is_alive()
+            ):
+                raise ConflictError("Turn already running")
+            argv = self._build_argv()
+            worker = threading.Thread(
+                target=self._run_turn,
+                args=(argv, text),
+                name=f"orca-codex-exec-{self._session.record.id}",
+                daemon=True,
+            )
+            self._worker = worker
+            worker.start()
+
+    def _handle_exec_event(self, obj: Dict[str, Any], item_msgs: Dict[str, str]) -> bool:
+        etype = str(obj.get("type") or "")
+        if etype == "thread.started":
+            tid = obj.get("thread_id") or obj.get("threadId")
+            if isinstance(tid, str) and tid:
+                self._session.update_provider_metadata(provider_session_id=tid)
+            return False
+        if etype in ("item.started", "item.updated", "item.completed"):
+            item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+            item_id = str(item.get("id") or _new_id())
+            raw_type = str(item.get("type") or "")
+            if raw_type in ("user_message", "userMessage"):
+                return False
+            if raw_type in ("agent_message", "agentMessage"):
+                kind, meta = "text", {}
+                content = str(item.get("text") or _extract_text_blocks(item.get("content")))
+            elif raw_type == "reasoning":
+                kind, meta = "thinking", {}
+                content = str(item.get("text") or _extract_text_blocks(item.get("summary")))
+            else:
+                kind = "tool_use"
+                cwd = self._session.record.cwd
+                content = _summarize_tool_call(raw_type or "tool", item, cwd=cwd)
+                extra: Dict[str, Any] = {}
+                if isinstance(item.get("aggregated_output"), str):
+                    extra["output"] = item["aggregated_output"]
+                elif isinstance(item.get("output"), str):
+                    extra["output"] = item["output"]
+                meta = _build_tool_metadata(raw_type or "tool", item, cwd, summary=content, extra=extra)
+            status = "done" if etype == "item.completed" else ("running" if kind == "tool_use" else "streaming")
+            existing_id = item_msgs.get(item_id)
+            if existing_id:
+                self._session.update_message(
+                    existing_id, content=content, metadata=meta or None, status=status
+                )
+            else:
+                msg = self._session.append_message(
+                    role="assistant", kind=kind, content=content, metadata=meta, status=status
+                )
+                item_msgs[item_id] = msg.id
+            return False
+        if etype == "turn.completed":
+            usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+            self._session.append_message(
+                role="system",
+                kind="turn_summary",
+                content="Turn completed",
+                metadata={"usage": usage, "is_error": False},
+                status="done",
+            )
+            return True
+        if etype in ("turn.failed", "error"):
+            err_val = obj.get("error") or obj.get("message") or "Codex turn failed"
+            err_text = err_val.get("message") if isinstance(err_val, dict) else str(err_val)
+            self._session.append_message(role="assistant", kind="error", content=str(err_text), status="error")
+            return True
+        return False
+
+    def _run_turn(self, argv: List[str], text: str) -> None:
+        try:
+            proc = _spawn_pipe_process(argv, self._session.record.cwd, self._env_overrides)
+        except OSError as exc:
+            self._session.append_message(
+                role="assistant", kind="error", content=f"Failed to launch codex exec: {exc}", status="error"
+            )
+            self._session.set_status(SessionStatus.IDLE)
+            return
+
+        with self._lock:
+            self._proc = proc
+        stderr_tail: List[str] = []
+        stderr_lock = threading.Lock()
+        stderr_thread = threading.Thread(
+            target=_drain_stderr_stream,
+            args=(proc.stderr, stderr_tail, stderr_lock, 20, 4000),
+            name=f"orca-codex-exec-err-{self._session.record.id}",
+            daemon=True,
+        )
+        stderr_thread.start()
+
+        item_msgs: Dict[str, str] = {}
+        turn_completed = False
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write(text)
+                proc.stdin.close()
+            for obj in _iter_json_stream(proc.stdout, self._stop_event):
+                if self._handle_exec_event(obj, item_msgs):
+                    turn_completed = True
+        except OSError:
+            pass
+        finally:
+            code = _kill_process_group(proc, timeout=0.5) if self._stop_event.is_set() else proc.wait()
+            stderr_thread.join(timeout=1.0)
+            _close_proc_pipes(proc)
+            with stderr_lock:
+                stderr_text = "\n".join(stderr_tail[-5:])
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+            if not self._stop_event.is_set():
+                if not turn_completed and code != 0:
+                    self._session.append_message(
+                        role="assistant",
+                        kind="error",
+                        content=stderr_text or f"codex exec exited with code {code}",
+                        status="error",
+                    )
+                self._session.set_status(SessionStatus.IDLE)
+
+    def interrupt(self) -> None:
+        with self._lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            _kill_process_group(proc, timeout=0.5)
+
+    def stop(self) -> Optional[int]:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        code = _kill_process_group(proc, timeout=1.0) if proc is not None else None
+        if self._worker is not None and threading.current_thread() is not self._worker:
+            self._worker.join(timeout=2.0)
+        return code

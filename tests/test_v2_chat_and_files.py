@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import http.client
 import json
 import os
@@ -16,14 +15,15 @@ import time
 import unittest
 from typing import Any, Dict, List, Optional, Tuple
 
-from orca_web.chat_manager import (
+from orca_web.chat import (
     ClaudeStreamAdapter,
     CodexAppServerAdapter,
     CodexExecAdapter,
-    _BaseChatAdapter,
     derive_session_title,
     probe_cli_capabilities,
 )
+from orca_web.chat.common import _BaseChatAdapter
+from orca_web.chat.discovery import _probe_claude_models, _probe_codex_models
 from orca_web.models import ConflictError, PermissionMode, SessionStatus
 from orca_web.server import OrcaApp, OrcaHTTPServer
 from orca_web.store import Store
@@ -119,9 +119,48 @@ for raw in sys.stdin:
     emit({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 1, "delta": {{"type": "text_delta", "text": user_text}}}}}})
     emit({{"type": "stream_event", "event": {{"type": "content_block_stop", "index": 1}}}})
 
+    if "STEER_WAIT" in user_text:
+        for steer_raw in sys.stdin:
+            steer_raw = steer_raw.strip()
+            if not steer_raw:
+                continue
+            steer_obj = json.loads(steer_raw)
+            record({{"kind": "steer_stdin", "msg": steer_obj}})
+            if steer_obj.get("type") == "control_request" and (steer_obj.get("request") or {{}}).get("subtype") == "interrupt":
+                emit({{
+                    "type": "result",
+                    "subtype": "interrupted",
+                    "is_error": False,
+                    "duration_ms": 40,
+                    "session_id": session_id,
+                }})
+                break
+            if steer_obj.get("type") == "user":
+                steer_text = (steer_obj.get("message") or {{}}).get("content", "")
+                emit({{
+                    "type": "assistant",
+                    "uuid": f"asst_uuid_{{turn_num}}",
+                    "message": {{
+                        "role": "assistant",
+                        "content": [{{"type": "text", "text": "Steered: " + steer_text}}],
+                    }},
+                }})
+                emit({{
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "duration_ms": 180,
+                    "total_cost_usd": 0.0021,
+                    "usage": {{"input_tokens": 90, "output_tokens": 30}},
+                    "session_id": session_id,
+                }})
+                break
+        continue
+
     if turn_num == 1 and "NEED_APPROVAL" in user_text:
         emit({{
             "type": "assistant",
+            "uuid": f"asst_uuid_{{turn_num}}_pre",
             "message": {{
                 "role": "assistant",
                 "content": [
@@ -165,6 +204,7 @@ for raw in sys.stdin:
                 break
         emit({{
             "type": "assistant",
+            "uuid": f"asst_uuid_{{turn_num}}",
             "message": {{
                 "role": "assistant",
                 "content": [{{"type": "text", "text": "Done editing app.py."}}],
@@ -173,6 +213,7 @@ for raw in sys.stdin:
     else:
         emit({{
             "type": "assistant",
+            "uuid": f"asst_uuid_{{turn_num}}",
             "message": {{
                 "role": "assistant",
                 "content": [
@@ -258,6 +299,8 @@ for raw in sys.stdin:
     elif method == "thread/resume":
         thread_id = params.get("threadId") or thread_id
         emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"thread": {{"id": thread_id, "model": "gpt-5.4"}}}}}})
+    elif method == "thread/revert":
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"ok": True, "beforeTurnId": params.get("beforeTurnId")}}}})
     elif method == "turn/start":
         turn_counter += 1
         turn_id = f"turn_{{turn_counter}}"
@@ -266,7 +309,7 @@ for raw in sys.stdin:
         emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"turn": {{"id": turn_id}}}}}})
         emit({{"jsonrpc": "2.0", "method": "turn/started", "params": {{"turn": {{"id": turn_id}}}}}})
 
-        if "LONG_WAIT" in user_text:
+        if "LONG_WAIT" in user_text or "STEER_WAIT" in user_text:
             emit({{"jsonrpc": "2.0", "method": "item/started", "params": {{"item": {{"id": "it_long", "type": "agentMessage"}}}}}})
             emit({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"itemId": "it_long", "delta": "Running long task..."}}}})
             for next_raw in sys.stdin:
@@ -280,6 +323,20 @@ for raw in sys.stdin:
                     emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": "it_long", "type": "agentMessage", "text": "Running long task..."}}}}}})
                     emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": turn_id, "status": "interrupted"}}}}}})
                     break
+                if next_msg.get("method") == "turn/steer":
+                    steer_inp = (next_msg.get("params") or {{}}).get("input") or []
+                    steer_text = steer_inp[0].get("text", "") if steer_inp else ""
+                    emit({{"jsonrpc": "2.0", "id": next_msg.get("id"), "result": {{"ok": True}}}})
+                    emit({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"itemId": "it_long", "delta": " Steered: " + steer_text}}}})
+                    emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": "it_long", "type": "agentMessage", "text": "Running long task... Steered: " + steer_text}}}}}})
+                    emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": turn_id, "status": "completed"}}}}}})
+                    break
+            continue
+
+        if "SIMPLE_REPLY" in user_text:
+            emit({{"jsonrpc": "2.0", "method": "item/started", "params": {{"item": {{"id": f"it_s_{{turn_counter}}", "type": "agentMessage"}}}}}})
+            emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": f"it_s_{{turn_counter}}", "type": "agentMessage", "text": "Reply: " + user_text}}}}}})
+            emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": turn_id, "status": "completed"}}}}}})
             continue
 
         emit({{"jsonrpc": "2.0", "method": "item/started", "params": {{"item": {{"id": "it_r1", "type": "reasoning"}}}}}})
@@ -458,8 +515,8 @@ class V2BackendTestBase(unittest.TestCase):
         return events
 
 
-class TestV2ClaudeChatAndHandoff(V2BackendTestBase):
-    def test_claude_stream_json_approval_rename_reconnect_notes_and_handoff(self) -> None:
+class TestV2ClaudeChat(V2BackendTestBase):
+    def test_claude_stream_json_approval_rename_reconnect_and_notes(self) -> None:
         log_file = self.tmp_dir / "claude_log.jsonl"
         _create_mock_claude(self.fake_bin, log_file)
         os.environ["CLAUDECODE"] = "1"
@@ -658,33 +715,8 @@ class TestV2ClaudeChatAndHandoff(V2BackendTestBase):
                 timeout=6.0,
             )
 
-            status, _, handed = self.request("POST", f"/api/sessions/{sid}/handoff-terminal")
-            self.assertEqual(status, 201)
-            term_sess = handed["session"]
-            self.assertEqual(term_sess["mode"], "terminal")
-            self.assertIn("--resume claude_sess_98765", term_sess["command"])
-
-            ws_term = RawWSClient(
-                self.host,
-                self.port,
-                f"/ws/sessions/{term_sess['id']}?token={self.auth_token}",
-            )
-            try:
-                collected = bytearray()
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline:
-                    try:
-                        frame = ws_term.recv_json(timeout=0.5)
-                    except (socket.timeout, EOFError):
-                        break
-                    if frame.get("type") == "output":
-                        collected.extend(base64.b64decode(frame["data"]))
-                        if b"CLAUDE_RESUMED:claude_sess_98765" in collected:
-                            break
-                self.assertIn(b"CLAUDE_RESUMED:claude_sess_98765", collected)
-            finally:
-                ws_term.close()
-                self.request("DELETE", f"/api/sessions/{term_sess['id']}")
+            status, _, _ = self.request("POST", f"/api/sessions/{sid}/handoff-terminal")
+            self.assertEqual(status, 404)
         finally:
             ws_chat.close()
             ws_events.close()
@@ -839,6 +871,7 @@ class TestV2NativeDiscoveryFilesAndMigration(V2BackendTestBase):
             + json.dumps(
                 {
                     "type": "user",
+                    "uuid": "cl_imp_user_1",
                     "cwd": str(self.repo_dir),
                     "sessionId": "cl_native_1",
                     "timestamp": "2026-11-30T10:00:00Z",
@@ -849,6 +882,7 @@ class TestV2NativeDiscoveryFilesAndMigration(V2BackendTestBase):
             + json.dumps(
                 {
                     "type": "assistant",
+                    "uuid": "cl_imp_asst_1",
                     "cwd": str(self.repo_dir),
                     "sessionId": "cl_native_1",
                     "timestamp": "2026-11-30T10:00:05Z",
@@ -920,7 +954,9 @@ class TestV2NativeDiscoveryFilesAndMigration(V2BackendTestBase):
         self.assertEqual(imp_cl["session"]["title"], "Refactor database layer")
         _, _, cl_msgs = self.request("GET", f"/api/sessions/{cl_sid}/messages")
         self.assertEqual(len(cl_msgs["messages"]), 2)
+        self.assertEqual(cl_msgs["messages"][0]["metadata"].get("provider_uuid"), "cl_imp_user_1")
         self.assertEqual(cl_msgs["messages"][1]["content"], "Refactored store.py cleanly.")
+        self.assertEqual(cl_msgs["messages"][1]["metadata"].get("provider_uuid"), "cl_imp_asst_1")
 
         status, _, imp_cx = self.request(
             "POST",
@@ -1072,7 +1108,7 @@ class TestV2NativeDiscoveryFilesAndMigration(V2BackendTestBase):
 
 
 class TestV2AuditRegressionFixes(V2BackendTestBase):
-    def test_keepalive_framing_on_handoff_interrupt_and_415_content_type(self) -> None:
+    def test_keepalive_framing_on_steer_rewind_interrupt_and_415_content_type(self) -> None:
         log_file = self.tmp_dir / "claude_ka_log.jsonl"
         _create_mock_claude(self.fake_bin, log_file)
 
@@ -1084,9 +1120,42 @@ class TestV2AuditRegressionFixes(V2BackendTestBase):
         self.assertEqual(status, 201)
         sid = created["session"]["id"]
 
-        term_sid: Optional[str] = None
+        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
         conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
         try:
+            ws_chat.recv_json(timeout=3.0)
+            status, _, sent = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "STEER_WAIT keepalive"},
+            )
+            self.assertEqual(status, 202)
+            first_msg_id = sent["message"]["id"]
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "message_delta" and "Working on:" in msg.get("delta", ""),
+                timeout=5.0,
+            )
+
+            conn.request(
+                "POST",
+                f"/api/sessions/{sid}/steer",
+                body=json.dumps({"text": "Pivot cleanly"}).encode("utf-8"),
+                headers={
+                    "X-Orca-Token": self.auth_token,
+                    "Content-Type": "application/json",
+                },
+            )
+            r_steer = conn.getresponse()
+            body_steer = json.loads(r_steer.read().decode("utf-8"))
+            self.assertEqual(r_steer.status, 202)
+            self.assertTrue(body_steer["message"]["metadata"]["steered"])
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=5.0,
+            )
+
             conn.request(
                 "POST",
                 f"/api/sessions/{sid}/interrupt",
@@ -1103,8 +1172,8 @@ class TestV2AuditRegressionFixes(V2BackendTestBase):
 
             conn.request(
                 "POST",
-                f"/api/sessions/{sid}/handoff-terminal",
-                body=b"{}",
+                f"/api/sessions/{sid}/rewind",
+                body=json.dumps({"message_id": first_msg_id}).encode("utf-8"),
                 headers={
                     "X-Orca-Token": self.auth_token,
                     "Content-Type": "application/json",
@@ -1112,10 +1181,9 @@ class TestV2AuditRegressionFixes(V2BackendTestBase):
             )
             r2 = conn.getresponse()
             body2 = json.loads(r2.read().decode("utf-8"))
-            self.assertEqual(r2.status, 201)
-            term_sid = body2["session"]["id"]
-            self.assertEqual(body2["session"]["title_source"], "user")
-            self.assertEqual(body2["session"]["permission_mode"], "default")
+            self.assertEqual(r2.status, 200)
+            self.assertTrue(body2["ok"])
+            self.assertEqual(body2["rewound_text"], "STEER_WAIT keepalive")
 
             conn.request(
                 "GET",
@@ -1127,37 +1195,27 @@ class TestV2AuditRegressionFixes(V2BackendTestBase):
             self.assertEqual(r3.status, 200)
             self.assertEqual(len(body3["repos"]), 1)
 
-            conn.request(
-                "POST",
-                f"/api/sessions/{sid}/interrupt",
-                body=b"{}",
-                headers={
-                    "X-Orca-Token": self.auth_token,
-                    "Content-Type": "text/plain",
-                },
-            )
-            r4 = conn.getresponse()
-            r4.read()
-            self.assertEqual(r4.status, 415)
-            self.assertEqual((r4.getheader("Connection") or "").lower(), "close")
-
-            conn.request(
-                "POST",
-                f"/api/sessions/{sid}/handoff-terminal",
-                body=b"{}",
-                headers={
-                    "X-Orca-Token": self.auth_token,
-                    "Content-Type": "text/plain",
-                },
-            )
-            r5 = conn.getresponse()
-            r5.read()
-            self.assertEqual(r5.status, 415)
-            self.assertEqual((r5.getheader("Connection") or "").lower(), "close")
+            for endpoint in ("interrupt", "steer", "rewind"):
+                c415 = http.client.HTTPConnection(self.host, self.port, timeout=10)
+                try:
+                    c415.request(
+                        "POST",
+                        f"/api/sessions/{sid}/{endpoint}",
+                        body=b"{}",
+                        headers={
+                            "X-Orca-Token": self.auth_token,
+                            "Content-Type": "text/plain",
+                        },
+                    )
+                    r415 = c415.getresponse()
+                    r415.read()
+                    self.assertEqual(r415.status, 415)
+                    self.assertEqual((r415.getheader("Connection") or "").lower(), "close")
+                finally:
+                    c415.close()
         finally:
             conn.close()
-            if term_sid:
-                self.request("DELETE", f"/api/sessions/{term_sid}")
+            ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
 
     def test_codex_app_server_ignores_user_message_passes_resume_policy_and_safe_interrupt(self) -> None:
@@ -1549,6 +1607,591 @@ sys.exit(1)
             self.assertEqual(cleared["session"]["model"], "")
             self.assertEqual(cleared["session"]["reasoning_effort"], "")
         finally:
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+
+class TestV3SteerRewindAndSubtraction(V2BackendTestBase):
+    def test_claude_mid_turn_steer_and_rewind_mid_and_first_turn(self) -> None:
+        log_file = self.tmp_dir / "claude_v3_log.jsonl"
+        _create_mock_claude(self.fake_bin, log_file)
+
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        ws_events = RawWSClient(self.host, self.port, f"/ws/events?token={self.auth_token}")
+        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws_chat.recv_json(timeout=3.0)
+
+            st_idle_steer, _, err_idle = self.request(
+                "POST",
+                f"/api/sessions/{sid}/steer",
+                body={"text": "Cannot steer while idle"},
+            )
+            self.assertEqual(st_idle_steer, 409)
+            self.assertIn("not running", err_idle["error"].lower())
+
+            status, _, sent1 = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "First prompt"},
+            )
+            self.assertEqual(status, 202)
+            msg1_id = sent1["message"]["id"]
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            _, _, after_turn1 = self.request("GET", f"/api/sessions/{sid}/messages")
+            asst1 = next(m for m in after_turn1["messages"] if m["role"] == "assistant" and m["kind"] == "text")
+            self.assertEqual(asst1["metadata"].get("provider_uuid"), "asst_uuid_1")
+
+            status, _, sent2 = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "STEER_WAIT second turn"},
+            )
+            self.assertEqual(status, 202)
+            msg2_id = sent2["message"]["id"]
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "message_delta" and "Working on:" in msg.get("delta", ""),
+                timeout=5.0,
+            )
+
+            st_rw_running, _, err_rw = self.request(
+                "POST",
+                f"/api/sessions/{sid}/rewind",
+                body={"message_id": msg2_id},
+            )
+            self.assertEqual(st_rw_running, 409)
+            self.assertIn("stop", err_rw["error"].lower())
+
+            status, _, steered = self.request(
+                "POST",
+                f"/api/sessions/{sid}/steer",
+                body={"text": "Use stricter typing"},
+            )
+            self.assertEqual(status, 202)
+            self.assertTrue(steered["message"]["metadata"].get("steered"))
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            _, _, after_steer = self.request("GET", f"/api/sessions/{sid}/messages")
+            asst_texts = [m["content"] for m in after_steer["messages"] if m["role"] == "assistant" and m["kind"] == "text"]
+            self.assertIn("Steered: Use stricter typing", asst_texts)
+
+            status, _, rw_mid = self.request(
+                "POST",
+                f"/api/sessions/{sid}/rewind",
+                body={"message_id": msg2_id},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(rw_mid["ok"])
+            self.assertEqual(rw_mid["rewound_text"], "STEER_WAIT second turn")
+            self.assertEqual(rw_mid["session"]["provider_session_id"], "claude_sess_98765")
+            remaining_user_texts = [m["content"] for m in rw_mid["messages"] if m["role"] == "user"]
+            self.assertEqual(remaining_user_texts, ["First prompt"])
+
+            snap_evs = self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "snapshot",
+                timeout=4.0,
+            )
+            snap_after_rw = next(e for e in snap_evs if e.get("type") == "snapshot")
+            self.assertEqual([m["content"] for m in snap_after_rw["messages"] if m["role"] == "user"], ["First prompt"])
+
+            self.drain_until(
+                ws_events,
+                lambda msg, _: msg.get("type") == "session_updated" and msg["session"]["id"] == sid,
+                timeout=4.0,
+            )
+
+            status, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "Replacement second prompt"},
+            )
+            self.assertEqual(status, 202)
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            log_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            spawns = [e for e in log_entries if e["kind"] == "spawn" and "--include-partial-messages" in e["argv"]]
+            self.assertGreaterEqual(len(spawns), 2)
+            resumed_argv = spawns[-1]["argv"]
+            self.assertIn("--resume", resumed_argv)
+            self.assertIn("claude_sess_98765", resumed_argv)
+            self.assertIn("--resume-session-at", resumed_argv)
+            self.assertIn("asst_uuid_1", resumed_argv)
+            steer_logs = [e for e in log_entries if e["kind"] == "steer_stdin"]
+            self.assertTrue(any(e["msg"]["message"]["content"] == "Use stricter typing" for e in steer_logs))
+
+            status, _, rw_first = self.request(
+                "POST",
+                f"/api/sessions/{sid}/rewind",
+                body={"message_id": msg1_id},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(rw_first["rewound_text"], "First prompt")
+            self.assertEqual(rw_first["messages"], [])
+            self.assertEqual(rw_first["session"]["provider_session_id"], "")
+        finally:
+            ws_chat.close()
+            ws_events.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_codex_app_server_steer_and_rewind_via_http_and_ws(self) -> None:
+        log_file = self.tmp_dir / "codex_v3_log.jsonl"
+        _create_mock_codex_app_server(self.fake_bin, log_file)
+
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        ws_events = RawWSClient(self.host, self.port, f"/ws/events?token={self.auth_token}")
+        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws_chat.recv_json(timeout=3.0)
+
+            st_idle, _, _ = self.request("POST", f"/api/sessions/{sid}/steer", body={"text": "Idle steer"})
+            self.assertEqual(st_idle, 409)
+
+            status, _, sent1 = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "SIMPLE_REPLY turn one"},
+            )
+            self.assertEqual(status, 202)
+            msg1_id = sent1["message"]["id"]
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            _, _, state1 = self.request("GET", f"/api/sessions/{sid}/messages")
+            user1 = next(m for m in state1["messages"] if m["id"] == msg1_id)
+            self.assertEqual(user1["metadata"].get("turn_id"), "turn_1")
+
+            status, _, sent2 = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "STEER_WAIT turn two"},
+            )
+            self.assertEqual(status, 202)
+            msg2_id = sent2["message"]["id"]
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "message_delta" and "Running long task" in msg.get("delta", ""),
+                timeout=5.0,
+            )
+
+            st_rw_running, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/rewind",
+                body={"message_id": msg2_id},
+            )
+            self.assertEqual(st_rw_running, 409)
+
+            ws_chat.send_json({"type": "steer", "text": "Focus on edge cases"})
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            _, _, state2 = self.request("GET", f"/api/sessions/{sid}/messages")
+            user2 = next(m for m in state2["messages"] if m["id"] == msg2_id)
+            self.assertEqual(user2["metadata"].get("turn_id"), "turn_2")
+            self.assertTrue(any(m["role"] == "user" and m["metadata"].get("steered") for m in state2["messages"]))
+            self.assertTrue(
+                any("Steered: Focus on edge cases" in m["content"] for m in state2["messages"] if m["role"] == "assistant")
+            )
+
+            ws_chat.send_json({"type": "rewind", "message_id": msg2_id})
+            snap_evs = self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "snapshot",
+                timeout=5.0,
+            )
+            snap = next(e for e in snap_evs if e.get("type") == "snapshot")
+            self.assertEqual([m["id"] for m in snap["messages"] if m["role"] == "user"], [msg1_id])
+            self.drain_until(
+                ws_events,
+                lambda msg, _: msg.get("type") == "session_updated" and msg["session"]["id"] == sid,
+                timeout=4.0,
+            )
+
+            log_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            steer_rpc = next(e["msg"] for e in log_entries if e["kind"] == "rpc" and e["msg"].get("method") == "turn/steer")
+            self.assertEqual(steer_rpc["params"]["threadId"], "thr_codex_01")
+            self.assertEqual(steer_rpc["params"]["expectedTurnId"], "turn_2")
+            self.assertEqual(steer_rpc["params"]["input"], [{"type": "text", "text": "Focus on edge cases"}])
+
+            revert_rpc = next(e["msg"] for e in log_entries if e["kind"] == "rpc" and e["msg"].get("method") == "thread/revert")
+            self.assertEqual(revert_rpc["params"]["threadId"], "thr_codex_01")
+            self.assertEqual(revert_rpc["params"]["beforeTurnId"], "turn_2")
+        finally:
+            ws_chat.close()
+            ws_events.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_terminal_mode_rejection_for_chat_agents_and_opencode_removed(self) -> None:
+        _create_mock_claude(self.fake_bin, self.tmp_dir / "cl_rej.jsonl")
+        _create_mock_codex_exec_only(self.fake_bin, self.tmp_dir / "cx_rej.jsonl")
+
+        status, _, health = self.request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        agent_ids = [a["id"] for a in health["detected_agents"]]
+        self.assertEqual(agent_ids, ["claude", "codex", "shell"])
+        self.assertNotIn("opencode", agent_ids)
+
+        for chat_agent in ("claude", "codex"):
+            st_term, _, err_term = self.request(
+                "POST",
+                "/api/sessions",
+                body={"worktree_id": self.wt_id, "agent_type": chat_agent, "mode": "terminal"},
+            )
+            self.assertEqual(st_term, 400)
+            self.assertIn("chat mode", err_term["error"].lower())
+
+        st_oc, _, _ = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "opencode"},
+        )
+        self.assertEqual(st_oc, 400)
+
+        st_shell_chat, _, _ = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "shell", "mode": "chat"},
+        )
+        self.assertEqual(st_shell_chat, 400)
+
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+        try:
+            live = self.app.chat_manager.get(sid)
+            assert live is not None
+            live._use_codex_exec_fallback = True
+            live._adapter = CodexExecAdapter(live)
+            live._adapter.start()
+            live.set_status(SessionStatus.RUNNING)
+            st_exec_steer, _, err_exec = self.request(
+                "POST",
+                f"/api/sessions/{sid}/steer",
+                body={"text": "Steer exec"},
+            )
+            self.assertEqual(st_exec_steer, 400)
+            self.assertIn("app-server", err_exec["error"].lower())
+        finally:
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_probe_claude_and_codex_models_unbuffered_burst_read(self) -> None:
+        claude_burst = self.fake_bin / "claude_burst"
+        _write_executable(
+            claude_burst,
+            """#!/usr/bin/python3
+import json, os, sys
+
+raw = sys.stdin.readline()
+req = json.loads(raw)
+req_id = req.get("request_id", "")
+burst = (
+    json.dumps({"type": "system", "subtype": "init", "session_id": "probe_s1", "model": "claude-sonnet-4-6"})
+    + "\\n"
+    + json.dumps({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": req_id,
+            "response": {
+                "models": [
+                    {"value": "default", "displayName": "Default"},
+                    {
+                        "value": "claude-opus-4-6",
+                        "displayName": "Claude Opus 4.6",
+                        "resolvedModel": "claude-opus-4-6-20260501",
+                        "supportedEffortLevels": ["low", "medium", "high"],
+                    },
+                    {
+                        "value": "claude-sonnet-4-6",
+                        "displayName": "Claude Sonnet 4.6",
+                        "supportedEffortLevels": ["medium", "high"],
+                    },
+                ]
+            },
+        },
+    })
+    + "\\n"
+).encode("utf-8")
+os.write(1, burst)
+sys.stdin.read()
+""",
+        )
+        claude_models = _probe_claude_models(str(claude_burst))
+        self.assertEqual([m["id"] for m in claude_models], ["claude-opus-4-6", "claude-sonnet-4-6"])
+        self.assertEqual(claude_models[0]["supported_efforts"], ["low", "medium", "high"])
+
+        codex_burst = self.fake_bin / "codex_burst"
+        _write_executable(
+            codex_burst,
+            """#!/usr/bin/python3
+import json, os, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        burst = (
+            json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"serverInfo": {"name": "codex"}}})
+            + "\\n"
+            + json.dumps({"jsonrpc": "2.0", "method": "notice", "params": {"ok": True}})
+            + "\\n"
+        ).encode("utf-8")
+        os.write(1, burst)
+    elif method == "model/list":
+        payload = (
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "data": [
+                        {
+                            "id": "gpt-5.4",
+                            "displayName": "GPT-5.4",
+                            "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}],
+                            "defaultReasoningEffort": "medium",
+                            "isDefault": True,
+                        }
+                    ]
+                },
+            })
+            + "\\n"
+        ).encode("utf-8")
+        os.write(1, payload)
+""",
+        )
+        codex_models = _probe_codex_models(str(codex_burst))
+        self.assertEqual([m["id"] for m in codex_models], ["gpt-5.4"])
+        self.assertEqual(codex_models[0]["supported_efforts"], ["medium", "high"])
+        self.assertTrue(codex_models[0]["is_default"])
+
+    def test_failed_steer_leaves_no_phantom_message_and_codex_mid_rewind_fidelity(self) -> None:
+        log_file = self.tmp_dir / "codex_fail_log.jsonl"
+        script = f"""#!/usr/bin/python3
+import json, sys
+
+LOG = {str(log_file)!r}
+args = sys.argv[1:]
+
+def record(entry):
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+if args == ["--version"]:
+    print("codex-cli 0.172.0", flush=True)
+    sys.exit(0)
+if args == ["app-server", "--help"]:
+    print("Usage: codex app-server", flush=True)
+    sys.exit(0)
+if args != ["app-server"]:
+    sys.exit(1)
+
+thread_id = "thr_fail_test_1"
+turn_counter = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    record(msg)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"serverInfo": {{"name": "codex"}}}}}})
+    elif method == "initialized":
+        continue
+    elif method == "thread/start":
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"thread": {{"id": thread_id, "model": "gpt-5.4"}}}}}})
+    elif method == "thread/resume":
+        if params.get("threadId") == "thr_resume_fail":
+            emit({{"jsonrpc": "2.0", "id": rpc_id, "error": {{"code": -32001, "message": "Thread not found"}}}})
+        else:
+            thread_id = params.get("threadId") or thread_id
+            emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"thread": {{"id": thread_id, "model": "gpt-5.4"}}}}}})
+    elif method == "turn/start":
+        turn_counter += 1
+        turn_id = f"turn_{{turn_counter}}"
+        inp = params.get("input") or []
+        user_text = inp[0].get("text", "") if inp else ""
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"turn": {{"id": turn_id}}}}}})
+        emit({{"jsonrpc": "2.0", "method": "turn/started", "params": {{"turn": {{"id": turn_id}}}}}})
+        if "STEER_FAIL" in user_text:
+            emit({{"jsonrpc": "2.0", "method": "item/started", "params": {{"item": {{"id": "it_sf", "type": "agentMessage"}}}}}})
+            emit({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"itemId": "it_sf", "delta": "Busy working..."}}}})
+            for next_raw in sys.stdin:
+                next_raw = next_raw.strip()
+                if not next_raw:
+                    continue
+                next_msg = json.loads(next_raw)
+                record(next_msg)
+                if next_msg.get("method") == "turn/steer":
+                    emit({{"jsonrpc": "2.0", "id": next_msg.get("id"), "error": {{"code": -32000, "message": "Turn already finishing"}}}})
+                elif next_msg.get("method") == "turn/interrupt":
+                    emit({{"jsonrpc": "2.0", "id": next_msg.get("id"), "result": {{"ok": True}}}})
+                    emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": "it_sf", "type": "agentMessage", "text": "Busy working..."}}}}}})
+                    emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": turn_id, "status": "interrupted"}}}}}})
+                    break
+        else:
+            emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": f"it_{{turn_counter}}", "type": "agentMessage", "text": "Done"}}}}}})
+            emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": turn_id, "status": "completed"}}}}}})
+"""
+        _write_executable(self.fake_bin / "codex", script)
+
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws_chat.recv_json(timeout=3.0)
+            st_send, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "STEER_FAIL run"},
+            )
+            self.assertEqual(st_send, 202)
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "message_delta" and "Busy working" in msg.get("delta", ""),
+                timeout=5.0,
+            )
+
+            st_steer, _, steer_err = self.request(
+                "POST",
+                f"/api/sessions/{sid}/steer",
+                body={"text": "Phantom steer text"},
+            )
+            self.assertEqual(st_steer, 400)
+            self.assertIn("Turn already finishing", steer_err["error"])
+
+            db_msgs = self.app.store.list_chat_messages(sid)
+            self.assertFalse(any(m.content == "Phantom steer text" for m in db_msgs))
+            self.assertFalse(any(m.metadata.get("steered") for m in db_msgs))
+
+            st_intr, _, _ = self.request("POST", f"/api/sessions/{sid}/interrupt", body={})
+            self.assertEqual(st_intr, 200)
+            idle_evs = self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=5.0,
+            )
+            self.assertFalse(
+                any(
+                    e.get("type") == "message_added" and e["message"].get("content") == "Phantom steer text"
+                    for e in idle_evs
+                )
+            )
+
+            anchorless_user = self.app.store.append_chat_message(
+                session_id=sid,
+                role="user",
+                kind="text",
+                content="Imported or steered prompt without turn_id",
+                metadata={},
+                status="done",
+            )
+            self.app.store.append_chat_message(
+                session_id=sid,
+                role="assistant",
+                kind="text",
+                content="Reply to anchorless prompt",
+                metadata={},
+                status="done",
+            )
+            before_ids = [m.id for m in self.app.store.list_chat_messages(sid)]
+
+            st_rw_no_anchor, _, rw_err = self.request(
+                "POST",
+                f"/api/sessions/{sid}/rewind",
+                body={"message_id": anchorless_user.id},
+            )
+            self.assertEqual(st_rw_no_anchor, 400)
+            self.assertIn("turn anchor", rw_err["error"].lower())
+            self.assertEqual([m.id for m in self.app.store.list_chat_messages(sid)], before_ids)
+
+            live = self.app.chat_manager.get(sid)
+            assert live is not None
+            live.pause_adapter()
+            live.update_record_fields(broadcast=False, provider_session_id="thr_resume_fail")
+            anchored_user = self.app.store.append_chat_message(
+                session_id=sid,
+                role="user",
+                kind="text",
+                content="Turn three with anchor",
+                metadata={"turn_id": "turn_3"},
+                status="done",
+            )
+            before_resume_fail_ids = [m.id for m in self.app.store.list_chat_messages(sid)]
+            log_count_before = len(log_file.read_text(encoding="utf-8").splitlines())
+
+            st_rw_resume_fail, _, rw_resume_err = self.request(
+                "POST",
+                f"/api/sessions/{sid}/rewind",
+                body={"message_id": anchored_user.id},
+            )
+            self.assertEqual(st_rw_resume_fail, 400)
+            self.assertIn("turn anchor", rw_resume_err["error"].lower())
+            self.assertEqual(live.record.provider_session_id, "thr_resume_fail")
+            self.assertEqual([m.id for m in self.app.store.list_chat_messages(sid)], before_resume_fail_ids)
+
+            new_rpcs = [
+                json.loads(line)
+                for line in log_file.read_text(encoding="utf-8").splitlines()[log_count_before:]
+                if line
+            ]
+            self.assertTrue(any(r.get("method") == "thread/resume" for r in new_rpcs))
+            self.assertFalse(any(r.get("method") == "thread/start" for r in new_rpcs))
+        finally:
+            ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
 
 

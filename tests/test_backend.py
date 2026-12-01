@@ -22,13 +22,15 @@ from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 from orca_web import git_service
-from orca_web.models import SessionRecord
+from orca_web.models import SessionRecord, ValidationError
 from orca_web.pty_manager import (
     BRACKETED_PASTE_END,
     BRACKETED_PASTE_START,
     PtyManager,
     _trim_utf8_buffer,
+    detect_agents,
     format_pty_input,
+    resolve_command,
 )
 from orca_web.server import OrcaApp, OrcaHTTPServer, OrcaRequestHandler
 from orca_web.store import Store
@@ -1611,6 +1613,22 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
                 app_disabled.close()
             os.environ.clear()
             os.environ.update(old_env)
+
+    def test_detect_agents_and_pty_resolve_command_boundaries(self) -> None:
+        ids = [a.id for a in detect_agents()]
+        self.assertEqual(ids, ["claude", "codex", "shell"])
+        self.assertNotIn("opencode", ids)
+
+        for blocked in ("claude", "codex"):
+            with self.assertRaises(ValidationError) as ctx:
+                resolve_command(blocked)
+            self.assertIn("Chat mode", str(ctx.exception))
+
+        with self.assertRaises(ValidationError):
+            resolve_command("opencode")
+
+        self.assertTrue(resolve_command("shell"))
+        self.assertEqual(resolve_command("custom", "/bin/sh"), ["/bin/sh"])
 
 
 if __name__ == "__main__":

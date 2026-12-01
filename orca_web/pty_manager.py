@@ -62,7 +62,6 @@ def detect_agents() -> List[DetectedAgent]:
     specs = [
         (AgentType.CLAUDE.value, "Claude Code", "claude"),
         (AgentType.CODEX.value, "Codex CLI", "codex"),
-        (AgentType.OPENCODE.value, "OpenCode", "opencode"),
         (AgentType.SHELL.value, "Shell", shell_cmd),
     ]
     agents: List[DetectedAgent] = []
@@ -80,12 +79,15 @@ def detect_agents() -> List[DetectedAgent]:
     return agents
 
 
-_VALID_AGENT_TYPES = {a.value for a in AgentType}
+_CHAT_ONLY_AGENT_TYPES = frozenset({AgentType.CLAUDE.value, AgentType.CODEX.value})
+_TERMINAL_AGENT_TYPES = frozenset({AgentType.SHELL.value, AgentType.CUSTOM.value})
 
 
 def resolve_command(agent_type: str, command_override: Optional[str] = None) -> List[str]:
-    if agent_type not in _VALID_AGENT_TYPES:
-        raise ValidationError(f"Unsupported agent_type: {agent_type}")
+    if agent_type in _CHAT_ONLY_AGENT_TYPES:
+        raise ValidationError("Use Chat mode for claude/codex")
+    if agent_type not in _TERMINAL_AGENT_TYPES:
+        raise ValidationError(f"Unsupported terminal agent_type: {agent_type}")
     if command_override is not None and command_override.strip():
         try:
             argv = shlex.split(command_override.strip())
@@ -93,20 +95,13 @@ def resolve_command(agent_type: str, command_override: Optional[str] = None) -> 
             raise ValidationError(f"Invalid command syntax: {exc}") from exc
         if not argv:
             raise ValidationError("Command cannot be empty")
+    elif agent_type == AgentType.SHELL.value:
+        shell_cmd = os.environ.get("SHELL") or "/bin/bash"
+        if not shutil.which(shell_cmd):
+            shell_cmd = "/bin/sh"
+        argv = [shell_cmd]
     else:
-        if agent_type == AgentType.CLAUDE.value:
-            argv = ["claude"]
-        elif agent_type == AgentType.CODEX.value:
-            argv = ["codex"]
-        elif agent_type == AgentType.OPENCODE.value:
-            argv = ["opencode"]
-        elif agent_type == AgentType.SHELL.value:
-            shell_cmd = os.environ.get("SHELL") or "/bin/bash"
-            if not shutil.which(shell_cmd):
-                shell_cmd = "/bin/sh"
-            argv = [shell_cmd]
-        else:
-            raise ValidationError("Custom agent_type requires a command")
+        raise ValidationError("Custom agent_type requires a command")
 
     resolved = resolve_binary(argv[0])
     if resolved is None:
@@ -517,10 +512,6 @@ class PtyManager:
         cols: int = 120,
         rows: int = 36,
         env_overrides: Optional[Dict[str, str]] = None,
-        provider_session_id: str = "",
-        model: str = "",
-        permission_mode: str = "default",
-        title_source: Optional[str] = None,
     ) -> PtySession:
         if not os.path.isdir(cwd):
             raise ValidationError(f"Worktree directory does not exist: {cwd}")
@@ -581,10 +572,6 @@ class PtyManager:
             tmux_session=tmux_name,
             env_overrides_json=json.dumps(redact_env_overrides(clean_env)),
             created_at=now,
-            provider_session_id=provider_session_id,
-            model=model,
-            permission_mode=permission_mode,
-            title_source=title_source if title_source is not None else "default",
             updated_at=now,
         )
         live = PtySession(record, master_fd, proc, self._on_status_change)

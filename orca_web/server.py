@@ -10,12 +10,11 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shlex
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from . import __version__, file_service, git_service
-from .chat_manager import (
+from .chat import (
     ChatManager,
     discover_available_models,
     discover_native_sessions,
@@ -487,6 +486,16 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                             permission_mode=perm if isinstance(perm, str) else None,
                             model=model if isinstance(model, str) else None,
                         )
+                    elif msg_type == "steer":
+                        text = msg.get("text")
+                        if not isinstance(text, str) or not text.strip():
+                            continue
+                        app.chat_manager.steer_message(session_id, text)
+                    elif msg_type == "rewind":
+                        message_id = msg.get("message_id")
+                        if not isinstance(message_id, str) or not message_id.strip():
+                            continue
+                        app.chat_manager.rewind_session(session_id, message_id.strip())
                     elif msg_type == "interrupt":
                         app.chat_manager.interrupt(session_id)
                     elif msg_type == "approval":
@@ -818,15 +827,20 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 raise ValidationError("env must be an object")
 
             raw_mode = body.get("mode")
-            if raw_mode is None:
-                if agent_type in _CHAT_DEFAULT_AGENTS and not (command and command.strip()):
-                    mode = SessionMode.CHAT.value
-                else:
-                    mode = SessionMode.TERMINAL.value
-            else:
+            if raw_mode is not None:
                 if not isinstance(raw_mode, str) or raw_mode not in _VALID_SESSION_MODES:
                     raise ValidationError("mode must be 'chat' or 'terminal'")
-                mode = raw_mode
+
+            if agent_type in _CHAT_DEFAULT_AGENTS:
+                if raw_mode == SessionMode.TERMINAL.value:
+                    raise ValidationError("Use Chat mode for claude/codex")
+                mode = SessionMode.CHAT.value
+            elif agent_type in (AgentType.SHELL.value, AgentType.CUSTOM.value):
+                if raw_mode == SessionMode.CHAT.value:
+                    raise ValidationError("Chat mode only supports claude or codex")
+                mode = SessionMode.TERMINAL.value
+            else:
+                raise ValidationError(f"Unsupported agent_type: {agent_type}")
 
             permission_mode = (
                 PermissionMode.DEFAULT.value
@@ -838,6 +852,9 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             model = "" if body.get("model") is None else body.get("model")
             if not isinstance(model, str):
                 raise ValidationError("model must be a string")
+            reasoning_effort = "" if body.get("reasoning_effort") is None else body.get("reasoning_effort")
+            if not isinstance(reasoning_effort, str):
+                raise ValidationError("reasoning_effort must be a string")
             provider_sid = "" if body.get("provider_session_id") is None else body.get("provider_session_id")
             if not isinstance(provider_sid, str):
                 raise ValidationError("provider_session_id must be a string")
@@ -850,6 +867,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     title=title,
                     permission_mode=permission_mode,
                     model=model,
+                    reasoning_effort=reasoning_effort,
                     provider_session_id=provider_sid,
                     env_overrides=env_overrides,
                 )
@@ -1003,6 +1021,29 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "steer" and method == "POST":
+            sid = parts[2]
+            body = self._read_json_body()
+            text = body.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ValidationError("text is required")
+            user_msg, summary = app.chat_manager.steer_message(sid, text)
+            self._send_json(
+                HTTPStatus.ACCEPTED,
+                {"message": user_msg.to_dict(), "session": summary},
+            )
+            return
+
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "rewind" and method == "POST":
+            sid = parts[2]
+            body = self._read_json_body()
+            message_id = body.get("message_id")
+            if not isinstance(message_id, str) or not message_id.strip():
+                raise ValidationError("message_id is required")
+            result = app.chat_manager.rewind_session(sid, message_id.strip())
+            self._send_json(HTTPStatus.OK, result)
+            return
+
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "interrupt" and method == "POST":
             sid = parts[2]
             self._read_json_body()
@@ -1027,56 +1068,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 message=message or "",
             )
             self._send_json(HTTPStatus.OK, {"ok": True})
-            return
-
-        if (
-            len(parts) == 4
-            and parts[:2] == ["api", "sessions"]
-            and parts[3] == "handoff-terminal"
-            and method == "POST"
-        ):
-            sid = parts[2]
-            self._read_json_body()
-            rec = app.store.get_session(sid)
-            if rec is None:
-                raise NotFoundError(f"Session not found: {sid}")
-            wt = app.store.get_worktree(rec.worktree_id)
-            if wt is None:
-                raise NotFoundError(f"Worktree not found: {rec.worktree_id}")
-            if rec.mode == SessionMode.CHAT.value:
-                app.chat_manager.pause_for_handoff(sid)
-
-            provider_sid = rec.provider_session_id.strip()
-            if rec.agent_type == AgentType.CLAUDE.value:
-                resume_cmd: Optional[str] = (
-                    f"claude --resume {shlex.quote(provider_sid)}" if provider_sid else "claude"
-                )
-            elif rec.agent_type == AgentType.CODEX.value:
-                resume_cmd = f"codex resume {shlex.quote(provider_sid)}" if provider_sid else "codex"
-            else:
-                resume_cmd = rec.command or None
-
-            handoff_title = (
-                rec.title if rec.title.endswith("(Terminal)") else f"{rec.title} (Terminal)"
-            )
-            live_pty = app.pty_manager.create_session(
-                worktree_id=wt.id,
-                cwd=wt.path,
-                agent_type=rec.agent_type,
-                command_override=resume_cmd,
-                title=handoff_title,
-                provider_session_id=provider_sid,
-                model=rec.model,
-                permission_mode=rec.permission_mode,
-                title_source="user",
-            )
-            try:
-                app.store.create_session(live_pty.record)
-            except Exception:
-                app.pty_manager.terminate_session(live_pty.record.id, kill_tmux=True)
-                raise
-            app.broadcast_sessions_changed()
-            self._send_json(HTTPStatus.CREATED, {"session": live_pty.summary()})
             return
 
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "input" and method == "POST":

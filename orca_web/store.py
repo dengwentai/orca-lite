@@ -586,6 +586,26 @@ class Store:
                 ).fetchone()
             return _row_to_chat_message(row) if row is not None else None
 
+    def delete_chat_message(self, msg_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM chat_messages WHERE id = ?", (msg_id,))
+            return cur.rowcount > 0
+
+    def delete_chat_messages_from_seq(self, session_id: str, min_seq: int) -> int:
+        now = utc_now_iso()
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "DELETE FROM chat_messages WHERE session_id = ? AND seq >= ?",
+                    (session_id, int(min_seq)),
+                )
+                self._conn.execute(
+                    "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                    (now, session_id),
+                )
+            return cur.rowcount
+
     def list_notes(self, worktree_id: str) -> List[DiffNote]:
         with self._lock:
             rows = self._conn.execute(
