@@ -1,15 +1,16 @@
-# Orca Web (v0.2.0)
+# Orca Web
 
 Offline, zero-dependency Web ADE replicating [stablyai/orca](https://github.com/stablyai/orca), built for air-gapped Citrix Linux and macOS environments.
 
 - **Native Chat Web UI (zero prompt wrapping)**:
-  - **Claude Code (`2.1.x`)**: speaks Claude Code's native bidirectional `--input-format stream-json --output-format stream-json` protocol with streaming Markdown, collapsible thinking & `Worked for Xs` summaries, expandable tool cards (`Read`, `Edit`, `Bash`), interactive approval cards (`Allow` / `Allow for session` / `Deny`), permission modes (`Ask`, `Accept Edits`, `Plan`, `Full Access`), and `--resume`.
-  - **Codex CLI (`0.172.x`)**: speaks native `codex app-server` JSON-RPC 2.0 (with automatic fallback to `codex exec --json` on older CLIs) with streaming output, tool/command cards, interactive approvals, and `thread/resume`.
-  - **1-click Chat <-> Terminal handoff**: click **Terminal** on any Chat session to resume the exact same conversation in a raw PTY/`tmux` CLI (`claude --resume` / `codex resume`), or open standalone `Shell` / `Raw CLI` / `OpenCode` terminal tabs.
-- **Readable Session Identity & CLI History Import**: Auto-titles every session from its first prompt, supports inline double-click / `✎` rename, displays model and relative activity timestamps in the sidebar, and imports existing local `~/.claude/projects/` and `~/.codex/sessions/` conversations.
-- **Worktree File Explorer & Workspace Code Viewer**: Browse repo files (`Files` tab with instant search), open files side-by-side with Chat in `Split 2` / `Grid 4`, view offline syntax-highlighted code with line numbers, select lines to send `@file:L10-L24` to Chat, and inline edit/save (with read-only protection on files truncated at 512 KB).
-- **Orca Parallel Worktrees, Diff AI Notes & Dark/Light Themes**: Isolate parallel agents in Git worktrees, annotate unified diff lines and send review feedback straight into Chat or Terminal, and switch Dark/Light monochrome themes live (synced with `xterm.js`).
-- **Zero external runtime dependencies**: Pure Python 3.8+ standard library backend + vendored offline `@xterm/xterm@5.5.0` and `@xterm/addon-fit@0.10.0`. No Node.js, no Docker, no `sudo`, no CDN, no `backdrop-filter`.
+  - **Claude Code (`2.1.x`)**: speaks Claude Code's native bidirectional `--input-format stream-json --output-format stream-json` protocol with streaming Markdown, collapsible thinking & `Worked for Xs` summaries, expandable tool cards (`Read`, `Edit`, `Bash`), interactive approval cards (`Allow` / `Allow for session` / `Deny`), permission modes (`Ask`, `Accept Edits`, `Plan`, `Full Access`), mid-turn **Steer**, conversation **Rewind** (`--resume-session-at` / clean restart), and dynamic model & `--effort` switching.
+  - **Codex CLI (`0.172.x`)**: speaks native `codex app-server` JSON-RPC 2.0 (with automatic fallback to `codex exec --json`) with streaming output, tool/command cards, interactive approvals, mid-turn **Steer** (`turn/steer`), conversation **Rewind** (`thread/revert`), and dynamic `model/list` + `effort` switching.
+  - **Companion Shell Terminals**: open standalone `Shell` (`bash`/`zsh`) or `+ Custom` command terminals backed by `tmux` (when installed) or direct PTY alongside Chat and Code Viewer tabs.
+- **100% Dynamic Models & Reasoning Effort**: Queries models and supported reasoning effort levels live from your installed `claude` and `codex` CLIs (plus `~/.claude/settings.json`, `~/.codex/config.toml`, and gateway env vars) — zero hardcoded model presets, plus custom model ID input for internal LLM gateways.
+- **Offline KaTeX Math & Mermaid Diagrams**: Renders inline/display LaTeX (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) without mangling currency like `$4/$20`, and renders ```` ```mermaid ```` diagrams offline with Dark/Light theme switching and Source/Diagram toggle.
+- **Readable Session Identity & CLI History Import**: Auto-titles sessions from their first prompt, supports inline double-click / `✎` rename, displays model & relative timestamps in the sidebar, and imports existing local `~/.claude/projects/` and `~/.codex/sessions/` conversations.
+- **Worktree File Explorer, Code Viewer & Diff AI Notes**: Browse repo files (`Files` tab), open files side-by-side with Chat in `Split 2` / `Grid 4`, view offline syntax-highlighted code with line numbers, click local Markdown file links directly into Code Viewer & `Files`, select lines to send `@file:L10-L24` to Chat, edit/save (with read-only guard on files >512 KB), and annotate unified diffs with inline AI notes.
+- **Zero external runtime dependencies**: Pure Python 3.8+ standard library backend (`orca_web/chat/` modular package, `file_service.py`, `git_service.py`, `pty_manager.py`, `websocket.py`, `store.py`, `server.py`) + vendored offline `xterm.js`, `KaTeX`, and `Mermaid`. No Node.js, no Docker, no `sudo`, no CDN, no `backdrop-filter`.
 - **Shared-host Citrix security**: Binds `127.0.0.1` by default, enforces constant-time token auth (`HttpOnly; SameSite=Strict`), blocks cross-port `Origin` CSWSH/CSRF and non-JSON `POST`/`PUT`/`PATCH`, creates SQLite DB with `0700`/`0600` permissions, and redacts gateway tokens and proxy URL credentials.
 
 ## Quickstart (Offline Citrix Linux & macOS)
@@ -40,7 +41,7 @@ python3 orca_web.py --host 127.0.0.1 --port 18765 --token-file ~/.orca-web/token
 
 ### Internal LLM Gateway Environment
 
-Configure Claude Code and Codex in `~/.bashrc` / `~/.zshrc` before starting `orca_web.py`. Child Chat and PTY sessions inherit them directly with zero API proxying or prompt wrapping:
+Configure Claude Code and Codex in `~/.bashrc` / `~/.zshrc` before starting `orca_web.py`. Child Chat and Shell sessions inherit them directly with zero API proxying or prompt wrapping:
 
 ```bash
 export ANTHROPIC_BASE_URL="http://<internal-gateway>/anthropic"
@@ -62,8 +63,8 @@ Open **Env** in the bottom-left sidebar to verify inherited URLs and confirm tok
 | `--token` | auto-generated | Explicit auth token (prefer `ORCA_WEB_TOKEN` or `--token-file` on shared hosts) |
 | `--token-file` | none | Read auth token from a file |
 | `--no-auth` | false | Disable token auth (isolated single-user VMs only) |
-| `--db` | `~/.orca-web/orca.db` | SQLite database path (`0600`, auto-migrates v0.1 -> v0.2) |
-| `--no-tmux` | false | Force direct PTY mode for terminal tabs even when `tmux` is installed |
+| `--db` | `~/.orca-web/orca.db` | SQLite database path (`0600`, auto-migrates cleanly) |
+| `--no-tmux` | false | Force direct PTY mode for shell tabs even when `tmux` is installed |
 
 ## Tests
 
