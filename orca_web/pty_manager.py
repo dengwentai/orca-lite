@@ -514,6 +514,10 @@ class PtyManager:
         cols: int = 120,
         rows: int = 36,
         env_overrides: Optional[Dict[str, str]] = None,
+        provider_session_id: str = "",
+        model: str = "",
+        permission_mode: str = "default",
+        title_source: Optional[str] = None,
     ) -> PtySession:
         if not os.path.isdir(cwd):
             raise ValidationError(f"Worktree directory does not exist: {cwd}")
@@ -563,6 +567,7 @@ class PtyManager:
         os.close(slave_fd)
 
         display_title = (title or "").strip() or f"{agent_type}:{os.path.basename(argv[0])}"
+        now = utc_now_iso()
         record = SessionRecord(
             id=session_id,
             worktree_id=worktree_id,
@@ -572,7 +577,12 @@ class PtyManager:
             cwd=cwd,
             tmux_session=tmux_name,
             env_overrides_json=json.dumps(redact_env_overrides(clean_env)),
-            created_at=utc_now_iso(),
+            created_at=now,
+            provider_session_id=provider_session_id,
+            model=model,
+            permission_mode=permission_mode,
+            title_source=title_source if title_source is not None else "default",
+            updated_at=now,
         )
         live = PtySession(record, master_fd, proc, self._on_status_change)
         with self._lock:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import json
@@ -39,6 +39,18 @@ class SessionStatus(str, Enum):
     NEEDS_INPUT = "needs_input"
     IDLE = "idle"
     EXITED = "exited"
+
+
+class SessionMode(str, Enum):
+    CHAT = "chat"
+    TERMINAL = "terminal"
+
+
+class PermissionMode(str, Enum):
+    DEFAULT = "default"
+    ACCEPT_EDITS = "acceptEdits"
+    PLAN = "plan"
+    FULL = "full"
 
 
 class NoteStatus(str, Enum):
@@ -116,10 +128,18 @@ class SessionRecord:
     tmux_session: Optional[str]
     env_overrides_json: str
     created_at: str
+    mode: str = SessionMode.TERMINAL.value
+    provider_session_id: str = ""
+    model: str = ""
+    permission_mode: str = PermissionMode.DEFAULT.value
+    title_source: str = "default"
+    updated_at: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
         data["env_overrides_json"] = json.dumps(redact_env_overrides(self.env_overrides()))
+        if not data["updated_at"]:
+            data["updated_at"] = self.created_at
         return data
 
     def env_overrides(self) -> Dict[str, str]:
@@ -130,6 +150,37 @@ class SessionRecord:
         if not isinstance(parsed, dict):
             return {}
         return {str(k): str(v) for k, v in parsed.items()}
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    id: str
+    session_id: str
+    seq: int
+    role: str
+    kind: str
+    content: str
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    status: str = "done"
+    created_at: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PendingApproval:
+    request_id: str
+    session_id: str
+    tool_name: str
+    title: str
+    summary: str
+    input: Dict[str, Any]
+    status: str
+    created_at: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)

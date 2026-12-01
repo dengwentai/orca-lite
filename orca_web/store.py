@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -8,7 +9,17 @@ import threading
 from typing import Any, Dict, List, Optional
 import uuid
 
-from .models import DiffNote, NoteStatus, Repo, SessionRecord, Worktree, utc_now_iso
+from .models import (
+    ChatMessage,
+    DiffNote,
+    NoteStatus,
+    PermissionMode,
+    Repo,
+    SessionMode,
+    SessionRecord,
+    Worktree,
+    utc_now_iso,
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -38,8 +49,29 @@ CREATE TABLE IF NOT EXISTS sessions (
     cwd TEXT NOT NULL,
     tmux_session TEXT,
     env_overrides_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'terminal',
+    provider_session_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    permission_mode TEXT NOT NULL DEFAULT 'default',
+    title_source TEXT NOT NULL DEFAULT 'default',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'done',
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session_seq
+    ON chat_messages(session_id, seq);
 
 CREATE TABLE IF NOT EXISTS diff_notes (
     id TEXT PRIMARY KEY,
@@ -52,6 +84,29 @@ CREATE TABLE IF NOT EXISTS diff_notes (
     created_at TEXT NOT NULL
 );
 """
+
+_SESSION_V2_COLUMNS = (
+    ("mode", "TEXT NOT NULL DEFAULT 'terminal'"),
+    ("provider_session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("model", "TEXT NOT NULL DEFAULT ''"),
+    ("permission_mode", "TEXT NOT NULL DEFAULT 'default'"),
+    ("title_source", "TEXT NOT NULL DEFAULT 'default'"),
+    ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_UPDATABLE_SESSION_FIELDS = frozenset(
+    {
+        "title",
+        "mode",
+        "provider_session_id",
+        "model",
+        "permission_mode",
+        "title_source",
+        "updated_at",
+        "command",
+        "tmux_session",
+    }
+)
 
 
 def _new_id() -> str:
@@ -81,6 +136,7 @@ def _row_to_worktree(row: sqlite3.Row) -> Worktree:
 
 
 def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+    created_at = row["created_at"]
     return SessionRecord(
         id=row["id"],
         worktree_id=row["worktree_id"],
@@ -90,6 +146,36 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         cwd=row["cwd"],
         tmux_session=row["tmux_session"],
         env_overrides_json=row["env_overrides_json"],
+        created_at=created_at,
+        mode=row["mode"] or SessionMode.TERMINAL.value,
+        provider_session_id=row["provider_session_id"] or "",
+        model=row["model"] or "",
+        permission_mode=row["permission_mode"] or PermissionMode.DEFAULT.value,
+        title_source=row["title_source"] or "default",
+        updated_at=row["updated_at"] or created_at,
+    )
+
+
+def _parse_metadata_json(raw: Optional[str]) -> Dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _row_to_chat_message(row: sqlite3.Row) -> ChatMessage:
+    return ChatMessage(
+        id=row["id"],
+        session_id=row["session_id"],
+        seq=int(row["seq"]),
+        role=row["role"],
+        kind=row["kind"],
+        content=row["content"],
+        metadata=_parse_metadata_json(row["metadata_json"]),
+        status=row["status"],
         created_at=row["created_at"],
     )
 
@@ -148,9 +234,20 @@ class Store:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_schema()
             self._conn.commit()
         if resolved_file is not None:
             _harden_db_permissions(resolved_file)
+
+    def _migrate_schema(self) -> None:
+        rows = self._conn.execute("PRAGMA table_info(sessions)").fetchall()
+        existing_cols = {row["name"] for row in rows}
+        for col_name, col_def in _SESSION_V2_COLUMNS:
+            if col_name not in existing_cols:
+                self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
+        self._conn.execute(
+            "UPDATE sessions SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -301,11 +398,15 @@ class Store:
             return cur.rowcount > 0
 
     def create_session(self, record: SessionRecord) -> SessionRecord:
+        updated_at = record.updated_at or record.created_at
         with self._lock:
             with self._conn:
                 self._conn.execute(
-                    "INSERT INTO sessions (id, worktree_id, title, agent_type, command, cwd, tmux_session, env_overrides_json, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO sessions ("
+                    "id, worktree_id, title, agent_type, command, cwd, tmux_session, "
+                    "env_overrides_json, created_at, mode, provider_session_id, model, "
+                    "permission_mode, title_source, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -316,9 +417,40 @@ class Store:
                         record.tmux_session,
                         record.env_overrides_json,
                         record.created_at,
+                        record.mode,
+                        record.provider_session_id,
+                        record.model,
+                        record.permission_mode,
+                        record.title_source,
+                        updated_at,
                     ),
                 )
             return record
+
+    def update_session(self, session_id: str, **fields: Any) -> Optional[SessionRecord]:
+        updates: Dict[str, Any] = {}
+        for key, value in fields.items():
+            if key not in _UPDATABLE_SESSION_FIELDS:
+                raise ValueError(f"Unsupported session field: {key}")
+            updates[key] = value
+        if not updates:
+            return self.get_session(session_id)
+        if "updated_at" not in updates:
+            updates["updated_at"] = utc_now_iso()
+        set_clause = ", ".join(f"{col} = ?" for col in updates)
+        params = list(updates.values()) + [session_id]
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    f"UPDATE sessions SET {set_clause} WHERE id = ?",
+                    params,
+                )
+                if cur.rowcount == 0:
+                    return None
+                row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
+            return _row_to_session(row) if row is not None else None
 
     def list_sessions(self, worktree_id: Optional[str] = None) -> List[SessionRecord]:
         with self._lock:
@@ -345,6 +477,109 @@ class Store:
             with self._conn:
                 cur = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             return cur.rowcount > 0
+
+    def list_chat_messages(self, session_id: str) -> List[ChatMessage]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, created_at ASC",
+                (session_id,),
+            ).fetchall()
+            return [_row_to_chat_message(r) for r in rows]
+
+    def get_chat_message(self, msg_id: str) -> Optional[ChatMessage]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM chat_messages WHERE id = ?", (msg_id,)
+            ).fetchone()
+            return _row_to_chat_message(row) if row is not None else None
+
+    def append_chat_message(
+        self,
+        session_id: str,
+        role: str,
+        kind: str,
+        content: str,
+        metadata: Optional[Dict[str, Any]] = None,
+        status: str = "done",
+        msg_id: Optional[str] = None,
+        created_at: Optional[str] = None,
+    ) -> ChatMessage:
+        message_id = msg_id or _new_id()
+        now = created_at or utc_now_iso()
+        meta_dict = dict(metadata) if metadata else {}
+        meta_json = json.dumps(meta_dict, separators=(",", ":"))
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM chat_messages WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                next_seq = int(row["max_seq"]) + 1 if row is not None else 1
+                self._conn.execute(
+                    "INSERT INTO chat_messages "
+                    "(id, session_id, seq, role, kind, content, metadata_json, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        message_id,
+                        session_id,
+                        next_seq,
+                        role,
+                        kind,
+                        content,
+                        meta_json,
+                        status,
+                        now,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                    (now, session_id),
+                )
+        return ChatMessage(
+            id=message_id,
+            session_id=session_id,
+            seq=next_seq,
+            role=role,
+            kind=kind,
+            content=content,
+            metadata=meta_dict,
+            status=status,
+            created_at=now,
+        )
+
+    def update_chat_message(
+        self,
+        msg_id: str,
+        content: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        status: Optional[str] = None,
+    ) -> Optional[ChatMessage]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if content is not None:
+            clauses.append("content = ?")
+            params.append(content)
+        if metadata is not None:
+            clauses.append("metadata_json = ?")
+            params.append(json.dumps(metadata, separators=(",", ":")))
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if not clauses:
+            return self.get_chat_message(msg_id)
+        params.append(msg_id)
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    f"UPDATE chat_messages SET {', '.join(clauses)} WHERE id = ?",
+                    params,
+                )
+                if cur.rowcount == 0:
+                    return None
+                row = self._conn.execute(
+                    "SELECT * FROM chat_messages WHERE id = ?", (msg_id,)
+                ).fetchone()
+            return _row_to_chat_message(row) if row is not None else None
 
     def list_notes(self, worktree_id: str) -> List[DiffNote]:
         with self._lock:
