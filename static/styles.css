@@ -3190,6 +3190,18 @@ body {
 .md-link {
   color: var(--tok-fn);
   text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md-file-link {
+  display: inline;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
 }
 
 .md-inline-code {

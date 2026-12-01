@@ -1285,14 +1285,31 @@ function openFileTab(worktreeId, relPath, { lineStart = null, lineEnd = null } =
   const targetEntry =
     getAllWorktrees().find((e) => e.worktree.id === targetWtId) || getActiveContext();
   let rawPath = String(relPath).trim();
-  if (targetEntry && targetEntry.worktree && targetEntry.worktree.path) {
-    const wtRoot = String(targetEntry.worktree.path).replace(/\/+$/, "");
-    const prefix = `${wtRoot}/`;
-    if (wtRoot && rawPath.startsWith(prefix)) {
-      rawPath = rawPath.slice(prefix.length);
+  if (rawPath.toLowerCase().startsWith("file://")) {
+    rawPath = rawPath.slice(7);
+    try {
+      rawPath = decodeURIComponent(rawPath);
+    } catch {
+      return;
     }
   }
-  const cleanPath = rawPath.replace(/^\/+/, "");
+  if (targetEntry && targetEntry.worktree && targetEntry.worktree.path) {
+    const wtRoot = String(targetEntry.worktree.path).replace(/\/+$/, "");
+    const roots = [wtRoot];
+    if (wtRoot.startsWith("/private/")) {
+      roots.push(wtRoot.slice("/private".length));
+    } else if (wtRoot.startsWith("/")) {
+      roots.push(`/private${wtRoot}`);
+    }
+    for (const root of roots) {
+      const prefix = `${root}/`;
+      if (root && rawPath.startsWith(prefix)) {
+        rawPath = rawPath.slice(prefix.length);
+        break;
+      }
+    }
+  }
+  const cleanPath = rawPath.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
   if (!cleanPath) {
     return;
   }
@@ -1319,11 +1336,33 @@ function openFileTab(worktreeId, relPath, { lineStart = null, lineEnd = null } =
   ensureItemVisible(existing.id, { companionId: state.activeSessionId });
   renderSessionTabs();
   renderTerminalStage();
-  if (state.inspector.tab === "files") {
-    renderInspector();
-  }
+  revealFileInExplorer(targetWtId, cleanPath);
   if (lineStart) {
     codeViewerManager.selectLines(existing.id, lineStart, lineEnd || lineStart);
+  }
+}
+
+async function revealFileInExplorer(worktreeId, cleanPath) {
+  if (state.activeWorktreeId !== worktreeId) {
+    return;
+  }
+  if (state.fileExplorer.worktreeId !== worktreeId) {
+    state.fileExplorer = createFileExplorerState();
+    state.fileExplorer.worktreeId = worktreeId;
+  }
+  const parts = cleanPath.split("/");
+  const parentDirs = [];
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const dir = parts.slice(0, i + 1).join("/");
+    state.fileExplorer.expandedDirs.add(dir);
+    parentDirs.push(dir);
+  }
+  if (state.inspector.tab === "files") {
+    renderInspector();
+    await loadFileExplorerDir("");
+    for (const dir of parentDirs) {
+      await loadFileExplorerDir(dir);
+    }
   }
 }
 

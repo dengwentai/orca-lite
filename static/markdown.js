@@ -428,22 +428,57 @@ export function highlightCode(code, language = "text") {
   return highlightCodeLines(code, language).join("\n");
 }
 
-function isSafeHref(href) {
+function isSafeExternalHref(href) {
   const clean = String(href || "").trim().toLowerCase();
   if (!clean) {
     return false;
   }
-  if (
-    clean.startsWith("https:") ||
-    clean.startsWith("http:") ||
+  return (
+    clean.startsWith("https://") ||
+    clean.startsWith("http://") ||
     clean.startsWith("mailto:") ||
-    clean.startsWith("/") ||
-    clean.startsWith("#") ||
-    clean.startsWith("./")
-  ) {
-    return true;
+    clean.startsWith("#")
+  );
+}
+
+function parseLocalFileHref(href) {
+  let raw = String(href || "").trim();
+  if (!raw || raw.startsWith("#") || raw.startsWith("//")) {
+    return null;
   }
-  return false;
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("file://")) {
+    raw = raw.slice(7);
+    try {
+      raw = decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+    return null;
+  }
+
+  let lineStart = null;
+  let lineEnd = null;
+  const hashMatch = raw.match(/#L(\d+)(?:-L?(\d+))?$/i);
+  if (hashMatch) {
+    lineStart = Number(hashMatch[1]);
+    lineEnd = hashMatch[2] ? Number(hashMatch[2]) : lineStart;
+    raw = raw.slice(0, hashMatch.index);
+  } else {
+    const colonMatch = raw.match(/:(\d+)(?:-(\d+))?$/);
+    if (colonMatch) {
+      lineStart = Number(colonMatch[1]);
+      lineEnd = colonMatch[2] ? Number(colonMatch[2]) : lineStart;
+      raw = raw.slice(0, colonMatch.index);
+    }
+  }
+
+  raw = raw.split("?")[0].split("#")[0].trim();
+  if (!raw || raw.includes("..")) {
+    return null;
+  }
+  return { path: raw, lineStart, lineEnd };
 }
 
 function renderInline(text) {
@@ -458,10 +493,17 @@ function renderInline(text) {
 
   html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
     const unescapedHref = href.replace(/&amp;/g, "&");
-    if (!isSafeHref(unescapedHref)) {
-      return label;
+    if (isSafeExternalHref(unescapedHref)) {
+      return `<a class="md-link" href="${escapeHtml(unescapedHref)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     }
-    return `<a class="md-link" href="${escapeHtml(unescapedHref)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    const localFile = parseLocalFileHref(unescapedHref);
+    if (localFile) {
+      const lineAttrs = localFile.lineStart
+        ? ` data-line-start="${localFile.lineStart}" data-line-end="${localFile.lineEnd || localFile.lineStart}"`
+        : "";
+      return `<button type="button" class="md-link md-file-link" data-action="open-file" data-path="${escapeHtml(localFile.path)}"${lineAttrs}>${label}</button>`;
+    }
+    return label;
   });
 
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
