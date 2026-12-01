@@ -1344,6 +1344,61 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
         self.assertEqual(status, 200)
         self.assertEqual([f["path"] for f in diff["files"]], ["assets/my logo.png"])
 
+    def test_diff_handles_unicode_separators_crlf_and_user_diff_config(self) -> None:
+        special = self.repo_dir / "special.py"
+        special.write_text(
+            "alpha = 'a\u2028b'\nbeta = 'old'\ngamma = 'c\x0cd'\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "special.py"], cwd=str(self.repo_dir), check=True)
+        subprocess.run(["git", "commit", "-m", "add special"], cwd=str(self.repo_dir), check=True, capture_output=True)
+
+        special.write_text(
+            "alpha = 'a\u2028b'\nbeta = 'new\u2028+frag\x0c-tail'\ngamma = 'c\x0cd'\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "config", "diff.noprefix", "true"], cwd=str(self.repo_dir), check=True)
+        subprocess.run(["git", "config", "diff.external", "/bin/false"], cwd=str(self.repo_dir), check=True)
+
+        expected_lines = [
+            {"type": "context", "old_line": 1, "new_line": 1, "content": "alpha = 'a\u2028b'"},
+            {"type": "del", "old_line": 2, "new_line": None, "content": "beta = 'old'"},
+            {"type": "add", "old_line": None, "new_line": 2, "content": "beta = 'new\u2028+frag\x0c-tail'"},
+            {"type": "context", "old_line": 3, "new_line": 3, "content": "gamma = 'c\x0cd'"},
+        ]
+
+        unstaged = git_service.get_diff(str(self.repo_dir), staged=False)
+        self.assertEqual([f["path"] for f in unstaged["files"]], ["special.py"])
+        entry = unstaged["files"][0]
+        self.assertEqual(entry["status"], "modified")
+        self.assertEqual(entry["additions"], 1)
+        self.assertEqual(entry["deletions"], 1)
+        self.assertEqual(len(entry["hunks"]), 1)
+        self.assertEqual(entry["hunks"][0]["lines"], expected_lines)
+
+        subprocess.run(["git", "add", "special.py"], cwd=str(self.repo_dir), check=True)
+        staged = git_service.get_diff(str(self.repo_dir), staged=True)
+        self.assertEqual([f["path"] for f in staged["files"]], ["special.py"])
+        self.assertEqual(staged["files"][0]["hunks"][0]["lines"], expected_lines)
+
+        crlf_parsed = git_service._parse_unified_diff(
+            "diff --git a/crlf.txt b/crlf.txt\r\n"
+            "--- a/crlf.txt\r\n"
+            "+++ b/crlf.txt\r\n"
+            "@@ -1 +1 @@\r\n"
+            "-old\r\n"
+            "+new\rinner\r\n"
+        )
+        self.assertEqual(len(crlf_parsed), 1)
+        self.assertEqual(crlf_parsed[0]["path"], "crlf.txt")
+        self.assertEqual(
+            crlf_parsed[0]["hunks"][0]["lines"],
+            [
+                {"type": "del", "old_line": 1, "new_line": None, "content": "old"},
+                {"type": "add", "old_line": None, "new_line": 1, "content": "new\rinner"},
+            ],
+        )
+
     def test_tmux_reporting_nested_strip_reattach_and_orphan_kill(self) -> None:
         fake_bin = self.tmp_dir / "fake_bin"
         fake_bin.mkdir()
