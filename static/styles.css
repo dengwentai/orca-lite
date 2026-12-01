@@ -213,7 +213,7 @@ body {
 
 .app-shell {
   display: grid;
-  grid-template-columns: 256px minmax(0, 1fr) 392px;
+  grid-template-columns: 256px minmax(0, 1fr) var(--inspector-width, 420px);
   width: 100%;
   height: 100vh;
   background: var(--bg-canvas);
@@ -228,7 +228,7 @@ body {
 }
 
 .app-shell.sidebar-collapsed {
-  grid-template-columns: minmax(0, 1fr) 392px;
+  grid-template-columns: minmax(0, 1fr) var(--inspector-width, 420px);
 }
 
 .app-shell.sidebar-collapsed.inspector-collapsed {
@@ -1290,12 +1290,52 @@ body {
 }
 
 .inspector {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   background: var(--bg-workspace);
   border-left: 1px solid var(--border);
+}
+
+.inspector-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 20;
+  touch-action: none;
+}
+
+.inspector-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.inspector-resizer:hover::after {
+  background: var(--border-strong);
+}
+
+.inspector-resizer.dragging::after {
+  background: var(--text-muted);
+}
+
+body.is-resizing-inspector {
+  user-select: none;
+  cursor: col-resize;
+}
+
+body.is-resizing-inspector * {
+  cursor: col-resize !important;
 }
 
 .inspector-tabs {
@@ -1350,6 +1390,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 7px 10px;
   border-bottom: 1px solid var(--border);
@@ -1359,8 +1400,15 @@ body {
 
 .inspector-toolbar-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   align-items: center;
+}
+
+.diff-wrap-btn.active {
+  background: var(--bg-sidebar-active);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 .diff-file-list {
@@ -1442,7 +1490,8 @@ body {
 .diff-viewer {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -1451,22 +1500,62 @@ body {
 }
 
 .diff-file-card {
+  flex: 0 0 auto;
+  overflow: visible;
   border: 1px solid var(--border);
   border-radius: 8px;
-  overflow: hidden;
   background: var(--bg-workspace);
 }
 
 .diff-file-card-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
-  background: var(--bg-card);
+  padding: 6px 8px;
+  background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
+  border-radius: 7px 7px 0 0;
   font-family: var(--font-mono);
   font-size: 11.5px;
+}
+
+.diff-file-card.collapsed .diff-file-card-header {
+  border-bottom: none;
+  border-radius: 7px;
+}
+
+.diff-card-header-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.diff-card-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.diff-collapse-chevron {
+  color: var(--text-faint);
+  flex-shrink: 0;
+  transition: transform 0.12s ease;
+}
+
+.diff-file-card:not(.collapsed) .diff-collapse-chevron {
+  transform: rotate(90deg);
+}
+
+.diff-file-body {
+  border-radius: 0 0 7px 7px;
+  overflow: hidden;
 }
 
 .diff-stats {
@@ -1491,10 +1580,22 @@ body {
   font-size: 11px;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.diff-file-body > .diff-hunk-header:first-child {
+  border-top: none;
+}
+
+.diff-table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
 }
 
 .diff-table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -1510,13 +1611,15 @@ body {
 }
 
 .diff-gutter {
-  width: 34px;
+  width: 40px;
+  min-width: 40px;
   padding: 1px 6px;
   text-align: right;
   color: var(--text-faint);
   user-select: none;
   vertical-align: top;
   border-right: 1px solid var(--border);
+  white-space: nowrap;
 }
 
 .diff-line-add .diff-gutter {
@@ -1528,9 +1631,25 @@ body {
 }
 
 .diff-code {
-  padding: 1px 8px 1px 4px;
+  padding: 1px 10px 1px 6px;
+  white-space: pre;
+  word-break: normal;
+  tab-size: 2;
+}
+
+.diff-viewer.diff-wrap .diff-table {
+  width: 100%;
+  table-layout: fixed;
+}
+
+.diff-viewer.diff-wrap .diff-code {
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+
+.diff-viewer.diff-wrap .diff-hunk-header {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .diff-prefix {
@@ -2035,7 +2154,7 @@ body {
 
 @media (max-width: 1100px) {
   .app-shell {
-    grid-template-columns: 224px minmax(0, 1fr) 336px;
+    grid-template-columns: 224px minmax(0, 1fr) min(var(--inspector-width, 360px), 45vw);
   }
 
   .app-shell.inspector-collapsed {
@@ -2043,7 +2162,7 @@ body {
   }
 
   .app-shell.sidebar-collapsed {
-    grid-template-columns: minmax(0, 1fr) 336px;
+    grid-template-columns: minmax(0, 1fr) min(var(--inspector-width, 360px), 45vw);
   }
 
   .app-shell.sidebar-collapsed.inspector-collapsed {

@@ -14,6 +14,7 @@ function linePrefix(type) {
 }
 
 const OPEN_FILE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
+const CHEVRON_SVG = `<svg class="diff-collapse-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
 
 function renderFileList(gitStatus, selectedFilePath) {
   const files = (gitStatus && gitStatus.files) || [];
@@ -65,8 +66,16 @@ function renderFileList(gitStatus, selectedFilePath) {
 }
 
 function renderDiffViewer(state) {
-  const { diffFiles, diffMode, selectedFilePath, gitStatus, loading } = state;
-  if (loading && diffFiles.length === 0) {
+  const {
+    diffFiles,
+    diffMode,
+    selectedFilePath,
+    gitStatus,
+    loading,
+    diffLoaded,
+    collapsedDiffFiles,
+  } = state;
+  if (loading && !diffLoaded) {
     return `<div class="inspector-empty">Loading diff...</div>`;
   }
 
@@ -94,50 +103,75 @@ function renderDiffViewer(state) {
 
   return diffFiles
     .map((file) => {
-      const hunksHtml = (file.hunks || [])
-        .map((hunk) => {
-          const rowsHtml = (hunk.lines || [])
-            .map((line) => {
-              const rowClass =
-                line.type === "add"
-                  ? " diff-line-add"
-                  : line.type === "del"
-                    ? " diff-line-del"
-                    : "";
+      const isCollapsed = collapsedDiffFiles.has(file.path);
+      let bodyHtml = "";
+      if (!isCollapsed) {
+        const hunksHtml = (file.hunks || [])
+          .map((hunk) => {
+            const rowsHtml = (hunk.lines || [])
+              .map((line) => {
+                const rowClass =
+                  line.type === "add"
+                    ? " diff-line-add"
+                    : line.type === "del"
+                      ? " diff-line-del"
+                      : "";
 
-              return `
-                <tr class="diff-line${rowClass}">
-                  <td class="diff-gutter">${line.old_line ?? ""}</td>
-                  <td class="diff-gutter">${line.new_line ?? ""}</td>
-                  <td class="diff-code"><span class="diff-prefix">${linePrefix(line.type)}</span>${escapeHtml(line.content)}</td>
-                </tr>
-              `;
-            })
-            .join("");
+                return `
+                  <tr class="diff-line${rowClass}">
+                    <td class="diff-gutter">${line.old_line ?? ""}</td>
+                    <td class="diff-gutter">${line.new_line ?? ""}</td>
+                    <td class="diff-code"><span class="diff-prefix">${linePrefix(line.type)}</span>${escapeHtml(line.content)}</td>
+                  </tr>
+                `;
+              })
+              .join("");
 
-          return `
-            <div class="diff-hunk-header">${escapeHtml(hunk.header)}</div>
-            <table class="diff-table"><tbody>${rowsHtml}</tbody></table>
-          `;
-        })
-        .join("");
+            return `
+              <div class="diff-hunk-header">${escapeHtml(hunk.header)}</div>
+              <div class="diff-table-wrap"><table class="diff-table"><tbody>${rowsHtml}</tbody></table></div>
+            `;
+          })
+          .join("");
+
+        bodyHtml = `<div class="diff-file-body">${hunksHtml || `<div class="inspector-empty">Binary or empty diff.</div>`}</div>`;
+      }
+
+      const stageActionBtn =
+        diffMode === "staged"
+          ? `<button type="button" class="icon-btn icon-btn-xs" data-action="unstage-file" data-path="${escapeHtml(file.path)}" title="Unstage file">&minus;</button>`
+          : `<button type="button" class="icon-btn icon-btn-xs" data-action="stage-file" data-path="${escapeHtml(file.path)}" title="Stage file">+</button>`;
 
       return `
-        <div class="diff-file-card">
+        <div class="diff-file-card${isCollapsed ? " collapsed" : ""}">
           <div class="diff-file-card-header">
-            <button
-              type="button"
-              class="diff-card-path-btn"
-              data-action="open-explorer-file"
-              data-path="${escapeHtml(file.path)}"
-              title="Open ${escapeHtml(file.path)} in Code Viewer"
-            >${escapeHtml(file.path)}</button>
-            <span class="diff-stats">
-              <span class="stat-add">+${file.additions || 0}</span>
-              <span class="stat-del">-${file.deletions || 0}</span>
-            </span>
+            <div class="diff-card-header-left">
+              <button
+                type="button"
+                class="icon-btn icon-btn-xs"
+                data-action="toggle-diff-file"
+                data-path="${escapeHtml(file.path)}"
+                data-testid="diff-file-collapse-btn"
+                aria-expanded="${isCollapsed ? "false" : "true"}"
+                title="${isCollapsed ? "Expand diff" : "Collapse diff"}"
+              >${CHEVRON_SVG}</button>
+              <button
+                type="button"
+                class="diff-card-path-btn"
+                data-action="open-explorer-file"
+                data-path="${escapeHtml(file.path)}"
+                title="Open ${escapeHtml(file.path)} in Code Viewer"
+              >${escapeHtml(file.path)}</button>
+            </div>
+            <div class="diff-card-header-right">
+              <span class="diff-stats">
+                <span class="stat-add">+${file.additions || 0}</span>
+                <span class="stat-del">-${file.deletions || 0}</span>
+              </span>
+              ${stageActionBtn}
+            </div>
           </div>
-          ${hunksHtml || `<div class="inspector-empty">Binary or empty diff.</div>`}
+          ${bodyHtml}
         </div>
       `;
     })
@@ -147,6 +181,9 @@ function renderDiffViewer(state) {
 function renderChangesTab(state) {
   const unstagedActive = state.diffMode === "unstaged" ? " active" : "";
   const stagedActive = state.diffMode === "staged" ? " active" : "";
+  const wrapActive = state.diffWrap ? " active" : "";
+  const wrapPressed = state.diffWrap ? "true" : "false";
+  const diffViewerClass = state.diffWrap ? "diff-viewer diff-wrap" : "diff-viewer";
   const clearFilterBtn = state.selectedFilePath
     ? `<button type="button" class="btn btn-ghost btn-xs" data-action="clear-file-filter">All files</button>`
     : "";
@@ -159,6 +196,7 @@ function renderChangesTab(state) {
       </div>
       <div class="inspector-toolbar-actions">
         ${clearFilterBtn}
+        <button type="button" class="btn btn-ghost btn-xs diff-wrap-btn${wrapActive}" data-action="toggle-diff-wrap" data-testid="diff-wrap-toggle" aria-pressed="${wrapPressed}" title="Toggle line wrapping">Wrap</button>
         <button type="button" class="btn btn-secondary btn-xs" data-action="stage-all" data-testid="stage-all-btn">Stage All</button>
         <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-git" data-testid="refresh-git-btn">Refresh</button>
       </div>
@@ -166,7 +204,7 @@ function renderChangesTab(state) {
     <div class="diff-file-list" data-testid="diff-file-list">
       ${renderFileList(state.gitStatus, state.selectedFilePath)}
     </div>
-    <div class="diff-viewer" data-testid="diff-viewer">
+    <div class="${diffViewerClass}" data-testid="diff-viewer">
       ${renderDiffViewer(state)}
     </div>
   `;
@@ -279,6 +317,14 @@ export function bindInspectorEvents(container, handlers) {
     }
     if (action === "set-diff-mode") {
       handlers.onSetDiffMode(actionEl.dataset.mode);
+      return;
+    }
+    if (action === "toggle-diff-wrap") {
+      handlers.onToggleDiffWrap();
+      return;
+    }
+    if (action === "toggle-diff-file") {
+      handlers.onToggleDiffFile(actionEl.dataset.path);
       return;
     }
     if (action === "stage-all") {
