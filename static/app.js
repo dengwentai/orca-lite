@@ -2,6 +2,8 @@ import { api, buildWsUrl, setUnauthorizedHandler } from "./api.js";
 import { bindInspectorEvents, escapeHtml, renderInspectorBody } from "./diff_review.js";
 import { TerminalManager } from "./terminal.js";
 
+const THEME_STORAGE_KEY = "orca_web_theme";
+
 const LAYOUT_CAPACITY = {
   single: 1,
   split2: 2,
@@ -9,15 +11,18 @@ const LAYOUT_CAPACITY = {
 };
 
 const STATUS_LABEL = {
-  running: "Running",
+  running: "Working",
   needs_input: "Needs You",
-  idle: "Idle",
+  idle: "Ready",
   exited: "Exited",
 };
 
 const MAX_EVENTS_FAILED_OPENS = 3;
 
 const state = {
+  theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
+  sidebarCollapsed: false,
+  searchQuery: "",
   authLocked: false,
   health: {
     version: "0.1.0",
@@ -57,8 +62,15 @@ const dom = {
   authForm: document.getElementById("auth-form"),
   authTokenInput: document.getElementById("auth-token-input"),
   authError: document.getElementById("auth-error"),
+  authThemeBtn: document.getElementById("auth-theme-btn"),
   appShell: document.getElementById("app-shell"),
   appVersion: document.getElementById("app-version"),
+  themeToggleBtn: document.getElementById("theme-toggle-btn"),
+  footerThemeBtn: document.getElementById("footer-theme-btn"),
+  themeModeLabel: document.getElementById("theme-mode-label"),
+  sidebarCollapseBtn: document.getElementById("sidebar-collapse-btn"),
+  sidebarExpandBtn: document.getElementById("sidebar-expand-btn"),
+  sidebarSearchInput: document.getElementById("sidebar-search-input"),
   addRepoBtn: document.getElementById("add-repo-btn"),
   refreshFleetBtn: document.getElementById("refresh-fleet-btn"),
   needsYouStrip: document.getElementById("needs-you-strip"),
@@ -95,8 +107,10 @@ const dom = {
   worktreeModalTitle: document.getElementById("worktree-modal-title"),
   worktreeForm: document.getElementById("worktree-form"),
   wtRepoIdInput: document.getElementById("wt-repo-id-input"),
+  wtRepoNameDisplay: document.getElementById("wt-repo-name-display"),
   wtBranchInput: document.getElementById("wt-branch-input"),
   wtBaseInput: document.getElementById("wt-base-input"),
+  wtAgentSelect: document.getElementById("wt-agent-select"),
   customCmdModal: document.getElementById("custom-cmd-modal"),
   customCmdForm: document.getElementById("custom-cmd-form"),
   customCmdInput: document.getElementById("custom-cmd-input"),
@@ -123,6 +137,75 @@ const terminalManager = new TerminalManager({
     scheduleFleetRefresh();
   },
 });
+
+function renderAgentIcon(agentType, size = 12) {
+  const kind = String(agentType || "").toLowerCase();
+  if (kind === "claude") {
+    return `<svg class="agent-svg agent-claude" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2"></path></svg>`;
+  }
+  if (kind === "codex") {
+    return `<svg class="agent-svg agent-codex" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"></circle><path d="M8 2.5a3 3 0 0 1 2.6 4.5L5.4 9a3 3 0 0 0 2.6 4.5"></path></svg>`;
+  }
+  if (kind === "opencode") {
+    return `<svg class="agent-svg agent-opencode" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 4.5L2.2 8l3.3 3.5M10.5 4.5L13.8 8l-3.3 3.5M9 3.5L7 12.5"></path></svg>`;
+  }
+  if (kind === "shell") {
+    return `<svg class="agent-svg agent-shell" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
+  }
+  return `<svg class="agent-svg agent-custom" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2"></rect><path d="M5.5 6.5L7.5 8l-2 1.5M9 9.5h2"></path></svg>`;
+}
+
+function renderStatusGlyph(status, { withDataAttr = false } = {}) {
+  const normalized = status || "idle";
+  const attr = withDataAttr ? " data-pane-dot" : "";
+  if (normalized === "running") {
+    return `<span class="status-glyph status-running" title="Working"${attr}><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12.8 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg></span>`;
+  }
+  return `<span class="status-dot status-${escapeHtml(normalized)}" title="${escapeHtml(STATUS_LABEL[normalized] || normalized)}"${attr}></span>`;
+}
+
+function resolveWorktreeStatus(sessions) {
+  if (!sessions || sessions.length === 0) {
+    return "empty";
+  }
+  if (sessions.some((s) => s.status === "needs_input")) {
+    return "needs_input";
+  }
+  if (sessions.some((s) => s.status === "running")) {
+    return "running";
+  }
+  if (sessions.some((s) => s.status === "idle")) {
+    return "idle";
+  }
+  return "exited";
+}
+
+function applyTheme(theme, { persist = true } = {}) {
+  const next = theme === "light" ? "light" : "dark";
+  state.theme = next;
+  document.documentElement.dataset.theme = next;
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {}
+  }
+  terminalManager.setTheme(next);
+  const nextLabel = next === "dark" ? "Switch to Light theme" : "Switch to Dark theme";
+  dom.themeToggleBtn.title = nextLabel;
+  dom.footerThemeBtn.title = nextLabel;
+  dom.themeModeLabel.textContent = next === "dark" ? "Dark" : "Light";
+}
+
+function toggleTheme() {
+  applyTheme(state.theme === "dark" ? "light" : "dark", { persist: true });
+}
+
+function setSidebarCollapsed(collapsed) {
+  state.sidebarCollapsed = Boolean(collapsed);
+  dom.appShell.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+  dom.sidebarExpandBtn.classList.toggle("hidden", !state.sidebarCollapsed);
+  terminalManager.fitVisible(getVisibleSessions().map((s) => s.id));
+}
 
 function showToast(message, kind = "info") {
   const el = document.createElement("div");
@@ -243,8 +326,8 @@ function renderHealth() {
   dom.detectedAgentsRow.innerHTML = agents
     .map((agent) => {
       const cls = agent.available ? "available" : "missing";
-      const dot = agent.available ? "status-running" : "status-exited";
-      return `<span class="agent-detect-pill ${cls}" title="${escapeHtml(agent.path || "Not found on PATH")}"><span class="status-dot ${dot}"></span>${escapeHtml(agent.id)}</span>`;
+      const dot = agent.available ? "status-idle" : "status-empty";
+      return `<span class="agent-strip-item ${cls}" title="${escapeHtml(agent.path || "Not found on PATH")}">${renderAgentIcon(agent.id, 11)}<span>${escapeHtml(agent.id)}</span><span class="status-dot ${dot}"></span></span>`;
     })
     .join("");
 
@@ -261,11 +344,13 @@ function renderHealth() {
   }
 
   if (state.health.tmux_available) {
-    dom.tmuxBadge.textContent = "tmux: persistent";
+    dom.tmuxBadge.textContent = "tmux: on";
     dom.tmuxBadge.className = "meta-badge ok";
+    dom.tmuxBadge.title = "Persistent tmux PTY backend active";
   } else {
-    dom.tmuxBadge.textContent = "tmux: direct PTY";
+    dom.tmuxBadge.textContent = "direct PTY";
     dom.tmuxBadge.className = "meta-badge warn";
+    dom.tmuxBadge.title = "Direct PTY backend (tmux not found)";
   }
 }
 
@@ -292,14 +377,58 @@ function renderNeedsYou() {
         data-testid="needs-you-item-${escapeHtml(session.id)}"
       >
         <div class="needs-you-main">
-          <span class="needs-you-title">${escapeHtml(session.title || session.agent_type)}</span>
+          <span class="needs-you-title">
+            ${renderAgentIcon(session.agent_type, 11)}
+            <span>${escapeHtml(session.title || session.agent_type)}</span>
+          </span>
           <span class="needs-you-sub">${escapeHtml(repo.name)} · ${escapeHtml(worktree.branch)}</span>
         </div>
-        <span class="agent-badge">${escapeHtml(session.agent_type)}</span>
+        <span class="needs-you-pill">Jump</span>
       </button>
     `
     )
     .join("");
+}
+
+function filterReposByQuery(repos, query) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return repos;
+  }
+  const filtered = [];
+  for (const repo of repos) {
+    const repoMatch =
+      (repo.name || "").toLowerCase().includes(needle) ||
+      (repo.path || "").toLowerCase().includes(needle);
+    if (repoMatch) {
+      filtered.push(repo);
+      continue;
+    }
+    const matchedWorktrees = (repo.worktrees || [])
+      .map((wt) => {
+        const wtMatch =
+          (wt.branch || "").toLowerCase().includes(needle) ||
+          (wt.path || "").toLowerCase().includes(needle);
+        if (wtMatch) {
+          return wt;
+        }
+        const matchedSessions = (wt.sessions || []).filter(
+          (s) =>
+            (s.title || "").toLowerCase().includes(needle) ||
+            (s.agent_type || "").toLowerCase().includes(needle) ||
+            (s.status || "").toLowerCase().includes(needle)
+        );
+        if (matchedSessions.length > 0) {
+          return { ...wt, sessions: matchedSessions };
+        }
+        return null;
+      })
+      .filter(Boolean);
+    if (matchedWorktrees.length > 0) {
+      filtered.push({ ...repo, worktrees: matchedWorktrees });
+    }
+  }
+  return filtered;
 }
 
 function renderSidebarRepos() {
@@ -307,54 +436,87 @@ function renderSidebarRepos() {
     dom.repoList.innerHTML = `
       <div class="repo-empty">
         <p>No repositories registered yet.</p>
-        <button type="button" class="btn btn-primary btn-xs" data-action="open-add-repo">+ Add Local Git Repo</button>
+        <button type="button" class="btn btn-primary btn-xs" data-action="open-add-repo">+ Add local repo</button>
       </div>
     `;
     return;
   }
 
-  dom.repoList.innerHTML = state.repos
+  const visibleRepos = filterReposByQuery(state.repos, state.searchQuery);
+  if (visibleRepos.length === 0) {
+    dom.repoList.innerHTML = `
+      <div class="repo-empty">
+        <p>No matching worktrees or sessions.</p>
+      </div>
+    `;
+    return;
+  }
+
+  dom.repoList.innerHTML = visibleRepos
     .map((repo) => {
       const worktreesHtml = (repo.worktrees || [])
         .map((wt) => {
-          const active = wt.id === state.activeWorktreeId ? " active" : "";
+          const isActiveWt = wt.id === state.activeWorktreeId;
+          const activeClass = isActiveWt ? " active" : "";
           const sessions = wt.sessions || [];
-          const dotsHtml = sessions
-            .map(
-              (s) =>
-                `<span class="status-dot status-${escapeHtml(s.status || "idle")}" title="${escapeHtml(s.title || s.agent_type)}: ${escapeHtml(STATUS_LABEL[s.status] || s.status || "Idle")}"></span>`
-            )
-            .join("");
+          const wtStatus = resolveWorktreeStatus(sessions);
           const dirtyHtml =
             wt.dirty_count > 0
               ? `<span class="dirty-badge" title="${wt.dirty_count} modified files">${wt.dirty_count}</span>`
               : "";
           const deleteBtn = wt.is_main
             ? ""
-            : `<button type="button" class="icon-btn icon-btn-danger" data-action="delete-worktree" data-worktree-id="${escapeHtml(wt.id)}" data-branch="${escapeHtml(wt.branch)}" data-testid="worktree-delete-btn-${escapeHtml(wt.id)}" title="Remove worktree">&times;</button>`;
+            : `<button type="button" class="icon-btn icon-btn-xs icon-btn-danger wt-delete-btn" data-action="delete-worktree" data-worktree-id="${escapeHtml(wt.id)}" data-branch="${escapeHtml(wt.branch)}" data-testid="worktree-delete-btn-${escapeHtml(wt.id)}" title="Remove worktree">&times;</button>`;
+
+          const nestedSessionsHtml =
+            sessions.length > 0
+              ? `<div class="worktree-sessions">
+                  ${sessions
+                    .map((s) => {
+                      const isActiveSession = isActiveWt && s.id === state.activeSessionId;
+                      const sStatus = s.status || "idle";
+                      const shortStatus = STATUS_LABEL[sStatus] || sStatus;
+                      return `
+                        <button
+                          type="button"
+                          class="nested-session-row${isActiveSession ? " active" : ""}"
+                          data-action="jump-session"
+                          data-worktree-id="${escapeHtml(wt.id)}"
+                          data-session-id="${escapeHtml(s.id)}"
+                          data-testid="sidebar-session-${escapeHtml(s.id)}"
+                        >
+                          <span class="nested-session-left">
+                            ${renderStatusGlyph(sStatus)}
+                            ${renderAgentIcon(s.agent_type, 12)}
+                            <span class="nested-session-title" title="${escapeHtml(s.title || s.agent_type)}">${escapeHtml(s.title || s.agent_type)}</span>
+                          </span>
+                          <span class="nested-session-status status-text-${escapeHtml(sStatus)}">${escapeHtml(shortStatus)}</span>
+                        </button>
+                      `;
+                    })
+                    .join("")}
+                </div>`
+              : "";
 
           return `
             <div
-              class="worktree-row${active}"
+              class="worktree-card${activeClass}"
               data-action="select-worktree"
               data-worktree-id="${escapeHtml(wt.id)}"
               data-testid="worktree-item-${escapeHtml(wt.id)}"
             >
-              <div class="worktree-info">
-                <svg class="branch-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                  <circle cx="4.5" cy="3.5" r="1.7"></circle>
-                  <circle cx="4.5" cy="12.5" r="1.7"></circle>
-                  <circle cx="11.5" cy="6" r="1.7"></circle>
-                  <path d="M4.5 5.2v5.6M4.5 6c0 2 7 .5 7 1.7"></path>
-                </svg>
-                <span class="worktree-branch" title="${escapeHtml(wt.branch)}">${escapeHtml(wt.branch)}</span>
-                ${wt.is_main ? `<span class="main-tag">main</span>` : ""}
+              <div class="worktree-row-top">
+                <div class="worktree-info">
+                  ${renderStatusGlyph(wtStatus)}
+                  <span class="worktree-branch" title="${escapeHtml(wt.branch)}">${escapeHtml(wt.branch)}</span>
+                  ${wt.is_main ? `<span class="main-tag">primary</span>` : ""}
+                </div>
+                <div class="worktree-meta">
+                  ${dirtyHtml}
+                  ${deleteBtn}
+                </div>
               </div>
-              <div class="worktree-meta">
-                ${dotsHtml ? `<span class="session-dots">${dotsHtml}</span>` : ""}
-                ${dirtyHtml}
-                ${deleteBtn}
-              </div>
+              ${nestedSessionsHtml}
             </div>
           `;
         })
@@ -364,22 +526,24 @@ function renderSidebarRepos() {
         <div class="repo-block" data-testid="repo-item-${escapeHtml(repo.id)}">
           <div class="repo-header">
             <div class="repo-title-wrap">
-              <div class="repo-name" title="${escapeHtml(repo.name)}">${escapeHtml(repo.name)}</div>
-              <div class="repo-path" title="${escapeHtml(repo.path)}">${escapeHtml(repo.path)}</div>
+              <svg class="repo-folder-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.4 1.5h5.2A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2z"></path>
+              </svg>
+              <span class="repo-name" title="${escapeHtml(repo.path)}">${escapeHtml(repo.name)}</span>
             </div>
             <div class="repo-actions">
               <button
                 type="button"
-                class="icon-btn"
+                class="icon-btn icon-btn-xs"
                 data-action="open-new-worktree"
                 data-repo-id="${escapeHtml(repo.id)}"
                 data-repo-name="${escapeHtml(repo.name)}"
                 data-testid="new-worktree-btn"
-                title="Create parallel worktree"
+                title="Create worktree"
               >+</button>
               <button
                 type="button"
-                class="icon-btn icon-btn-danger"
+                class="icon-btn icon-btn-xs icon-btn-danger"
                 data-action="remove-repo"
                 data-repo-id="${escapeHtml(repo.id)}"
                 data-repo-name="${escapeHtml(repo.name)}"
@@ -398,27 +562,35 @@ function renderSidebarRepos() {
 function renderBreadcrumb() {
   const ctx = getActiveContext();
   if (!ctx) {
-    dom.worktreeBreadcrumb.innerHTML = `<span class="muted">Select or add a local Git repository</span>`;
+    dom.worktreeBreadcrumb.innerHTML = `<span class="muted">No worktree</span>`;
     return;
   }
   dom.worktreeBreadcrumb.innerHTML = `
-    <span class="crumb-repo">${escapeHtml(ctx.repo.name)}</span>
-    <span class="crumb-sep">/</span>
-    <span class="crumb-branch">${escapeHtml(ctx.worktree.branch)}</span>
-    <span class="crumb-path" title="${escapeHtml(ctx.worktree.path)}">${escapeHtml(ctx.worktree.path)}</span>
+    <span class="crumb-pill" title="${escapeHtml(`${ctx.repo.name} · ${ctx.worktree.branch} (${ctx.worktree.path})`)}">
+      <svg class="branch-icon" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+        <circle cx="4.5" cy="3.5" r="1.6"></circle>
+        <circle cx="4.5" cy="12.5" r="1.6"></circle>
+        <circle cx="11.5" cy="6" r="1.6"></circle>
+        <path d="M4.5 5.1v5.8M4.5 6c0 2 7 .5 7 1.6"></path>
+      </svg>
+      <span class="crumb-branch">${escapeHtml(ctx.worktree.branch)}</span>
+    </span>
   `;
 }
 
 function renderSessionTabs() {
+  const ctx = getActiveContext();
   const sessions = getActiveWorktreeSessions();
   const visibleIds = new Set(getVisibleSessions().map((s) => s.id));
 
   if (sessions.length === 0) {
-    dom.sessionTabs.innerHTML = `<span class="muted" style="font-size:11.5px;padding-left:4px;">No active terminals in this worktree</span>`;
+    dom.sessionTabs.innerHTML = ctx
+      ? `<span class="tabs-empty-hint">No active terminals</span>`
+      : `<span class="tabs-empty-hint">Select or add a repository</span>`;
     return;
   }
 
-  dom.sessionTabs.innerHTML = sessions
+  const tabsHtml = sessions
     .map((s) => {
       const active = s.id === state.activeSessionId ? " active" : "";
       const visible = visibleIds.has(s.id) ? " visible-in-grid" : "";
@@ -429,9 +601,9 @@ function renderSessionTabs() {
           data-session-id="${escapeHtml(s.id)}"
           data-testid="session-tab-${escapeHtml(s.id)}"
         >
-          <span class="status-dot status-${escapeHtml(s.status || "idle")}"></span>
-          <span class="agent-badge">${escapeHtml(s.agent_type)}</span>
-          <span>${escapeHtml(s.title || s.agent_type)}</span>
+          ${renderStatusGlyph(s.status || "idle")}
+          ${renderAgentIcon(s.agent_type, 12)}
+          <span class="session-tab-title">${escapeHtml(s.title || s.agent_type)}</span>
           <button
             type="button"
             class="tab-close-btn"
@@ -444,6 +616,8 @@ function renderSessionTabs() {
       `;
     })
     .join("");
+
+  dom.sessionTabs.innerHTML = `${tabsHtml}<button type="button" class="tab-add-btn" data-action="quick-new-session" title="New Shell tab">+</button>`;
 }
 
 function updatePaneMetadataInPlace(visibleSessions) {
@@ -457,7 +631,11 @@ function updatePaneMetadataInPlace(visibleSessions) {
     const label = paneEl.querySelector("[data-pane-status]");
     const status = session.status || "idle";
     if (dot) {
-      dot.className = `status-dot status-${status}`;
+      const holder = document.createElement("span");
+      holder.innerHTML = renderStatusGlyph(status, { withDataAttr: true });
+      if (holder.firstElementChild) {
+        dot.replaceWith(holder.firstElementChild);
+      }
     }
     if (label) {
       label.className = `pane-status-text status-text-${status}`;
@@ -504,17 +682,17 @@ function renderTerminalStage() {
       dom.emptyStateDesc.textContent =
         "Register a local Git repository to spin up isolated parallel worktrees and native Claude Code, Codex, OpenCode, or Shell terminals.";
       dom.emptyActions.innerHTML = `
-        <button type="button" class="btn btn-primary" data-action="open-add-repo">+ Add Local Git Repository</button>
+        <button type="button" class="btn btn-primary" data-action="open-add-repo">+ Add local repository</button>
       `;
     } else {
       dom.emptyStateTitle.textContent = `${ctx.repo.name} · ${ctx.worktree.branch}`;
       dom.emptyStateDesc.textContent =
         "Launch a native CLI agent directly inside this worktree PTY with zero prompt wrapping.";
       dom.emptyActions.innerHTML = `
-        <button type="button" class="btn btn-primary" data-action="launch-agent" data-agent="claude">Launch Claude Code</button>
-        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="codex">Launch Codex</button>
-        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="opencode">Launch OpenCode</button>
-        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="shell">Open Shell</button>
+        <button type="button" class="btn btn-primary" data-action="launch-agent" data-agent="claude">${renderAgentIcon("claude", 13)} Claude Code</button>
+        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="codex">${renderAgentIcon("codex", 13)} Codex</button>
+        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="opencode">${renderAgentIcon("opencode", 13)} OpenCode</button>
+        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="shell">${renderAgentIcon("shell", 13)} Shell</button>
       `;
     }
     return;
@@ -543,10 +721,10 @@ function renderTerminalStage() {
       slot.dataset.paneSlot = String(i);
       slot.innerHTML = `
         <span>Empty split pane</span>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center;">
-          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="claude">+ Claude</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="codex">+ Codex</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="shell">+ Shell</button>
+        <div class="empty-slot-actions">
+          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="claude">${renderAgentIcon("claude", 11)} Claude</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="codex">${renderAgentIcon("codex", 11)} Codex</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="shell">${renderAgentIcon("shell", 11)} Shell</button>
         </div>
       `;
       dom.terminalGrid.appendChild(slot);
@@ -568,8 +746,8 @@ function renderTerminalStage() {
     paneEl.innerHTML = `
       <div class="pane-header">
         <div class="pane-title-group">
-          <span class="status-dot status-${escapeHtml(status)}" data-pane-dot></span>
-          <span class="agent-badge">${escapeHtml(session.agent_type)}</span>
+          ${renderStatusGlyph(status, { withDataAttr: true })}
+          ${renderAgentIcon(session.agent_type, 12)}
           <span class="pane-title">${escapeHtml(session.title || session.agent_type)}</span>
           <span class="pane-status-text status-text-${escapeHtml(status)}" data-pane-status>${escapeHtml(statusText)}</span>
           <span class="pane-status-text" data-pane-conn></span>
@@ -589,6 +767,7 @@ function renderTerminalStage() {
       if (state.activeSessionId !== session.id) {
         state.activeSessionId = session.id;
         state.inspector.targetSessionId = session.id;
+        renderSidebarRepos();
         renderSessionTabs();
         updatePaneMetadataInPlace(visibleSessions);
         if (state.inspector.tab === "notes") {
@@ -761,9 +940,14 @@ async function selectWorktree(worktreeId, preferredSessionId = null) {
     state.inspector.selectedFilePath = null;
     state.inspector.composer = null;
     state.inspector.targetSessionId = state.activeSessionId;
+  } else if (preferredSessionId) {
+    state.inspector.targetSessionId = state.activeSessionId;
   }
 
   renderAll();
+  if (state.activeSessionId) {
+    terminalManager.focus(state.activeSessionId);
+  }
   await refreshInspectorData();
 }
 
@@ -790,6 +974,7 @@ async function launchAgent(agentType, { command = "", title = "" } = {}) {
     if (created && created.id) {
       state.activeSessionId = created.id;
       state.inspector.targetSessionId = created.id;
+      renderSidebarRepos();
       renderSessionTabs();
       renderTerminalStage();
       renderInspector();
@@ -805,6 +990,42 @@ async function closeSession(sessionId) {
     await api.deleteSession(sessionId, true);
     terminalManager.dispose(sessionId);
     await refreshFleet();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function sendNotesToAgent({ sessionId, noteIds = null, submit = false }) {
+  const ctx = getActiveContext();
+  const sessions = getActiveWorktreeSessions();
+  const effectiveSessionId =
+    sessionId ||
+    state.inspector.targetSessionId ||
+    state.activeSessionId ||
+    (sessions[0] ? sessions[0].id : "");
+
+  if (!ctx || !effectiveSessionId) {
+    showToast("Launch or select a target agent session first.", "error");
+    return;
+  }
+  try {
+    await api.sendNotes(ctx.worktree.id, {
+      session_id: effectiveSessionId,
+      note_ids: noteIds,
+      submit,
+    });
+    state.activeSessionId = effectiveSessionId;
+    renderSidebarRepos();
+    renderSessionTabs();
+    renderTerminalStage();
+    await refreshInspectorData();
+    terminalManager.focus(effectiveSessionId);
+    showToast(
+      submit
+        ? "Sent review notes and pressed Enter in agent terminal."
+        : "Pasted review notes into agent CLI input — inspect and press Enter.",
+      "success"
+    );
   } catch (err) {
     showToast(err.message, "error");
   }
@@ -978,6 +1199,23 @@ async function bootstrapApp() {
 }
 
 function bindGlobalEvents() {
+  dom.themeToggleBtn.addEventListener("click", toggleTheme);
+  dom.footerThemeBtn.addEventListener("click", toggleTheme);
+  dom.authThemeBtn.addEventListener("click", toggleTheme);
+
+  dom.sidebarCollapseBtn.addEventListener("click", () => {
+    setSidebarCollapsed(true);
+  });
+
+  dom.sidebarExpandBtn.addEventListener("click", () => {
+    setSidebarCollapsed(false);
+  });
+
+  dom.sidebarSearchInput.addEventListener("input", () => {
+    state.searchQuery = dom.sidebarSearchInput.value || "";
+    renderSidebarRepos();
+  });
+
   dom.authForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const token = dom.authTokenInput.value.trim();
@@ -1040,6 +1278,7 @@ function bindGlobalEvents() {
     const repoId = dom.wtRepoIdInput.value;
     const branch = dom.wtBranchInput.value.trim();
     const baseRef = dom.wtBaseInput.value.trim() || "HEAD";
+    const selectedAgent = dom.wtAgentSelect.value;
     if (!repoId || !branch) {
       return;
     }
@@ -1049,6 +1288,9 @@ function bindGlobalEvents() {
       await refreshFleet();
       if (res.worktree && res.worktree.id) {
         await selectWorktree(res.worktree.id);
+        if (selectedAgent) {
+          await launchAgent(selectedAgent);
+        }
       }
       showToast(`Created worktree ${branch}`, "success");
     } catch (err) {
@@ -1099,12 +1341,14 @@ function bindGlobalEvents() {
   dom.inspectorToggleBtn.addEventListener("click", () => {
     state.inspectorOpen = !state.inspectorOpen;
     dom.appShell.classList.toggle("inspector-collapsed", !state.inspectorOpen);
+    dom.inspectorToggleBtn.classList.toggle("active", state.inspectorOpen);
     terminalManager.fitVisible(getVisibleSessions().map((s) => s.id));
   });
 
   dom.quickSendToggle.addEventListener("click", () => {
     state.quickSendOpen = !state.quickSendOpen;
     dom.quickSendBar.classList.toggle("hidden", !state.quickSendOpen);
+    dom.quickSendToggle.classList.toggle("active", state.quickSendOpen);
     terminalManager.fitVisible(getVisibleSessions().map((s) => s.id));
     if (state.quickSendOpen) {
       dom.quickSendInput.focus();
@@ -1161,9 +1405,11 @@ function bindGlobalEvents() {
     if (action === "open-new-worktree") {
       event.stopPropagation();
       dom.wtRepoIdInput.value = actionEl.dataset.repoId;
-      dom.worktreeModalTitle.textContent = `New Worktree · ${actionEl.dataset.repoName}`;
+      dom.worktreeModalTitle.textContent = "Create worktree";
+      dom.wtRepoNameDisplay.textContent = actionEl.dataset.repoName || "Repository";
       dom.wtBranchInput.value = "";
       dom.wtBaseInput.value = "HEAD";
+      dom.wtAgentSelect.value = "";
       openModal("worktree-modal");
       dom.wtBranchInput.focus();
       return;
@@ -1195,6 +1441,12 @@ function bindGlobalEvents() {
       return;
     }
 
+    if (action === "jump-session") {
+      event.stopPropagation();
+      await selectWorktree(actionEl.dataset.worktreeId, actionEl.dataset.sessionId);
+      return;
+    }
+
     if (action === "select-worktree") {
       await selectWorktree(actionEl.dataset.worktreeId);
     }
@@ -1207,10 +1459,17 @@ function bindGlobalEvents() {
       closeSession(closeBtn.dataset.sessionId);
       return;
     }
+    const addBtn = event.target.closest('[data-action="quick-new-session"]');
+    if (addBtn) {
+      event.stopPropagation();
+      launchAgent("shell");
+      return;
+    }
     const tab = event.target.closest('[data-action="select-session"]');
     if (tab) {
       state.activeSessionId = tab.dataset.sessionId;
       state.inspector.targetSessionId = state.activeSessionId;
+      renderSidebarRepos();
       renderSessionTabs();
       renderTerminalStage();
       if (state.inspector.tab === "notes") {
@@ -1307,6 +1566,17 @@ function bindGlobalEvents() {
     async onRefreshGit() {
       await refreshInspectorData();
     },
+    onSwitchTab(tab) {
+      state.inspector.tab = tab;
+      renderInspector();
+    },
+    async onQuickSendNotes(noteIds) {
+      await sendNotesToAgent({
+        sessionId: state.inspector.targetSessionId || state.activeSessionId,
+        noteIds,
+        submit: state.inspector.autoSubmit,
+      });
+    },
     onOpenComposer({ filePath, lineNumber, side }) {
       state.inspector.composer = { filePath, lineNumber, side, draft: "" };
       renderInspector();
@@ -1351,31 +1621,7 @@ function bindGlobalEvents() {
       state.inspector.autoSubmit = checked;
     },
     async onSendFeedback({ sessionId, submit }) {
-      const ctx = getActiveContext();
-      if (!ctx || !sessionId) {
-        showToast("Select a target agent session first.", "error");
-        return;
-      }
-      try {
-        await api.sendNotes(ctx.worktree.id, {
-          session_id: sessionId,
-          note_ids: null,
-          submit,
-        });
-        state.activeSessionId = sessionId;
-        renderSessionTabs();
-        renderTerminalStage();
-        await refreshInspectorData();
-        terminalManager.focus(sessionId);
-        showToast(
-          submit
-            ? "Sent review notes and pressed Enter in agent terminal."
-            : "Pasted review notes into agent CLI input — inspect and press Enter.",
-          "success"
-        );
-      } catch (err) {
-        showToast(err.message, "error");
-      }
+      await sendNotesToAgent({ sessionId, noteIds: null, submit });
     },
   });
 
@@ -1421,6 +1667,8 @@ function bindGlobalEvents() {
 }
 
 async function init() {
+  applyTheme(state.theme, { persist: false });
+
   setUnauthorizedHandler(() => {
     lockAuth("Session expired. Enter your token to unlock.");
   });

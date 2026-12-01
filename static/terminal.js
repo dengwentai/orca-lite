@@ -2,29 +2,63 @@ import { api, buildWsUrl } from "./api.js";
 
 const MAX_CONSECUTIVE_FAILED_OPENS = 3;
 
-const XTERM_THEME = {
-  background: "#0b0f16",
-  foreground: "#e6edf3",
-  cursor: "#38bdf8",
-  cursorAccent: "#0b0f16",
-  selectionBackground: "rgba(56, 189, 248, 0.28)",
-  black: "#161b22",
-  red: "#f85149",
-  green: "#3fb950",
-  yellow: "#d29922",
-  blue: "#38bdf8",
-  magenta: "#bc8cff",
-  cyan: "#39c5cf",
-  white: "#c9d1d9",
-  brightBlack: "#6e7681",
-  brightRed: "#ffa198",
-  brightGreen: "#56d364",
-  brightYellow: "#e3b341",
-  brightBlue: "#79c0ff",
-  brightMagenta: "#d2a8ff",
-  brightCyan: "#56d4dd",
-  brightWhite: "#f0f6fc",
+const DARK_TERM_THEME = {
+  background: "#111111",
+  foreground: "#ededed",
+  cursor: "#ededed",
+  cursorAccent: "#111111",
+  selectionBackground: "rgba(255, 255, 255, 0.22)",
+  selectionForeground: "#ffffff",
+  black: "#171717",
+  red: "#f87171",
+  green: "#4ade80",
+  yellow: "#facc15",
+  blue: "#60a5fa",
+  magenta: "#c084fc",
+  cyan: "#22d3ee",
+  white: "#e5e5e5",
+  brightBlack: "#737373",
+  brightRed: "#fca5a5",
+  brightGreen: "#86efac",
+  brightYellow: "#fde047",
+  brightBlue: "#93c5fd",
+  brightMagenta: "#d8b4fe",
+  brightCyan: "#67e8f9",
+  brightWhite: "#ffffff",
 };
+
+const LIGHT_TERM_THEME = {
+  background: "#ffffff",
+  foreground: "#171717",
+  cursor: "#171717",
+  cursorAccent: "#ffffff",
+  selectionBackground: "rgba(23, 23, 23, 0.16)",
+  selectionForeground: "#0a0a0a",
+  black: "#171717",
+  red: "#dc2626",
+  green: "#15803d",
+  yellow: "#a16207",
+  blue: "#1d4ed8",
+  magenta: "#7e22ce",
+  cyan: "#0e7490",
+  white: "#525252",
+  brightBlack: "#737373",
+  brightRed: "#ef4444",
+  brightGreen: "#16a34a",
+  brightYellow: "#ca8a04",
+  brightBlue: "#2563eb",
+  brightMagenta: "#9333ea",
+  brightCyan: "#0891b2",
+  brightWhite: "#0a0a0a",
+};
+
+function resolveTermTheme(themeName) {
+  return themeName === "light" ? LIGHT_TERM_THEME : DARK_TERM_THEME;
+}
+
+function getDocumentTheme() {
+  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+}
 
 function decodeBase64ToBytes(base64) {
   const binary = window.atob(base64);
@@ -44,7 +78,7 @@ function createFitAddon() {
 }
 
 export class TerminalPane {
-  constructor(sessionId, { onStatus, onConnectionState, onAuthExpired, onSessionMissing } = {}) {
+  constructor(sessionId, { onStatus, onConnectionState, onAuthExpired, onSessionMissing, theme } = {}) {
     this.sessionId = sessionId;
     this.onStatus = onStatus || null;
     this.onConnectionState = onConnectionState || null;
@@ -72,10 +106,10 @@ export class TerminalPane {
     }
 
     this.term = new window.Terminal({
-      theme: XTERM_THEME,
+      theme: resolveTermTheme(theme || getDocumentTheme()),
       fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace',
       fontSize: 13,
-      lineHeight: 1.25,
+      lineHeight: 1.28,
       scrollback: 5000,
       cursorBlink: false,
       cursorStyle: "block",
@@ -91,6 +125,13 @@ export class TerminalPane {
     });
 
     this.connect();
+  }
+
+  setTheme(themeName) {
+    if (this.disposed || !this.term) {
+      return;
+    }
+    this.term.options.theme = resolveTermTheme(themeName);
   }
 
   mount(container) {
@@ -335,12 +376,21 @@ export class TerminalManager {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;
     this.panes = new Map();
+    this.theme = getDocumentTheme();
+  }
+
+  setTheme(themeName) {
+    const next = themeName === "light" ? "light" : "dark";
+    this.theme = next;
+    for (const pane of this.panes.values()) {
+      pane.setTheme(next);
+    }
   }
 
   ensure(sessionId) {
     let pane = this.panes.get(sessionId);
     if (!pane) {
-      pane = new TerminalPane(sessionId, this.callbacks);
+      pane = new TerminalPane(sessionId, { ...this.callbacks, theme: this.theme });
       this.panes.set(sessionId, pane);
     }
     return pane;

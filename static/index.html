@@ -1,24 +1,49 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Orca Web — Offline Agentic IDE</title>
+  <script>
+    (function () {
+      try {
+        var saved = window.localStorage.getItem("orca_web_theme");
+        var theme = saved === "light" ? "light" : "dark";
+        document.documentElement.dataset.theme = theme;
+      } catch (e) {
+        document.documentElement.dataset.theme = "dark";
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="./vendor/xterm.css">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <div id="auth-overlay" class="overlay hidden" data-testid="auth-overlay">
     <div class="auth-card">
-      <div class="auth-brand">
-        <svg class="orca-mark" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 16c2.5-6.5 8-10 14.5-10 1.4 0 2.5.4 3.5 1-1.5 2-2.2 4-2.2 6.5 0 2.5-1.8 4.5-4.8 4.5H7l-2.5 2-1.5-4z"></path>
-          <circle cx="15.5" cy="10.5" r="1.2" fill="currentColor"></circle>
-        </svg>
-        <div>
-          <h1>Orca Web</h1>
-          <p class="muted">Offline Agentic IDE · Native PTY Fleet</p>
+      <div class="auth-card-top">
+        <div class="auth-brand">
+          <svg class="orca-mark" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 16c2.5-6.5 8-10 14.5-10 1.4 0 2.5.4 3.5 1-1.5 2-2.2 4-2.2 6.5 0 2.5-1.8 4.5-4.8 4.5H7l-2.5 2-1.5-4z"></path>
+            <circle cx="15.5" cy="10.5" r="1.2" fill="currentColor"></circle>
+          </svg>
+          <div>
+            <div class="auth-title-row">
+              <h1>Orca</h1>
+              <span class="web-tag">Web</span>
+            </div>
+            <p class="muted">Offline Agentic IDE · Native PTY Fleet</p>
+          </div>
         </div>
+        <button id="auth-theme-btn" class="icon-btn" type="button" title="Toggle Dark / Light theme" aria-label="Toggle theme">
+          <svg class="icon-sun" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="3"></circle>
+            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z"></path>
+          </svg>
+        </button>
       </div>
       <form id="auth-form" class="modal-form" data-testid="auth-form">
         <label class="field-label" for="auth-token-input">Session Access Token</label>
@@ -41,25 +66,66 @@
     <aside id="sidebar" class="sidebar" data-testid="sidebar">
       <div class="sidebar-header">
         <div class="brand-row">
-          <svg class="orca-mark" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="orca-mark" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 16c2.5-6.5 8-10 14.5-10 1.4 0 2.5.4 3.5 1-1.5 2-2.2 4-2.2 6.5 0 2.5-1.8 4.5-4.8 4.5H7l-2.5 2-1.5-4z"></path>
             <circle cx="15.5" cy="10.5" r="1.2" fill="currentColor"></circle>
           </svg>
-          <span class="brand-name">Orca Web</span>
+          <span class="brand-name">Orca</span>
+          <span class="web-tag">Web</span>
           <span id="app-version" class="version-pill">v0.1.0</span>
         </div>
-        <button id="add-repo-btn" class="btn btn-secondary btn-xs" type="button" data-testid="add-repo-btn">
-          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M8 3v10M3 8h10"></path>
-          </svg>
-          Add Repo
-        </button>
+        <div class="sidebar-header-actions">
+          <button
+            id="theme-toggle-btn"
+            class="icon-btn"
+            type="button"
+            title="Switch to Light theme"
+            aria-label="Toggle Dark or Light theme"
+            data-testid="theme-toggle-btn"
+          >
+            <svg class="icon-sun" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="3"></circle>
+              <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z"></path>
+            </svg>
+          </button>
+          <button
+            id="sidebar-collapse-btn"
+            class="icon-btn"
+            type="button"
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
+            data-testid="sidebar-collapse-btn"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2"></rect>
+              <path d="M6 2.5v11"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-search-wrap">
+        <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5"></circle>
+          <path d="M10.5 10.5L14 14"></path>
+        </svg>
+        <input
+          id="sidebar-search-input"
+          class="sidebar-search-input"
+          type="search"
+          autocomplete="off"
+          placeholder="Search worktrees &amp; sessions..."
+          data-testid="sidebar-search-input"
+        >
       </div>
 
       <section id="needs-you-strip" class="needs-you-strip hidden" data-testid="needs-you-strip">
         <div class="section-heading section-heading-amber">
           <span class="status-dot status-needs_input"></span>
-          <span>NEEDS YOU</span>
+          <span>Needs You</span>
           <span id="needs-you-count" class="count-badge badge-amber">0</span>
         </div>
         <div id="needs-you-list" class="needs-you-list"></div>
@@ -67,39 +133,81 @@
 
       <div class="sidebar-scroll">
         <div class="section-heading">
-          <span>WORKSPACES &amp; WORKTREES</span>
-          <button id="refresh-fleet-btn" class="icon-btn" type="button" title="Refresh fleet" data-testid="refresh-fleet-btn">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.5"></path>
-              <path d="M13.5 2.5v3h-3"></path>
-            </svg>
-          </button>
+          <span>Projects</span>
+          <div class="section-heading-actions">
+            <button id="refresh-fleet-btn" class="icon-btn" type="button" title="Refresh projects" data-testid="refresh-repos-btn">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.5"></path>
+                <path d="M13.5 2.5v3h-3"></path>
+              </svg>
+            </button>
+            <button id="add-repo-btn" class="icon-btn" type="button" title="Add local Git repository" data-testid="add-repo-btn">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M8 3v10M3 8h10"></path>
+              </svg>
+            </button>
+          </div>
         </div>
         <div id="repo-list" class="repo-list" data-testid="repo-list"></div>
       </div>
 
       <footer class="sidebar-footer" data-testid="sidebar-footer">
-        <div id="detected-agents-row" class="agent-pills-row"></div>
-        <div class="footer-meta-row">
-          <span id="tmux-badge" class="meta-badge" data-testid="tmux-badge">tmux: checking</span>
-          <button id="env-modal-btn" class="btn btn-ghost btn-xs" type="button" data-testid="env-modal-btn">Gateway Env</button>
+        <div class="footer-utility-row">
+          <button
+            id="env-modal-btn"
+            class="footer-util-btn"
+            type="button"
+            title="Gateway Env &amp; Runtime"
+            data-testid="gateway-env-btn"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.2"></circle>
+              <path d="M8 1.8v1.5M8 12.7v1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M1.8 8h1.5M12.7 8h1.5M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"></path>
+            </svg>
+            <span>Env</span>
+          </button>
+          <button
+            id="footer-theme-btn"
+            class="footer-util-btn"
+            type="button"
+            title="Toggle Dark / Light theme"
+          >
+            <svg class="icon-sun" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="3"></circle>
+              <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z"></path>
+            </svg>
+            <span id="theme-mode-label">Dark</span>
+          </button>
+          <span id="tmux-badge" class="meta-badge" data-testid="tmux-badge">tmux</span>
         </div>
+        <div id="detected-agents-row" class="agent-status-strip"></div>
       </footer>
     </aside>
 
     <main id="workspace" class="workspace">
-      <header class="workspace-topbar">
-        <div class="breadcrumb-group" id="worktree-breadcrumb" data-testid="worktree-breadcrumb">
-          <span class="muted">Select or add a repository</span>
-        </div>
+      <header class="workspace-tabbar">
+        <button
+          id="sidebar-expand-btn"
+          class="icon-btn sidebar-expand-btn hidden"
+          type="button"
+          title="Expand sidebar"
+          aria-label="Expand sidebar"
+          data-testid="sidebar-expand-btn"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="2"></rect>
+            <path d="M6 2.5v11"></path>
+          </svg>
+        </button>
 
-        <div class="topbar-controls">
-          <div class="agent-launcher" id="agent-launcher" data-testid="agent-launcher">
-            <button type="button" class="btn btn-agent" data-agent="claude" data-testid="launch-agent-claude">Claude Code</button>
-            <button type="button" class="btn btn-agent" data-agent="codex" data-testid="launch-agent-codex">Codex</button>
-            <button type="button" class="btn btn-agent" data-agent="opencode" data-testid="launch-agent-opencode">OpenCode</button>
-            <button type="button" class="btn btn-agent" data-agent="shell" data-testid="launch-agent-shell">Shell</button>
-            <button type="button" class="btn btn-agent btn-agent-custom" id="launch-custom-btn" data-testid="launch-agent-custom">+ Custom</button>
+        <div id="session-tabs" class="session-tabs" data-testid="session-tabs"></div>
+
+        <div class="tabbar-right">
+          <div class="breadcrumb-group" id="worktree-breadcrumb" data-testid="worktree-breadcrumb">
+            <span class="muted">No worktree</span>
           </div>
 
           <div class="layout-switcher" role="group" aria-label="Terminal layout">
@@ -108,22 +216,65 @@
             <button type="button" class="seg-btn" data-layout="grid4" data-testid="layout-grid4" title="2x2 Grid 4 panes">Grid 4</button>
           </div>
 
-          <button type="button" class="btn btn-secondary btn-xs" id="inspector-toggle-btn" data-testid="inspector-toggle-btn" title="Toggle Review & Git panel">
-            Review
+          <button
+            type="button"
+            class="icon-btn inspector-toggle-icon active"
+            id="inspector-toggle-btn"
+            data-testid="inspector-toggle-btn"
+            title="Toggle Review &amp; Git panel"
+            aria-label="Toggle Review panel"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2"></rect>
+              <path d="M10 2.5v11"></path>
+            </svg>
           </button>
         </div>
       </header>
 
-      <div class="session-tabs-bar">
-        <div id="session-tabs" class="session-tabs" data-testid="session-tabs"></div>
-        <button type="button" id="quick-send-toggle" class="btn btn-ghost btn-xs" data-testid="quick-send-toggle" title="Direct raw PTY input bar">
-          Direct Input
+      <div class="workspace-actionbar">
+        <div class="agent-launcher" id="agent-launcher" data-testid="agent-launcher">
+          <button type="button" class="btn-launch" data-agent="claude" data-testid="launch-agent-claude">
+            <svg class="agent-svg agent-claude" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+              <path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2"></path>
+            </svg>
+            <span>Claude</span>
+          </button>
+          <button type="button" class="btn-launch" data-agent="codex" data-testid="launch-agent-codex">
+            <svg class="agent-svg agent-codex" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.5"></circle>
+              <path d="M8 2.5a3 3 0 0 1 2.6 4.5L5.4 9a3 3 0 0 0 2.6 4.5"></path>
+            </svg>
+            <span>Codex</span>
+          </button>
+          <button type="button" class="btn-launch" data-agent="opencode" data-testid="launch-agent-opencode">
+            <svg class="agent-svg agent-opencode" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5.5 4.5L2.2 8l3.3 3.5M10.5 4.5L13.8 8l-3.3 3.5M9 3.5L7 12.5"></path>
+            </svg>
+            <span>OpenCode</span>
+          </button>
+          <button type="button" class="btn-launch" data-agent="shell" data-testid="launch-agent-shell">
+            <svg class="agent-svg agent-shell" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path>
+            </svg>
+            <span>Shell</span>
+          </button>
+          <button type="button" class="btn-launch btn-launch-custom" id="launch-custom-btn" data-testid="launch-agent-custom">
+            <span>+ Custom</span>
+          </button>
+        </div>
+
+        <button type="button" id="quick-send-toggle" class="btn-launch btn-direct-toggle" data-testid="quick-send-toggle" title="Toggle Direct PTY Input bar">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 8h11M9.5 4l4 4-4 4"></path>
+          </svg>
+          <span>Direct Input</span>
         </button>
       </div>
 
       <section id="terminal-stage" class="terminal-stage">
         <div id="terminal-empty" class="empty-state" data-testid="terminal-empty">
-          <svg class="orca-mark-lg" viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="orca-mark-lg" viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 16c2.5-6.5 8-10 14.5-10 1.4 0 2.5.4 3.5 1-1.5 2-2.2 4-2.2 6.5 0 2.5-1.8 4.5-4.8 4.5H7l-2.5 2-1.5-4z"></path>
             <circle cx="15.5" cy="10.5" r="1.1" fill="currentColor"></circle>
           </svg>
@@ -135,23 +286,29 @@
       </section>
 
       <div id="quick-send-bar" class="quick-send-bar hidden" data-testid="quick-send-bar">
-        <div class="quick-send-meta">
-          <span class="quick-send-label">Direct native PTY input (zero prompt wrapping)</span>
-          <label class="checkbox-inline">
-            <input type="checkbox" id="quick-send-submit-toggle" data-testid="quick-send-submit-toggle">
-            <span id="quick-send-mode-label">Paste into CLI input (no Enter)</span>
-          </label>
-        </div>
-        <form id="quick-send-form" class="quick-send-form">
-          <input
-            type="text"
-            id="quick-send-input"
-            class="text-input"
-            placeholder="Send raw text directly to active terminal (Enter to run)..."
-            autocomplete="off"
-            data-testid="quick-send-input"
-          >
-          <button type="submit" class="btn btn-primary btn-xs" data-testid="quick-send-btn">Send Raw</button>
+        <form id="quick-send-form" class="composer-card">
+          <div class="composer-input-row">
+            <input
+              type="text"
+              id="quick-send-input"
+              class="composer-input"
+              placeholder="Send raw input directly to active terminal (Enter to run)..."
+              autocomplete="off"
+              data-testid="quick-send-input"
+            >
+            <button type="submit" class="composer-send-btn" title="Send to active terminal" aria-label="Send input" data-testid="quick-send-btn">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path>
+              </svg>
+            </button>
+          </div>
+          <div class="composer-meta-row">
+            <span class="composer-badge">Direct PTY · zero prompt wrap</span>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="quick-send-submit-toggle" data-testid="quick-send-submit-toggle">
+              <span id="quick-send-mode-label">Paste into CLI input (no Enter)</span>
+            </label>
+          </div>
         </form>
       </div>
     </main>
@@ -162,7 +319,11 @@
           Changes &amp; Diff
         </button>
         <button type="button" class="tab-btn" data-tab="notes" data-testid="inspector-tab-notes">
-          Review Notes <span id="notes-count-badge" class="count-badge">0</span>
+          <svg class="sparkle-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2l1.3 3.7L13 7l-3.7 1.3L8 12l-1.3-3.7L3 7l3.7-1.3L8 2z"></path>
+          </svg>
+          <span>AI notes</span>
+          <span id="notes-count-badge" class="count-badge">0</span>
         </button>
         <button type="button" class="tab-btn" data-tab="commits" data-testid="inspector-tab-commits">
           Commits
@@ -188,7 +349,7 @@
   <div id="add-repo-modal" class="overlay hidden" data-testid="add-repo-modal">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Register Local Git Repository</h3>
+        <h3>Register local repository</h3>
         <button type="button" class="icon-btn modal-close" data-close-modal="add-repo-modal" aria-label="Close">&times;</button>
       </div>
       <form id="add-repo-form" class="modal-form">
@@ -201,45 +362,65 @@
           required
           data-testid="repo-path-input"
         >
-        <p class="field-hint">Orca registers the repository in SQLite without modifying files. Existing Git worktrees are synced automatically.</p>
+        <p class="field-hint">Registers the repository locally without modifying files. Existing Git worktrees sync automatically.</p>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close-modal="add-repo-modal">Cancel</button>
-          <button type="submit" class="btn btn-primary" data-testid="repo-submit-btn">Add Repository</button>
+          <button type="submit" class="btn btn-primary" data-testid="repo-submit-btn">Add repository</button>
         </div>
       </form>
     </div>
   </div>
 
   <div id="worktree-modal" class="overlay hidden" data-testid="worktree-modal">
-    <div class="modal-card">
+    <div class="modal-card modal-worktree">
       <div class="modal-header">
-        <h3 id="worktree-modal-title">New Parallel Worktree</h3>
+        <h3 id="worktree-modal-title">Create worktree</h3>
         <button type="button" class="icon-btn modal-close" data-close-modal="worktree-modal" aria-label="Close">&times;</button>
       </div>
       <form id="worktree-form" class="modal-form">
         <input type="hidden" id="wt-repo-id-input">
-        <label class="field-label" for="wt-branch-input">Branch Name</label>
-        <input
-          type="text"
-          id="wt-branch-input"
-          class="text-input"
-          placeholder="feat/parallel-agent-task"
-          required
-          data-testid="wt-branch-input"
-        >
-        <label class="field-label" for="wt-base-input">Base Ref</label>
-        <input
-          type="text"
-          id="wt-base-input"
-          class="text-input"
-          value="HEAD"
-          placeholder="HEAD"
-          data-testid="wt-base-input"
-        >
-        <p class="field-hint">Creates an isolated Git worktree so parallel agents can edit code simultaneously without branch conflicts.</p>
+        <div class="modal-field-group">
+          <span class="field-label">Project</span>
+          <div class="project-pill-display">
+            <span class="project-dot"></span>
+            <span id="wt-repo-name-display">Repository</span>
+          </div>
+        </div>
+        <div class="modal-field-group">
+          <label class="field-label" for="wt-branch-input">Branch</label>
+          <input
+            type="text"
+            id="wt-branch-input"
+            class="text-input"
+            placeholder="feat/parallel-agent-task"
+            required
+            data-testid="wt-branch-input"
+          >
+        </div>
+        <div class="modal-field-group">
+          <label class="field-label" for="wt-base-input">Base Ref</label>
+          <input
+            type="text"
+            id="wt-base-input"
+            class="text-input"
+            value="HEAD"
+            placeholder="HEAD"
+            data-testid="wt-base-input"
+          >
+        </div>
+        <div class="modal-field-group">
+          <label class="field-label" for="wt-agent-select">Agent <span class="label-optional">[Optional]</span></label>
+          <select id="wt-agent-select" class="select-input" data-testid="worktree-agent-select">
+            <option value="">None (open worktree only)</option>
+            <option value="claude">Claude Code</option>
+            <option value="codex">Codex</option>
+            <option value="opencode">OpenCode</option>
+            <option value="shell">Shell</option>
+          </select>
+        </div>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close-modal="worktree-modal">Cancel</button>
-          <button type="submit" class="btn btn-primary" data-testid="wt-submit-btn">Create Worktree</button>
+          <button type="submit" class="btn btn-primary" data-testid="wt-submit-btn">Create worktree</button>
         </div>
       </form>
     </div>
@@ -248,7 +429,7 @@
   <div id="custom-cmd-modal" class="overlay hidden" data-testid="custom-cmd-modal">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Launch Custom Native Command</h3>
+        <h3>Launch custom command</h3>
         <button type="button" class="icon-btn modal-close" data-close-modal="custom-cmd-modal" aria-label="Close">&times;</button>
       </div>
       <form id="custom-cmd-form" class="modal-form">
@@ -261,7 +442,7 @@
           required
           data-testid="custom-cmd-input"
         >
-        <label class="field-label" for="custom-title-input">Tab Title (optional)</label>
+        <label class="field-label" for="custom-title-input">Tab Title <span class="label-optional">[Optional]</span></label>
         <input
           type="text"
           id="custom-title-input"
@@ -272,7 +453,7 @@
         <p class="field-hint">Executed directly inside the worktree PTY with zero prompt wrapping.</p>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close-modal="custom-cmd-modal">Cancel</button>
-          <button type="submit" class="btn btn-primary" data-testid="custom-cmd-submit-btn">Launch Session</button>
+          <button type="submit" class="btn btn-primary" data-testid="custom-cmd-submit-btn">Launch session</button>
         </div>
       </form>
     </div>

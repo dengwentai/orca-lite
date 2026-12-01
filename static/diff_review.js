@@ -24,12 +24,9 @@ function linePrefix(type) {
   return " ";
 }
 
-function groupOpenNotesByAnchor(notes) {
+function groupNotesByAnchor(notes) {
   const map = new Map();
   for (const note of notes) {
-    if (note.status !== "open") {
-      continue;
-    }
     const key = `${note.file_path}::${note.side || "new"}::${note.line_number}`;
     const list = map.get(key) || [];
     list.push(note);
@@ -37,6 +34,12 @@ function groupOpenNotesByAnchor(notes) {
   }
   return map;
 }
+
+const SPARKLE_SVG = `<svg class="sparkle-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l1.3 3.7L13 7l-3.7 1.3L8 12l-1.3-3.7L3 7l3.7-1.3L8 2z"></path></svg>`;
+
+const SEND_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2L7.2 8.8"></path><path d="M14 2L9.8 14 7.2 8.8 2 6.2 14 2z"></path></svg>`;
+
+const TRASH_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h11M5.8 4.2V2.8a.8.8 0 0 1 .8-.8h2.8a.8.8 0 0 1 .8.8v1.4M12 4.2l-.6 8.4a1 1 0 0 1-1 .9H5.6a1 1 0 0 1-1-.9L4 4.2"></path></svg>`;
 
 function renderFileList(gitStatus, selectedFilePath) {
   const files = (gitStatus && gitStatus.files) || [];
@@ -92,7 +95,8 @@ function renderInlineComposer(composer) {
       <td colspan="4">
         <div class="inline-composer" data-testid="note-composer">
           <div class="inline-composer-header">
-            Review note on ${escapeHtml(composer.filePath)}:${composer.lineNumber} (${escapeHtml(composer.side)})
+            <span>Note</span>
+            <span class="inline-note-meta">line ${composer.lineNumber} · ${escapeHtml(composer.side)}</span>
           </div>
           <textarea
             class="text-area"
@@ -111,26 +115,44 @@ function renderInlineComposer(composer) {
 
 function renderInlineNotes(notes) {
   return notes
-    .map(
-      (note) => `
+    .map((note) => {
+      const isOpen = note.status === "open";
+      const statusText = isOpen ? "open" : "sent";
+      const sendDisabled = isOpen ? "" : " disabled";
+      return `
       <tr class="inline-note-row">
         <td colspan="4">
-          <div class="inline-note-card">
-            <div>
-              <strong>Note</strong>: ${escapeHtml(note.body)}
+          <div class="inline-note-card${isOpen ? "" : " inline-note-sent"}">
+            <div class="inline-note-header">
+              <div class="inline-note-title">
+                <strong>Note</strong>
+                <span class="inline-note-meta">line ${note.line_number}</span>
+                <span class="inline-note-status status-${statusText}">${statusText}</span>
+              </div>
+              <div class="inline-note-actions">
+                <button
+                  type="button"
+                  class="inline-note-action-btn"
+                  data-action="send-single-note"
+                  data-note-id="${escapeHtml(note.id)}"
+                  title="${isOpen ? "Send note to active agent" : "Already sent"}"
+                  ${sendDisabled}
+                >${SEND_SVG}</button>
+                <button
+                  type="button"
+                  class="inline-note-action-btn danger"
+                  data-action="delete-note"
+                  data-note-id="${escapeHtml(note.id)}"
+                  title="Delete note"
+                >${TRASH_SVG}</button>
+              </div>
             </div>
-            <button
-              type="button"
-              class="icon-btn icon-btn-danger"
-              data-action="delete-note"
-              data-note-id="${escapeHtml(note.id)}"
-              title="Delete note"
-            >&times;</button>
+            <div class="inline-note-body">${escapeHtml(note.body)}</div>
           </div>
         </td>
       </tr>
-    `
-    )
+    `;
+    })
     .join("");
 }
 
@@ -140,7 +162,7 @@ function renderDiffViewer(state) {
     return `<div class="inspector-empty">Loading diff...</div>`;
   }
 
-  const notesByAnchor = groupOpenNotesByAnchor(notes);
+  const notesByAnchor = groupNotesByAnchor(notes);
 
   if (diffFiles.length === 0) {
     const selectedFile =
@@ -225,7 +247,7 @@ function renderDiffViewer(state) {
       return `
         <div class="diff-file-card">
           <div class="diff-file-card-header">
-            <span title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span>
+            <span class="diff-card-path" title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span>
             <span class="diff-stats">
               <span class="stat-add">+${file.additions || 0}</span>
               <span class="stat-del">-${file.deletions || 0}</span>
@@ -244,6 +266,10 @@ function renderChangesTab(state) {
   const clearFilterBtn = state.selectedFilePath
     ? `<button type="button" class="btn btn-ghost btn-xs" data-action="clear-file-filter">All files</button>`
     : "";
+  const openCount = (state.notes || []).filter((n) => n.status === "open").length;
+  const activePathLabel =
+    state.selectedFilePath ||
+    (state.diffFiles && state.diffFiles.length === 1 ? state.diffFiles[0].path : "All changed files");
 
   return `
     <div class="inspector-toolbar">
@@ -251,7 +277,7 @@ function renderChangesTab(state) {
         <button type="button" class="seg-btn${unstagedActive}" data-action="set-diff-mode" data-mode="unstaged" data-testid="diff-mode-unstaged">Unstaged</button>
         <button type="button" class="seg-btn${stagedActive}" data-action="set-diff-mode" data-mode="staged" data-testid="diff-mode-staged">Staged</button>
       </div>
-      <div style="display:flex;gap:4px;align-items:center;">
+      <div class="inspector-toolbar-actions">
         ${clearFilterBtn}
         <button type="button" class="btn btn-secondary btn-xs" data-action="stage-all" data-testid="stage-all-btn">Stage All</button>
         <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-git" data-testid="refresh-git-btn">Refresh</button>
@@ -259,6 +285,23 @@ function renderChangesTab(state) {
     </div>
     <div class="diff-file-list" data-testid="diff-file-list">
       ${renderFileList(state.gitStatus, state.selectedFilePath)}
+    </div>
+    <div class="diff-context-strip">
+      <span class="diff-context-path" title="${escapeHtml(activePathLabel)}">${escapeHtml(activePathLabel)}</span>
+      <div class="diff-context-actions">
+        <button type="button" class="ai-notes-pill" data-action="open-notes-tab" title="View AI review notes">
+          ${SPARKLE_SVG}
+          <span>AI notes</span>
+          <span class="ai-notes-count">${openCount}</span>
+        </button>
+        <button
+          type="button"
+          class="icon-btn diff-quick-send-btn"
+          data-action="quick-send-notes"
+          title="Send open AI notes to active agent"
+          ${openCount === 0 ? "disabled" : ""}
+        >${SEND_SVG}</button>
+      </div>
     </div>
     <div class="diff-viewer" data-testid="diff-viewer">
       ${renderDiffViewer(state)}
@@ -300,7 +343,7 @@ function renderNotesTab(state, sessions) {
                   data-note-id="${escapeHtml(note.id)}"
                   data-testid="note-delete-btn-${escapeHtml(note.id)}"
                   title="Delete note"
-                >&times;</button>
+                >${TRASH_SVG}</button>
               </div>
               <div class="note-body">${escapeHtml(note.body)}</div>
             </div>
@@ -312,7 +355,7 @@ function renderNotesTab(state, sessions) {
   const sentNotesHtml =
     sentNotes.length > 0
       ? `
-        <div class="section-heading" style="padding:4px 0 0;">SENT FEEDBACK (${sentNotes.length})</div>
+        <div class="section-heading section-heading-compact">Sent feedback (${sentNotes.length})</div>
         ${sentNotes
           .map(
             (note) => `
@@ -325,7 +368,7 @@ function renderNotesTab(state, sessions) {
                   data-action="delete-note"
                   data-note-id="${escapeHtml(note.id)}"
                   title="Remove"
-                >&times;</button>
+                >${TRASH_SVG}</button>
               </div>
               <div class="note-body">${escapeHtml(note.body)}</div>
             </div>
@@ -363,7 +406,7 @@ function renderNotesTab(state, sessions) {
           Send Feedback to Agent (${openNotes.length})
         </button>
       </div>
-      <div data-testid="notes-list" style="display:flex;flex-direction:column;gap:8px;">
+      <div class="notes-list-stack" data-testid="notes-list">
         ${openNotesHtml}
         ${sentNotesHtml}
       </div>
@@ -458,6 +501,25 @@ export function bindInspectorEvents(container, handlers) {
     }
     if (action === "refresh-git") {
       handlers.onRefreshGit();
+      return;
+    }
+    if (action === "open-notes-tab") {
+      if (handlers.onSwitchTab) {
+        handlers.onSwitchTab("notes");
+      }
+      return;
+    }
+    if (action === "quick-send-notes") {
+      if (handlers.onQuickSendNotes) {
+        handlers.onQuickSendNotes(null);
+      }
+      return;
+    }
+    if (action === "send-single-note") {
+      event.stopPropagation();
+      if (handlers.onQuickSendNotes) {
+        handlers.onQuickSendNotes([actionEl.dataset.noteId]);
+      }
       return;
     }
     if (action === "open-composer") {
