@@ -516,7 +516,7 @@ class V2BackendTestBase(unittest.TestCase):
 
 
 class TestV2ClaudeChat(V2BackendTestBase):
-    def test_claude_stream_json_approval_rename_reconnect_and_notes(self) -> None:
+    def test_claude_stream_json_approval_rename_and_reconnect(self) -> None:
         log_file = self.tmp_dir / "claude_log.jsonl"
         _create_mock_claude(self.fake_bin, log_file)
         os.environ["CLAUDECODE"] = "1"
@@ -681,39 +681,6 @@ class TestV2ClaudeChat(V2BackendTestBase):
             _, _, after_followup = self.request("GET", f"/api/sessions/{sid}/messages")
             self.assertEqual(after_followup["session"]["title"], "Auth Validation Refactor")
             self.assertEqual(after_followup["session"]["title_source"], "user")
-
-            status, _, note1 = self.request(
-                "POST",
-                f"/api/worktrees/{self.wt_id}/notes",
-                body={"file_path": "app.py", "line_number": 2, "side": "new", "body": "Check empty string"},
-            )
-            self.assertEqual(status, 201)
-            status, _, prefill = self.request(
-                "POST",
-                f"/api/worktrees/{self.wt_id}/notes/send",
-                body={"session_id": sid, "note_ids": [note1["note"]["id"]], "submit": False},
-            )
-            self.assertEqual(status, 200)
-            self.assertIn("Check empty string", prefill["sent_text"])
-
-            status, _, note2 = self.request(
-                "POST",
-                f"/api/worktrees/{self.wt_id}/notes",
-                body={"file_path": "app.py", "line_number": 3, "side": "new", "body": "Add unit test"},
-            )
-            self.assertEqual(status, 201)
-            status, _, dispatched = self.request(
-                "POST",
-                f"/api/worktrees/{self.wt_id}/notes/send",
-                body={"session_id": sid, "note_ids": [note2["note"]["id"]], "submit": True},
-            )
-            self.assertEqual(status, 200)
-            self.assertIn("Add unit test", dispatched["sent_text"])
-            self.drain_until(
-                ws_chat,
-                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
-                timeout=6.0,
-            )
 
             status, _, _ = self.request("POST", f"/api/sessions/{sid}/handoff-terminal")
             self.assertEqual(status, 404)
@@ -1072,9 +1039,20 @@ class TestV2NativeDiscoveryFilesAndMigration(V2BackendTestBase):
                 env_overrides_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE diff_notes (
+                id TEXT PRIMARY KEY,
+                worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL,
+                line_number INTEGER NOT NULL,
+                side TEXT NOT NULL,
+                body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL
+            );
             INSERT INTO repos VALUES ('r1', 'demo', '/tmp/demo', 'main', '2026-01-01T00:00:00Z');
             INSERT INTO worktrees VALUES ('w1', 'r1', 'main', '/tmp/demo', 'main', 1, '2026-01-01T00:00:00Z');
             INSERT INTO sessions VALUES ('s1', 'w1', 'Old Shell', 'shell', '/bin/sh', '/tmp/demo', NULL, '{}', '2026-01-01T00:00:00Z');
+            INSERT INTO diff_notes VALUES ('n1', 'w1', 'app.py', 1, 'new', 'legacy note', 'open', '2026-01-01T00:00:00Z');
             """
         )
         conn.commit()
@@ -1082,6 +1060,13 @@ class TestV2NativeDiscoveryFilesAndMigration(V2BackendTestBase):
 
         store1 = Store(str(legacy_db))
         try:
+            tables = {
+                row["name"]
+                for row in store1._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            self.assertNotIn("diff_notes", tables)
             migrated = store1.get_session("s1")
             self.assertIsNotNone(migrated)
             assert migrated is not None

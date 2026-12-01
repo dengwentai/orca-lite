@@ -324,7 +324,12 @@ def _parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
     old_line = 0
     new_line = 0
 
-    for line in diff_text.splitlines():
+    raw_lines = diff_text.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+
+    for raw_line in raw_lines:
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if line.startswith("diff --git "):
             current_hunk = None
             b_path = _parse_diff_git_header(line)
@@ -454,9 +459,10 @@ def _build_untracked_diff_entry(wt_path: str, rel_path: str) -> Optional[Dict[st
 
 def get_diff(wt_path: str, path: Optional[str] = None, staged: bool = False) -> Dict[str, Any]:
     rel_path = validate_worktree_path(wt_path, path) if path else None
-    args = ["diff", "--no-color", "--unified=3"]
+    args = ["-c", "diff.noprefix=false", "diff"]
     if staged:
-        args.insert(1, "--cached")
+        args.append("--cached")
+    args.extend(["--no-ext-diff", "--no-color", "--unified=3"])
     if rel_path is not None:
         args.extend(["--", rel_path])
     diff_out = _require_ok(_run_git(args, cwd=wt_path), "Failed to generate git diff")

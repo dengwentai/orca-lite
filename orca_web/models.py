@@ -88,11 +88,6 @@ class PermissionMode(str, Enum):
     FULL = "full"
 
 
-class NoteStatus(str, Enum):
-    OPEN = "open"
-    SENT = "sent"
-
-
 class AgentType(str, Enum):
     CLAUDE = "claude"
     CODEX = "codex"
@@ -212,21 +207,6 @@ class PendingApproval:
     title: str
     summary: str
     input: Dict[str, Any]
-    status: str
-    created_at: str
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class DiffNote:
-    id: str
-    worktree_id: str
-    file_path: str
-    line_number: int
-    side: str
-    body: str
     status: str
     created_at: str
 

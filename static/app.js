@@ -5,6 +5,9 @@ import { CodeViewerManager, createFileExplorerState } from "./file_viewer.js";
 import { TerminalManager } from "./terminal.js";
 
 const THEME_STORAGE_KEY = "orca_web_theme";
+const INSPECTOR_WIDTH_STORAGE_KEY = "orca.inspectorWidth";
+const INSPECTOR_MIN_WIDTH = 300;
+const INSPECTOR_MAX_WIDTH = 780;
 
 const LAYOUT_CAPACITY = {
   single: 1,
@@ -51,14 +54,14 @@ const state = {
   inspector: {
     tab: "changes",
     diffMode: "unstaged",
+    diffWrap: false,
+    collapsedDiffFiles: new Set(),
     selectedFilePath: null,
     gitStatus: null,
     diffFiles: [],
-    notes: [],
+    diffLoaded: false,
     loading: false,
-    composer: null,
-    targetSessionId: null,
-    autoSubmit: false,
+    lastChangesRenderKey: null,
   },
   fileExplorer: createFileExplorerState(),
   fileSearchTimer: null,
@@ -111,8 +114,8 @@ const dom = {
   quickSendInput: document.getElementById("quick-send-input"),
   quickSendSubmitToggle: document.getElementById("quick-send-submit-toggle"),
   inspectorPanel: document.getElementById("inspector-panel"),
+  inspectorResizer: document.getElementById("inspector-resizer"),
   inspectorBody: document.getElementById("inspector-body"),
-  notesCountBadge: document.getElementById("notes-count-badge"),
   commitBar: document.getElementById("commit-bar"),
   commitMessageInput: document.getElementById("commit-message-input"),
   addRepoModal: document.getElementById("add-repo-modal"),
@@ -314,6 +317,33 @@ function fitVisibleTerminals() {
     .filter((item) => item.kind === "terminal")
     .map((item) => item.id);
   terminalManager.fitVisible(visibleTermIds);
+}
+
+function clampInspectorWidth(width) {
+  return Math.min(INSPECTOR_MAX_WIDTH, Math.max(INSPECTOR_MIN_WIDTH, Math.round(width)));
+}
+
+function applyInspectorWidth(width, { persist = true } = {}) {
+  const numeric = Number(width);
+  if (!Number.isFinite(numeric)) {
+    return;
+  }
+  const clamped = clampInspectorWidth(numeric);
+  dom.appShell.style.setProperty("--inspector-width", `${clamped}px`);
+  if (persist) {
+    try {
+      window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {}
+  }
+}
+
+function initInspectorWidth() {
+  try {
+    const saved = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY);
+    if (saved !== null) {
+      applyInspectorWidth(Number(saved), { persist: false });
+    }
+  } catch {}
 }
 
 function setSidebarCollapsed(collapsed) {
@@ -1250,7 +1280,6 @@ function selectWorkspaceItem(itemId, { focus = true } = {}) {
   state.activeItemId = item.id;
   if (item.kind !== "file") {
     state.activeSessionId = item.id;
-    state.inspector.targetSessionId = item.id;
   }
   ensureItemVisible(item.id, {
     companionId: item.kind === "file" ? state.activeSessionId : prevActiveId,
@@ -1258,7 +1287,7 @@ function selectWorkspaceItem(itemId, { focus = true } = {}) {
   renderSidebarRepos();
   renderSessionTabs();
   renderTerminalStage();
-  if (state.inspector.tab === "notes" || state.inspector.tab === "files") {
+  if (state.inspector.tab === "files") {
     renderInspector();
   }
   if (focus) {
@@ -1432,21 +1461,46 @@ function mentionInChat(worktreeId, mentionText) {
 }
 
 function renderInspector() {
-  const openCount = state.inspector.notes.filter((n) => n.status === "open").length;
-  dom.notesCountBadge.textContent = String(openCount);
-
   for (const btn of dom.inspectorPanel.querySelectorAll(".tab-btn")) {
     btn.classList.toggle("active", btn.dataset.tab === state.inspector.tab);
   }
+  dom.commitBar.classList.toggle("hidden", state.inspector.tab !== "changes");
 
   const ctx = getActiveContext();
+  const nextChangesKey =
+    ctx && state.inspector.tab === "changes"
+      ? `${ctx.worktree.id}\0${state.inspector.selectedFilePath || ""}\0${state.inspector.diffMode}`
+      : null;
+
+  let savedScroll = null;
+  if (nextChangesKey && nextChangesKey === state.inspector.lastChangesRenderKey) {
+    const prevDiffViewer = dom.inspectorBody.querySelector(".diff-viewer");
+    const prevFileList = dom.inspectorBody.querySelector(".diff-file-list");
+    savedScroll = {
+      viewerTop: prevDiffViewer ? prevDiffViewer.scrollTop : 0,
+      fileListTop: prevFileList ? prevFileList.scrollTop : 0,
+    };
+  }
+
   renderInspectorBody(dom.inspectorBody, {
     activeWorktree: ctx ? ctx.worktree : null,
     inspectorState: state.inspector,
     fileExplorerState: state.fileExplorer,
     activeFilePath: getActiveFilePath(),
-    worktreeSessions: getActiveWorktreeSessions(),
   });
+
+  state.inspector.lastChangesRenderKey = nextChangesKey;
+
+  if (savedScroll) {
+    const nextDiffViewer = dom.inspectorBody.querySelector(".diff-viewer");
+    if (nextDiffViewer) {
+      nextDiffViewer.scrollTop = savedScroll.viewerTop;
+    }
+    const nextFileList = dom.inspectorBody.querySelector(".diff-file-list");
+    if (nextFileList) {
+      nextFileList.scrollTop = savedScroll.fileListTop;
+    }
+  }
 }
 
 function renderLayoutButtons() {
@@ -1483,9 +1537,6 @@ function applySessionStatus(sessionId, status, exitCode) {
   renderSidebarRepos();
   renderSessionTabs();
   updatePaneMetadataInPlace(getVisibleItems());
-  if (state.inspector.tab === "notes") {
-    renderInspector();
-  }
 }
 
 function applySessionUpdated(incoming) {
@@ -1511,9 +1562,6 @@ function applySessionUpdated(incoming) {
   renderSidebarRepos();
   renderSessionTabs();
   updatePaneMetadataInPlace(getVisibleItems());
-  if (state.inspector.tab === "notes") {
-    renderInspector();
-  }
 }
 
 function reconcileSelection() {
@@ -1537,6 +1585,9 @@ function reconcileSelection() {
     state.activeWorktreeId = null;
     state.activeSessionId = null;
     state.activeItemId = null;
+    state.inspector.collapsedDiffFiles.clear();
+    state.inspector.diffFiles = [];
+    state.inspector.diffLoaded = false;
     terminalManager.disposeAll();
     chatManager.disposeAll();
     codeViewerManager.disposeAll();
@@ -1545,6 +1596,9 @@ function reconcileSelection() {
 
   if (!validWtIds.has(state.activeWorktreeId)) {
     state.activeWorktreeId = allWorktrees[0].worktree.id;
+    state.inspector.collapsedDiffFiles.clear();
+    state.inspector.diffFiles = [];
+    state.inspector.diffLoaded = false;
   }
 
   const allSessions = getAllSessions().map((item) => item.session);
@@ -1680,7 +1734,7 @@ async function refreshInspectorData() {
   if (!ctx) {
     state.inspector.gitStatus = null;
     state.inspector.diffFiles = [];
-    state.inspector.notes = [];
+    state.inspector.diffLoaded = false;
     renderInspector();
     return;
   }
@@ -1690,13 +1744,12 @@ async function refreshInspectorData() {
   renderInspector();
 
   try {
-    const [gitStatus, diffRes, notesRes] = await Promise.all([
+    const [gitStatus, diffRes] = await Promise.all([
       api.getGitStatus(wtId),
       api.getGitDiff(wtId, {
         path: state.inspector.selectedFilePath || "",
         staged: state.inspector.diffMode === "staged",
       }),
-      api.listNotes(wtId),
     ]);
 
     if (state.activeWorktreeId !== wtId) {
@@ -1705,7 +1758,7 @@ async function refreshInspectorData() {
 
     state.inspector.gitStatus = gitStatus;
     state.inspector.diffFiles = diffRes.files || [];
-    state.inspector.notes = notesRes.notes || [];
+    state.inspector.diffLoaded = true;
     ctx.worktree.dirty_count = (gitStatus.files || []).length;
   } catch (err) {
     showToast(err.message, "error");
@@ -1733,12 +1786,11 @@ async function selectWorktree(worktreeId, preferredSessionId = null) {
 
   if (changed) {
     state.inspector.selectedFilePath = null;
-    state.inspector.composer = null;
-    state.inspector.targetSessionId = state.activeSessionId;
+    state.inspector.collapsedDiffFiles.clear();
+    state.inspector.diffFiles = [];
+    state.inspector.diffLoaded = false;
     state.fileExplorer = createFileExplorerState();
     state.fileExplorer.worktreeId = worktreeId;
-  } else if (preferredSessionId) {
-    state.inspector.targetSessionId = state.activeSessionId;
   }
 
   if (state.activeItemId) {
@@ -1781,7 +1833,6 @@ async function launchAgent(agentType, { mode = "", command = "", title = "" } = 
     if (created && created.id) {
       state.activeSessionId = created.id;
       state.activeItemId = created.id;
-      state.inspector.targetSessionId = created.id;
       ensureItemVisible(created.id, { companionId: prevActiveId });
       renderSidebarRepos();
       renderSessionTabs();
@@ -1860,59 +1911,6 @@ async function closeSession(sessionId) {
     terminalManager.dispose(sessionId);
     chatManager.dispose(sessionId);
     await refreshFleet();
-  } catch (err) {
-    showToast(err.message, "error");
-  }
-}
-
-async function sendNotesToAgent({ sessionId, noteIds = null, submit = false }) {
-  const ctx = getActiveContext();
-  const sessions = getActiveWorktreeSessions();
-  const effectiveSessionId =
-    sessionId ||
-    state.inspector.targetSessionId ||
-    state.activeSessionId ||
-    (sessions[0] ? sessions[0].id : "");
-
-  if (!ctx || !effectiveSessionId) {
-    showToast("Launch or select a target agent session first.", "error");
-    return;
-  }
-  const targetSession = findSessionById(effectiveSessionId);
-  try {
-    const res = await api.sendNotes(ctx.worktree.id, {
-      session_id: effectiveSessionId,
-      note_ids: noteIds,
-      submit,
-    });
-    const prevActiveId = state.activeItemId;
-    state.activeSessionId = effectiveSessionId;
-    state.activeItemId = effectiveSessionId;
-    ensureItemVisible(effectiveSessionId, { companionId: prevActiveId });
-    renderSidebarRepos();
-    renderSessionTabs();
-    renderTerminalStage();
-    await refreshInspectorData();
-
-    if (targetSession && targetSession.mode === "chat") {
-      chatManager.ensure(targetSession);
-      if (!submit && res.sent_text) {
-        chatManager.insertText(effectiveSessionId, res.sent_text, { focus: true, newline: true });
-        showToast("Inserted review notes into Chat composer — review and press Enter.", "success");
-      } else {
-        chatManager.focus(effectiveSessionId);
-        showToast("Sent review notes to Native Chat session.", "success");
-      }
-      return;
-    }
-
-    terminalManager.focus(effectiveSessionId);
-    showToast(
-      submit
-        ? "Sent review notes and pressed Enter in agent terminal."
-        : "Pasted review notes into agent CLI input — inspect and press Enter.",
-      "success"
-    );
   } catch (err) {
     showToast(err.message, "error");
   }
@@ -2097,7 +2095,62 @@ async function bootstrapApp() {
   }
 }
 
+function bindInspectorResizer() {
+  const resizer = dom.inspectorResizer;
+  let dragging = false;
+  let pointerId = null;
+  let startX = 0;
+  let startWidth = 0;
+  let currentWidth = 0;
+
+  const onPointerMove = (event) => {
+    currentWidth = clampInspectorWidth(startWidth + (startX - event.clientX));
+    applyInspectorWidth(currentWidth, { persist: false });
+  };
+
+  const finishDrag = () => {
+    if (!dragging) {
+      return;
+    }
+    dragging = false;
+    resizer.classList.remove("dragging");
+    document.body.classList.remove("is-resizing-inspector");
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", finishDrag);
+    window.removeEventListener("pointercancel", finishDrag);
+    if (pointerId !== null) {
+      try {
+        resizer.releasePointerCapture(pointerId);
+      } catch {}
+    }
+    pointerId = null;
+    applyInspectorWidth(currentWidth, { persist: true });
+    fitVisibleTerminals();
+  };
+
+  resizer.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    dragging = true;
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startWidth = dom.inspectorPanel.getBoundingClientRect().width;
+    currentWidth = clampInspectorWidth(startWidth);
+    resizer.classList.add("dragging");
+    document.body.classList.add("is-resizing-inspector");
+    try {
+      resizer.setPointerCapture(pointerId);
+    } catch {}
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", finishDrag);
+  });
+}
+
 function bindGlobalEvents() {
+  bindInspectorResizer();
   dom.themeToggleBtn.addEventListener("click", toggleTheme);
   dom.footerThemeBtn.addEventListener("click", toggleTheme);
   dom.authThemeBtn.addEventListener("click", toggleTheme);
@@ -2611,78 +2664,51 @@ function bindGlobalEvents() {
       }
     },
     async onSelectFile(path) {
-      state.inspector.selectedFilePath =
-        state.inspector.selectedFilePath === path ? null : path;
-      state.inspector.composer = null;
+      const nextPath = state.inspector.selectedFilePath === path ? null : path;
+      state.inspector.selectedFilePath = nextPath;
+      if (nextPath) {
+        const files = (state.inspector.gitStatus && state.inspector.gitStatus.files) || [];
+        const file = files.find((f) => f.path === nextPath);
+        if (file) {
+          if (
+            state.inspector.diffMode === "unstaged" &&
+            file.staged &&
+            !file.unstaged &&
+            !file.untracked
+          ) {
+            state.inspector.diffMode = "staged";
+          } else if (
+            state.inspector.diffMode === "staged" &&
+            !file.staged &&
+            (file.unstaged || file.untracked)
+          ) {
+            state.inspector.diffMode = "unstaged";
+          }
+        }
+      }
       await refreshInspectorData();
     },
     async onSetDiffMode(mode) {
       state.inspector.diffMode = mode;
-      state.inspector.composer = null;
       await refreshInspectorData();
+    },
+    onToggleDiffWrap() {
+      state.inspector.diffWrap = !state.inspector.diffWrap;
+      renderInspector();
+    },
+    onToggleDiffFile(path) {
+      if (!path) {
+        return;
+      }
+      if (state.inspector.collapsedDiffFiles.has(path)) {
+        state.inspector.collapsedDiffFiles.delete(path);
+      } else {
+        state.inspector.collapsedDiffFiles.add(path);
+      }
+      renderInspector();
     },
     async onRefreshGit() {
       await refreshInspectorData();
-    },
-    onSwitchTab(tab) {
-      state.inspector.tab = tab;
-      renderInspector();
-      if (tab === "files") {
-        loadFileExplorerDir("");
-      }
-    },
-    async onQuickSendNotes(noteIds) {
-      await sendNotesToAgent({
-        sessionId: state.inspector.targetSessionId || state.activeSessionId,
-        noteIds,
-        submit: state.inspector.autoSubmit,
-      });
-    },
-    onOpenComposer({ filePath, lineNumber, side }) {
-      state.inspector.composer = { filePath, lineNumber, side, draft: "" };
-      renderInspector();
-    },
-    onCancelComposer() {
-      state.inspector.composer = null;
-      renderInspector();
-    },
-    async onSaveComposer(text) {
-      const ctx = getActiveContext();
-      const composer = state.inspector.composer;
-      const body = text.trim();
-      if (!ctx || !composer || !body) {
-        return;
-      }
-      try {
-        await api.createNote(ctx.worktree.id, {
-          file_path: composer.filePath,
-          line_number: composer.lineNumber,
-          side: composer.side,
-          body,
-        });
-        state.inspector.composer = null;
-        await refreshInspectorData();
-        showToast(`Added note on ${composer.filePath}:${composer.lineNumber}`, "success");
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    },
-    async onDeleteNote(noteId) {
-      try {
-        await api.deleteNote(noteId);
-        await refreshInspectorData();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    },
-    onChangeTargetSession(sessionId) {
-      state.inspector.targetSessionId = sessionId;
-    },
-    onToggleAutoSubmit(checked) {
-      state.inspector.autoSubmit = checked;
-    },
-    async onSendFeedback({ sessionId, submit }) {
-      await sendNotesToAgent({ sessionId, noteIds: null, submit });
     },
   });
 
@@ -2723,6 +2749,7 @@ function bindGlobalEvents() {
 
 async function init() {
   applyTheme(state.theme, { persist: false });
+  initInspectorWidth();
 
   setUnauthorizedHandler(() => {
     lockAuth("Session expired. Enter your token to unlock.");

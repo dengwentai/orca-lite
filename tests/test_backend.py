@@ -466,7 +466,7 @@ class TestReposWorktreesAndGit(BackendTestBase):
         self.assertEqual(clean_status["recent_commits"][0]["subject"], "feat: add ai output")
 
 
-class TestPtyWebSocketAndNotes(BackendTestBase):
+class TestPtyWebSocket(BackendTestBase):
     idle_threshold = 0.4
 
     def setUp(self) -> None:
@@ -593,47 +593,20 @@ class TestPtyWebSocketAndNotes(BackendTestBase):
         finally:
             ws_events.close()
 
-    def test_inline_diff_notes_crud_and_send_to_live_pty(self) -> None:
-        status, _, n1 = self.request(
+    def test_direct_input_to_live_pty_and_notes_removed(self) -> None:
+        status, _, _ = self.request("GET", f"/api/worktrees/{self.wt_id}/notes")
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(
             "POST",
             f"/api/worktrees/{self.wt_id}/notes",
             body={
                 "file_path": "app.py",
                 "line_number": 2,
                 "side": "new",
-                "body": "Validate empty input here",
+                "body": "Removed feature",
             },
         )
-        self.assertEqual(status, 201)
-        note1 = n1["note"]
-        self.assertEqual(note1["status"], "open")
-
-        status, _, n2 = self.request(
-            "POST",
-            f"/api/worktrees/{self.wt_id}/notes",
-            body={
-                "file_path": "app.py",
-                "line_number": 3,
-                "side": "old",
-                "body": "Temporary note to delete",
-            },
-        )
-        self.assertEqual(status, 201)
-        note2 = n2["note"]
-
-        status, _, _ = self.request(
-            "POST",
-            f"/api/worktrees/{self.wt_id}/notes",
-            body={"file_path": "../secret.txt", "line_number": 1, "side": "new", "body": "bad"},
-        )
-        self.assertEqual(status, 400)
-
-        status, _, listed = self.request("GET", f"/api/worktrees/{self.wt_id}/notes")
-        self.assertEqual(status, 200)
-        self.assertEqual(len(listed["notes"]), 2)
-
-        status, _, _ = self.request("DELETE", f"/api/notes/{note2['id']}")
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 404)
 
         status, _, created = self.request(
             "POST",
@@ -651,32 +624,6 @@ class TestPtyWebSocketAndNotes(BackendTestBase):
         ws = RawWSClient(self.host, self.port, f"/ws/sessions/{sid}?token={self.auth_token}")
         self.assertEqual(ws.status_code, 101)
         try:
-            status, _, sent = self.request(
-                "POST",
-                f"/api/worktrees/{self.wt_id}/notes/send",
-                body={"session_id": sid, "note_ids": [note1["id"]], "submit": True},
-            )
-            self.assertEqual(status, 200)
-            self.assertTrue(sent["ok"])
-            self.assertIn("app.py:2", sent["sent_text"])
-            self.assertIn("Validate empty input here", sent["sent_text"])
-
-            pty_output = self._collect_output_until(ws, "Validate empty input here", timeout=5.0)
-            self.assertIn("app.py:2", pty_output)
-            self.assertIn("Validate empty input here", pty_output)
-
-            status, _, notes_after = self.request("GET", f"/api/worktrees/{self.wt_id}/notes")
-            self.assertEqual(status, 200)
-            self.assertEqual(len(notes_after["notes"]), 1)
-            self.assertEqual(notes_after["notes"][0]["status"], "sent")
-
-            status, _, _ = self.request(
-                "POST",
-                f"/api/worktrees/{self.wt_id}/notes/send",
-                body={"session_id": sid, "note_ids": None, "submit": False},
-            )
-            self.assertEqual(status, 400)
-
             status, _, _ = self.request(
                 "POST",
                 f"/api/sessions/{sid}/input",
@@ -1335,22 +1282,6 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
             expected_submitted = repr(f"{BRACKETED_PASTE_START}one\ntwo{BRACKETED_PASTE_END}\r".encode("utf-8"))
             out3 = self._collect_until(ws, expected_submitted, timeout=4.0)
             self.assertIn(expected_submitted, out3)
-
-            _, _, note_resp = self.request(
-                "POST",
-                f"/api/worktrees/{wt_id}/notes",
-                body={"file_path": "app.py", "line_number": 1, "side": "new", "body": "Check edge case"},
-            )
-            note_id = note_resp["note"]["id"]
-            status, _, sent = self.request(
-                "POST",
-                f"/api/worktrees/{wt_id}/notes/send",
-                body={"session_id": sid, "note_ids": [note_id], "submit": False},
-            )
-            self.assertEqual(status, 200)
-            expected_note = repr(f"{BRACKETED_PASTE_START}{sent['sent_text']}{BRACKETED_PASTE_END}".encode("utf-8"))
-            out4 = self._collect_until(ws, expected_note, timeout=4.0)
-            self.assertIn(expected_note, out4)
         finally:
             ws.close()
             self.request("DELETE", f"/api/sessions/{sid}")
@@ -1412,6 +1343,61 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
         status, _, diff = self.request("GET", f"/api/worktrees/{wt_id}/git/diff?staged=false")
         self.assertEqual(status, 200)
         self.assertEqual([f["path"] for f in diff["files"]], ["assets/my logo.png"])
+
+    def test_diff_handles_unicode_separators_crlf_and_user_diff_config(self) -> None:
+        special = self.repo_dir / "special.py"
+        special.write_text(
+            "alpha = 'a\u2028b'\nbeta = 'old'\ngamma = 'c\x0cd'\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "special.py"], cwd=str(self.repo_dir), check=True)
+        subprocess.run(["git", "commit", "-m", "add special"], cwd=str(self.repo_dir), check=True, capture_output=True)
+
+        special.write_text(
+            "alpha = 'a\u2028b'\nbeta = 'new\u2028+frag\x0c-tail'\ngamma = 'c\x0cd'\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "config", "diff.noprefix", "true"], cwd=str(self.repo_dir), check=True)
+        subprocess.run(["git", "config", "diff.external", "/bin/false"], cwd=str(self.repo_dir), check=True)
+
+        expected_lines = [
+            {"type": "context", "old_line": 1, "new_line": 1, "content": "alpha = 'a\u2028b'"},
+            {"type": "del", "old_line": 2, "new_line": None, "content": "beta = 'old'"},
+            {"type": "add", "old_line": None, "new_line": 2, "content": "beta = 'new\u2028+frag\x0c-tail'"},
+            {"type": "context", "old_line": 3, "new_line": 3, "content": "gamma = 'c\x0cd'"},
+        ]
+
+        unstaged = git_service.get_diff(str(self.repo_dir), staged=False)
+        self.assertEqual([f["path"] for f in unstaged["files"]], ["special.py"])
+        entry = unstaged["files"][0]
+        self.assertEqual(entry["status"], "modified")
+        self.assertEqual(entry["additions"], 1)
+        self.assertEqual(entry["deletions"], 1)
+        self.assertEqual(len(entry["hunks"]), 1)
+        self.assertEqual(entry["hunks"][0]["lines"], expected_lines)
+
+        subprocess.run(["git", "add", "special.py"], cwd=str(self.repo_dir), check=True)
+        staged = git_service.get_diff(str(self.repo_dir), staged=True)
+        self.assertEqual([f["path"] for f in staged["files"]], ["special.py"])
+        self.assertEqual(staged["files"][0]["hunks"][0]["lines"], expected_lines)
+
+        crlf_parsed = git_service._parse_unified_diff(
+            "diff --git a/crlf.txt b/crlf.txt\r\n"
+            "--- a/crlf.txt\r\n"
+            "+++ b/crlf.txt\r\n"
+            "@@ -1 +1 @@\r\n"
+            "-old\r\n"
+            "+new\rinner\r\n"
+        )
+        self.assertEqual(len(crlf_parsed), 1)
+        self.assertEqual(crlf_parsed[0]["path"], "crlf.txt")
+        self.assertEqual(
+            crlf_parsed[0]["hunks"][0]["lines"],
+            [
+                {"type": "del", "old_line": 1, "new_line": None, "content": "old"},
+                {"type": "add", "old_line": None, "new_line": 1, "content": "new\rinner"},
+            ],
+        )
 
     def test_tmux_reporting_nested_strip_reattach_and_orphan_kill(self) -> None:
         fake_bin = self.tmp_dir / "fake_bin"
