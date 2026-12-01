@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.orca-data/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
