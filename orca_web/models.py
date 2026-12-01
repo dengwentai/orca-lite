@@ -166,6 +166,7 @@ class SessionRecord:
     mode: str = SessionMode.TERMINAL.value
     provider_session_id: str = ""
     model: str = ""
+    reasoning_effort: str = ""
     permission_mode: str = PermissionMode.DEFAULT.value
     title_source: str = "default"
     updated_at: str = ""

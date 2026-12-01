@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     mode TEXT NOT NULL DEFAULT 'terminal',
     provider_session_id TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
     permission_mode TEXT NOT NULL DEFAULT 'default',
     title_source TEXT NOT NULL DEFAULT 'default',
     updated_at TEXT NOT NULL DEFAULT ''
@@ -89,6 +90,7 @@ _SESSION_V2_COLUMNS = (
     ("mode", "TEXT NOT NULL DEFAULT 'terminal'"),
     ("provider_session_id", "TEXT NOT NULL DEFAULT ''"),
     ("model", "TEXT NOT NULL DEFAULT ''"),
+    ("reasoning_effort", "TEXT NOT NULL DEFAULT ''"),
     ("permission_mode", "TEXT NOT NULL DEFAULT 'default'"),
     ("title_source", "TEXT NOT NULL DEFAULT 'default'"),
     ("updated_at", "TEXT NOT NULL DEFAULT ''"),
@@ -100,6 +102,7 @@ _UPDATABLE_SESSION_FIELDS = frozenset(
         "mode",
         "provider_session_id",
         "model",
+        "reasoning_effort",
         "permission_mode",
         "title_source",
         "updated_at",
@@ -150,6 +153,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         mode=row["mode"] or SessionMode.TERMINAL.value,
         provider_session_id=row["provider_session_id"] or "",
         model=row["model"] or "",
+        reasoning_effort=row["reasoning_effort"] or "",
         permission_mode=row["permission_mode"] or PermissionMode.DEFAULT.value,
         title_source=row["title_source"] or "default",
         updated_at=row["updated_at"] or created_at,
@@ -405,8 +409,8 @@ class Store:
                     "INSERT INTO sessions ("
                     "id, worktree_id, title, agent_type, command, cwd, tmux_session, "
                     "env_overrides_json, created_at, mode, provider_session_id, model, "
-                    "permission_mode, title_source, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "reasoning_effort, permission_mode, title_source, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -420,6 +424,7 @@ class Store:
                         record.mode,
                         record.provider_session_id,
                         record.model,
+                        record.reasoning_effort,
                         record.permission_mode,
                         record.title_source,
                         updated_at,

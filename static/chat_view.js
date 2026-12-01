@@ -392,17 +392,21 @@ export class ChatPane {
       }
     }
     if (this.modelLabelEl) {
-      const shortModel = compactModelLabel(this.session.model);
-      this.modelLabelEl.textContent = shortModel || "Default";
+      const modelEntry = this.findModelEntry(this.session.model);
+      const shortModel =
+        (modelEntry && modelEntry.display_name) || compactModelLabel(this.session.model) || "Default";
+      const effort = String(this.session.reasoning_effort || "").trim();
+      this.modelLabelEl.textContent = effort ? `${shortModel} · ${effort}` : shortModel;
     }
     if (this.modelBtnEl) {
       const isRunning = this.session.status === "running";
       this.modelBtnEl.disabled = isRunning;
+      const effortNote = this.session.reasoning_effort ? ` · effort: ${this.session.reasoning_effort}` : "";
       this.modelBtnEl.title = isRunning
         ? "Wait for current turn to finish or Stop to switch model"
         : this.session.model
-          ? `Model: ${this.session.model} (click to switch)`
-          : "Using CLI default model (click to switch)";
+          ? `Model: ${this.session.model}${effortNote} (click to configure)`
+          : `Using CLI default model${effortNote} (click to configure)`;
       if (isRunning && this.modelMenuOpen) {
         this.closeModelMenu();
       }
@@ -672,6 +676,14 @@ export class ChatPane {
         event.stopPropagation();
         const chosen = pickModelBtn.dataset.model ?? "";
         await this.selectModel(chosen);
+        return;
+      }
+
+      const pickEffortBtn = event.target.closest('[data-action="pick-effort"]');
+      if (pickEffortBtn) {
+        event.stopPropagation();
+        const chosenEffort = pickEffortBtn.dataset.effort ?? "";
+        await this.selectReasoningEffort(chosenEffort);
         return;
       }
 
@@ -1382,29 +1394,148 @@ export class ChatPane {
     }
   }
 
-  getModelChoices() {
+  getModelEntries() {
     const agentType = this.session.agent_type;
-    const serverModels =
+    const rawServer =
       this.callbacks.getAvailableModels ? this.callbacks.getAvailableModels(agentType) || [] : [];
     const savedCustom = loadSavedCustomModels(agentType);
     const seen = new Set();
     const merged = [];
-    const pushUnique = (val) => {
-      const clean = String(val || "").trim();
-      if (!clean || seen.has(clean)) {
+    const pushEntry = (raw) => {
+      const entry =
+        typeof raw === "string"
+          ? {
+              id: raw.trim(),
+              display_name: raw.trim(),
+              resolved_model: "",
+              description: "",
+              supported_efforts: [],
+              default_effort: "",
+              is_default: false,
+            }
+          : raw && typeof raw === "object"
+            ? {
+                id: String(raw.id || "").trim(),
+                display_name: String(raw.display_name || raw.id || "").trim(),
+                resolved_model: String(raw.resolved_model || "").trim(),
+                description: String(raw.description || "").trim(),
+                supported_efforts: Array.isArray(raw.supported_efforts) ? raw.supported_efforts : [],
+                default_effort: String(raw.default_effort || "").trim(),
+                is_default: Boolean(raw.is_default),
+              }
+            : null;
+      if (!entry || !entry.id || seen.has(entry.id)) {
         return;
       }
-      seen.add(clean);
-      merged.push(clean);
+      seen.add(entry.id);
+      merged.push(entry);
     };
-    pushUnique(this.session.model);
-    for (const m of savedCustom) {
-      pushUnique(m);
+    for (const m of rawServer) {
+      pushEntry(m);
     }
-    for (const m of serverModels) {
-      pushUnique(m);
+    for (const m of savedCustom) {
+      pushEntry(m);
+    }
+    if (this.session.model) {
+      pushEntry(this.session.model);
     }
     return merged;
+  }
+
+  findModelEntry(modelId) {
+    const target = String(modelId || "").trim();
+    if (!target) {
+      return null;
+    }
+    return this.getModelEntries().find((m) => m.id === target || m.resolved_model === target) || null;
+  }
+
+  getSupportedEfforts(entries) {
+    const currentEntry = this.findModelEntry(this.session.model);
+    if (currentEntry && currentEntry.supported_efforts.length > 0) {
+      return currentEntry.supported_efforts;
+    }
+    const defaultEntry = entries.find((m) => m.is_default && m.supported_efforts.length > 0);
+    if (defaultEntry) {
+      return defaultEntry.supported_efforts;
+    }
+    const union = [];
+    const seen = new Set();
+    for (const entry of entries) {
+      for (const eff of entry.supported_efforts || []) {
+        if (eff && !seen.has(eff)) {
+          seen.add(eff);
+          union.push(eff);
+        }
+      }
+    }
+    return union;
+  }
+
+  renderModelMenu() {
+    if (!this.modelMenuEl) {
+      return;
+    }
+    const current = String(this.session.model || "").trim();
+    const currentEffort = String(this.session.reasoning_effort || "").trim();
+    const entries = this.getModelEntries();
+    const supportedEfforts = this.getSupportedEfforts(entries);
+
+    const itemsHtml = [
+      `<button type="button" class="chat-model-option ${!current ? "active" : ""}" data-action="pick-model" data-model="" data-testid="model-option-default">
+        <span class="chat-model-opt-label">
+          <span class="chat-model-opt-name">Default (CLI config)</span>
+        </span>
+        <span class="chat-model-opt-check">${!current ? "✓" : ""}</span>
+      </button>`,
+      ...entries.map((entry) => {
+        const isCurrent = current === entry.id || (Boolean(current) && current === entry.resolved_model);
+        const subParts = [];
+        if (entry.resolved_model && entry.resolved_model !== entry.display_name) {
+          subParts.push(entry.resolved_model);
+        } else if (entry.id !== entry.display_name) {
+          subParts.push(entry.id);
+        }
+        if (entry.is_default) {
+          subParts.push("default");
+        }
+        const subText = subParts.join(" · ");
+        return `<button type="button" class="chat-model-option ${isCurrent ? "active" : ""}" data-action="pick-model" data-model="${escapeHtml(entry.id)}" title="${escapeHtml(entry.description || entry.id)}">
+          <span class="chat-model-opt-label">
+            <span class="chat-model-opt-name">${escapeHtml(entry.display_name)}</span>
+            ${subText ? `<span class="chat-model-opt-raw mono">${escapeHtml(subText)}</span>` : ""}
+          </span>
+          <span class="chat-model-opt-check">${isCurrent ? "✓" : ""}</span>
+        </button>`;
+      }),
+    ].join("");
+
+    let effortSectionHtml = "";
+    if (supportedEfforts.length > 0) {
+      const effortButtons = [
+        `<button type="button" class="chat-effort-pill ${!currentEffort ? "active" : ""}" data-action="pick-effort" data-effort="" data-testid="effort-option-default">Default</button>`,
+        ...supportedEfforts.map(
+          (level) =>
+            `<button type="button" class="chat-effort-pill ${currentEffort === level ? "active" : ""}" data-action="pick-effort" data-effort="${escapeHtml(level)}" data-testid="effort-option-${escapeHtml(level)}">${escapeHtml(level)}</button>`
+        ),
+      ].join("");
+      effortSectionHtml = `
+        <div class="chat-effort-section">
+          <div class="chat-model-menu-header">Reasoning Effort</div>
+          <div class="chat-effort-pills">${effortButtons}</div>
+        </div>
+      `;
+    }
+
+    this.modelMenuEl.innerHTML = `
+      <div class="chat-model-menu-header">Model (${escapeHtml(this.session.agent_type)})</div>
+      <div class="chat-model-list">${itemsHtml}</div>
+      ${effortSectionHtml}
+      <div class="chat-model-custom-row">
+        <input type="text" class="chat-model-custom-input mono" data-testid="chat-model-custom-input" placeholder="Custom model ID..." />
+        <button type="button" class="btn btn-sm" data-action="apply-custom-model" data-testid="chat-model-custom-apply">Use</button>
+      </div>
+    `;
   }
 
   openModelMenu() {
@@ -1413,34 +1544,7 @@ export class ChatPane {
     }
     this.closeMentionMenu();
     this.modelMenuOpen = true;
-    const current = String(this.session.model || "").trim();
-    const choices = this.getModelChoices();
-    const itemsHtml = [
-      `<button type="button" class="chat-model-option ${!current ? "active" : ""}" data-action="pick-model" data-model="" data-testid="model-option-default">
-        <span class="chat-model-opt-name">Default (CLI config)</span>
-        <span class="chat-model-opt-check">${!current ? "✓" : ""}</span>
-      </button>`,
-      ...choices.map((modelId) => {
-        const isCurrent = current === modelId;
-        const shortName = compactModelLabel(modelId);
-        const showRaw = shortName && shortName !== modelId;
-        return `<button type="button" class="chat-model-option ${isCurrent ? "active" : ""}" data-action="pick-model" data-model="${escapeHtml(modelId)}" title="${escapeHtml(modelId)}">
-          <span class="chat-model-opt-label">
-            <span class="chat-model-opt-name">${escapeHtml(shortName || modelId)}</span>
-            ${showRaw ? `<span class="chat-model-opt-raw mono">${escapeHtml(modelId)}</span>` : ""}
-          </span>
-          <span class="chat-model-opt-check">${isCurrent ? "✓" : ""}</span>
-        </button>`;
-      }),
-    ].join("");
-    this.modelMenuEl.innerHTML = `
-      <div class="chat-model-menu-header">Model (${escapeHtml(this.session.agent_type)})</div>
-      <div class="chat-model-list">${itemsHtml}</div>
-      <div class="chat-model-custom-row">
-        <input type="text" class="chat-model-custom-input mono" data-testid="chat-model-custom-input" placeholder="Custom model ID..." />
-        <button type="button" class="btn btn-sm" data-action="apply-custom-model" data-testid="chat-model-custom-apply">Use</button>
-      </div>
-    `;
+    this.renderModelMenu();
     this.modelMenuEl.classList.remove("hidden");
   }
 
@@ -1454,24 +1558,63 @@ export class ChatPane {
   async selectModel(nextModel) {
     const clean = String(nextModel || "").trim();
     const prevModel = this.session.model || "";
-    this.closeModelMenu();
     if (clean === prevModel) {
+      this.closeModelMenu();
       return;
     }
     this.session.model = clean;
     this.syncComposerControls();
+    if (this.modelMenuOpen) {
+      this.renderModelMenu();
+    }
     try {
       const res = await api.updateSession(this.sessionId, { model: clean });
       if (res.session && this.callbacks.onSessionUpdated) {
         this.callbacks.onSessionUpdated(res.session);
       }
       if (this.callbacks.onToast) {
-        const label = clean ? compactModelLabel(clean) || clean : "CLI default";
+        const entry = this.findModelEntry(clean);
+        const label = clean ? (entry && entry.display_name) || clean : "CLI default";
         this.callbacks.onToast(`Model switched to ${label}`, "success");
       }
+      this.closeModelMenu();
     } catch (err) {
       this.session.model = prevModel;
       this.syncComposerControls();
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message, "error");
+      }
+    }
+  }
+
+  async selectReasoningEffort(nextEffort) {
+    const clean = String(nextEffort || "").trim();
+    const prevEffort = this.session.reasoning_effort || "";
+    if (clean === prevEffort) {
+      return;
+    }
+    this.session.reasoning_effort = clean;
+    this.syncComposerControls();
+    if (this.modelMenuOpen) {
+      this.renderModelMenu();
+    }
+    try {
+      const res = await api.updateSession(this.sessionId, { reasoning_effort: clean });
+      if (res.session && this.callbacks.onSessionUpdated) {
+        this.callbacks.onSessionUpdated(res.session);
+      }
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(
+          clean ? `Reasoning effort set to ${clean}` : "Reasoning effort reset to CLI default",
+          "success"
+        );
+      }
+    } catch (err) {
+      this.session.reasoning_effort = prevEffort;
+      this.syncComposerControls();
+      if (this.modelMenuOpen) {
+        this.renderModelMenu();
+      }
       if (this.callbacks.onToast) {
         this.callbacks.onToast(err.message, "error");
       }

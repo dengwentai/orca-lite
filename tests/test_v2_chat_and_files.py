@@ -561,7 +561,11 @@ class TestV2ClaudeChatAndHandoff(V2BackendTestBase):
             )
 
             log_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
-            spawn = next(e for e in log_entries if e["kind"] == "spawn")
+            spawn = next(
+                e
+                for e in log_entries
+                if e["kind"] == "spawn" and "--include-partial-messages" in e["argv"]
+            )
             self.assertIsNone(spawn["CLAUDECODE"])
             self.assertIsNone(spawn["TMUX"])
             self.assertIsNone(spawn["TMUX_PANE"])
@@ -570,7 +574,9 @@ class TestV2ClaudeChatAndHandoff(V2BackendTestBase):
             self.assertIn("--permission-prompt-tool", spawn["argv"])
             self.assertIn("stdio", spawn["argv"])
 
-            stdin_user = next(e for e in log_entries if e["kind"] == "stdin")
+            stdin_user = next(
+                e for e in log_entries if e["kind"] == "stdin" and e["msg"].get("type") == "user"
+            )
             self.assertEqual(stdin_user["msg"]["message"]["content"], prompt_text)
 
             appr_log = next(e for e in log_entries if e["kind"] == "approval_reply")
@@ -1509,10 +1515,13 @@ sys.exit(1)
         status, _, health = self.request("GET", "/api/health")
         self.assertEqual(status, 200)
         models = health["available_models"]
-        self.assertIn("corp-claude-internal", models["claude"])
-        self.assertIn("corp-env-sonnet", models["claude"])
-        self.assertIn("corp-codex-v1", models["codex"])
-        self.assertIn("corp-codex-fast", models["codex"])
+        claude_ids = [m["id"] for m in models["claude"]]
+        codex_ids = [m["id"] for m in models["codex"]]
+        self.assertIn("corp-claude-internal", claude_ids)
+        self.assertIn("corp-env-sonnet", claude_ids)
+        self.assertIn("corp-codex-v1", codex_ids)
+        self.assertIn("corp-codex-fast", codex_ids)
+        self.assertNotIn("o4-mini", codex_ids)
 
         status, _, created = self.request(
             "POST",
@@ -1525,18 +1534,20 @@ sys.exit(1)
             status, _, patched = self.request(
                 "PATCH",
                 f"/api/sessions/{sid}",
-                body={"model": "corp-custom-gateway-model"},
+                body={"model": "corp-custom-gateway-model", "reasoning_effort": "xhigh"},
             )
             self.assertEqual(status, 200)
             self.assertEqual(patched["session"]["model"], "corp-custom-gateway-model")
+            self.assertEqual(patched["session"]["reasoning_effort"], "xhigh")
 
             status, _, cleared = self.request(
                 "PATCH",
                 f"/api/sessions/{sid}",
-                body={"model": ""},
+                body={"model": "", "reasoning_effort": ""},
             )
             self.assertEqual(status, 200)
             self.assertEqual(cleared["session"]["model"], "")
+            self.assertEqual(cleared["session"]["reasoning_effort"], "")
         finally:
             self.request("DELETE", f"/api/sessions/{sid}")
 

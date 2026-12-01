@@ -909,12 +909,21 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(model_val, str):
                     raise ValidationError("model must be a string")
                 fields["model"] = model_val.strip()
+            if "reasoning_effort" in body and body["reasoning_effort"] is not None:
+                effort_val = body["reasoning_effort"]
+                if not isinstance(effort_val, str):
+                    raise ValidationError("reasoning_effort must be a string")
+                clean_effort = effort_val.strip()
+                if clean_effort and not re.match(r"^[a-zA-Z0-9_-]{1,32}$", clean_effort):
+                    raise ValidationError("Invalid reasoning_effort")
+                fields["reasoning_effort"] = clean_effort
 
             chat_live = app.chat_manager.get(sid)
             if chat_live is not None:
                 settings_changed = (
                     ("permission_mode" in fields and fields["permission_mode"] != chat_live.record.permission_mode)
                     or ("model" in fields and fields["model"] != chat_live.record.model)
+                    or ("reasoning_effort" in fields and fields["reasoning_effort"] != chat_live.record.reasoning_effort)
                 )
                 if fields:
                     chat_live.update_record_fields(**fields)

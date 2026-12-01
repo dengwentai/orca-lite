@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import subprocess
 import threading
@@ -114,71 +115,334 @@ def probe_cli_capabilities(force_refresh: bool = False) -> Dict[str, Any]:
     return json.loads(json.dumps(result))
 
 
-_DEFAULT_MODEL_PRESETS: Dict[str, Tuple[str, ...]] = {
-    AgentType.CLAUDE.value: (
-        "opus",
-        "sonnet",
-        "haiku",
-        "claude-opus-4-5",
-        "claude-sonnet-4-5",
-    ),
-    AgentType.CODEX.value: (
-        "gpt-5.4",
-        "gpt-5.3-codex",
-        "o3",
-        "o4-mini",
-    ),
-}
 _TOML_MODEL_RE = re.compile(r'^\s*model\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+_MODEL_CATALOG_CACHE_LOCK = threading.Lock()
+_MODEL_CATALOG_CACHE_KEY: Optional[Tuple[str, str, str]] = None
+_MODEL_CATALOG_CACHE_VAL: Optional[Dict[str, List[Dict[str, Any]]]] = None
+_VALID_EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 
 
-def _append_unique_model(target: List[str], seen: Set[str], value: Any) -> None:
+def _readline_with_deadline(stream: Any, deadline: float) -> str:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return ""
+    try:
+        ready, _, _ = select.select([stream], [], [], min(remaining, 0.25))
+    except (OSError, ValueError):
+        return ""
+    if not ready:
+        return "\n"
+    try:
+        return stream.readline()
+    except (OSError, ValueError):
+        return ""
+
+
+def _probe_claude_models(claude_bin: Optional[str]) -> List[Dict[str, Any]]:
+    if not claude_bin:
+        return []
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [
+                claude_bin,
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+            env=_build_agent_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        req = {
+            "type": "control_request",
+            "request_id": "orca_models_init",
+            "request": {"subtype": "initialize"},
+        }
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            line = _readline_with_deadline(proc.stdout, deadline)
+            if not line:
+                break
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "control_response":
+                continue
+            resp = obj.get("response")
+            if not isinstance(resp, dict) or resp.get("request_id") != "orca_models_init":
+                continue
+            inner = resp.get("response")
+            raw_models = inner.get("models") if isinstance(inner, dict) else None
+            if not isinstance(raw_models, list):
+                return []
+            items: List[Dict[str, Any]] = []
+            for entry in raw_models:
+                if not isinstance(entry, dict):
+                    continue
+                val = str(entry.get("value") or "").strip()
+                if not val or val == "default":
+                    continue
+                efforts_raw = entry.get("supportedEffortLevels")
+                efforts = (
+                    [str(e).strip() for e in efforts_raw if isinstance(e, str) and e.strip()]
+                    if isinstance(efforts_raw, list)
+                    else []
+                )
+                items.append(
+                    {
+                        "id": val,
+                        "display_name": str(entry.get("displayName") or val),
+                        "resolved_model": str(entry.get("resolvedModel") or ""),
+                        "description": str(entry.get("description") or ""),
+                        "supported_efforts": efforts,
+                        "default_effort": "",
+                        "is_default": False,
+                    }
+                )
+            return items
+    except (OSError, ValueError):
+        return []
+    finally:
+        if proc is not None:
+            _kill_process_group(proc, timeout=0.5)
+            _close_proc_pipes(proc)
+    return []
+
+
+def _parse_codex_model_entries(raw_entries: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_entries, list):
+        return []
+    items: List[Dict[str, Any]] = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict) or entry.get("hidden"):
+            continue
+        mid = str(entry.get("id") or entry.get("model") or entry.get("slug") or "").strip()
+        if not mid:
+            continue
+        efforts: List[str] = []
+        raw_efforts = entry.get("supportedReasoningEfforts") or entry.get("supported_reasoning_levels")
+        if isinstance(raw_efforts, list):
+            for eff in raw_efforts:
+                if isinstance(eff, str) and eff.strip():
+                    efforts.append(eff.strip())
+                elif isinstance(eff, dict):
+                    val = str(eff.get("reasoningEffort") or eff.get("effort") or "").strip()
+                    if val:
+                        efforts.append(val)
+        items.append(
+            {
+                "id": mid,
+                "display_name": str(entry.get("displayName") or entry.get("display_name") or mid),
+                "resolved_model": str(entry.get("model") or mid),
+                "description": str(entry.get("description") or ""),
+                "supported_efforts": efforts,
+                "default_effort": str(
+                    entry.get("defaultReasoningEffort") or entry.get("default_reasoning_level") or ""
+                ),
+                "is_default": bool(entry.get("isDefault")),
+            }
+        )
+    return items
+
+
+def _probe_codex_models(codex_bin: Optional[str]) -> List[Dict[str, Any]]:
+    if codex_bin:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [codex_bin, "app-server"],
+                env=_build_agent_env(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "clientInfo": {
+                                "name": "orca_web",
+                                "title": "Orca Web",
+                                "version": "0.2.0",
+                            },
+                            "capabilities": {"experimentalApi": True},
+                        },
+                    }
+                )
+                + "\n"
+            )
+            proc.stdin.flush()
+            deadline = time.monotonic() + 2.5
+            initialized = False
+            while time.monotonic() < deadline:
+                line = _readline_with_deadline(proc.stdout, deadline)
+                if not line:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("id") == 1 and "result" in obj:
+                    initialized = True
+                    break
+            if initialized:
+                proc.stdin.write(
+                    json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n"
+                )
+                proc.stdin.write(
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {}}) + "\n"
+                )
+                proc.stdin.flush()
+                while time.monotonic() < deadline:
+                    line = _readline_with_deadline(proc.stdout, deadline)
+                    if not line:
+                        break
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("id") == 2:
+                        res = obj.get("result")
+                        data = res.get("data") if isinstance(res, dict) else None
+                        parsed = _parse_codex_model_entries(data)
+                        if parsed:
+                            return parsed
+                        break
+        except (OSError, ValueError):
+            pass
+        finally:
+            if proc is not None:
+                _kill_process_group(proc, timeout=0.5)
+                _close_proc_pipes(proc)
+
+    cache_file = Path.home() / ".codex" / "models_cache.json"
+    if cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, dict):
+                return _parse_codex_model_entries(cached.get("models") or cached.get("data"))
+        except (OSError, ValueError):
+            pass
+    return []
+
+
+def _merge_model_item(
+    target: List[Dict[str, Any]],
+    seen: Set[str],
+    item: Dict[str, Any],
+) -> None:
+    mid = str(item.get("id") or "").strip()
+    if not mid or mid in seen:
+        return
+    seen.add(mid)
+    target.append(item)
+
+
+def _merge_model_id(target: List[Dict[str, Any]], seen: Set[str], value: Any) -> None:
     if not isinstance(value, str):
         return
     clean = value.strip()
     if not clean or clean in seen:
         return
     seen.add(clean)
-    target.append(clean)
+    target.append(
+        {
+            "id": clean,
+            "display_name": clean,
+            "resolved_model": "",
+            "description": "",
+            "supported_efforts": [],
+            "default_effort": "",
+            "is_default": False,
+        }
+    )
 
 
-def discover_available_models(store: Optional[Store] = None) -> Dict[str, List[str]]:
+def discover_available_models(
+    store: Optional[Store] = None,
+    force_refresh: bool = False,
+) -> Dict[str, List[Dict[str, Any]]]:
+    global _MODEL_CATALOG_CACHE_KEY, _MODEL_CATALOG_CACHE_VAL
+    claude_bin = resolve_binary("claude")
+    codex_bin = resolve_binary("codex")
+    cache_key = (os.environ.get("PATH", ""), claude_bin or "", codex_bin or "")
+    probed: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    with _MODEL_CATALOG_CACHE_LOCK:
+        if not force_refresh and _MODEL_CATALOG_CACHE_VAL is not None and _MODEL_CATALOG_CACHE_KEY == cache_key:
+            probed = json.loads(json.dumps(_MODEL_CATALOG_CACHE_VAL))
+
+    if probed is None:
+        probed = {
+            AgentType.CLAUDE.value: _probe_claude_models(claude_bin),
+            AgentType.CODEX.value: _probe_codex_models(codex_bin),
+        }
+        with _MODEL_CATALOG_CACHE_LOCK:
+            _MODEL_CATALOG_CACHE_KEY = cache_key
+            _MODEL_CATALOG_CACHE_VAL = json.loads(json.dumps(probed))
+
     home = Path.home()
-    claude_models: List[str] = []
+    claude_models: List[Dict[str, Any]] = []
     claude_seen: Set[str] = set()
+    for item in probed.get(AgentType.CLAUDE.value, []):
+        _merge_model_item(claude_models, claude_seen, item)
     for env_key in (
         "ANTHROPIC_MODEL",
         "ANTHROPIC_DEFAULT_OPUS_MODEL",
         "ANTHROPIC_DEFAULT_SONNET_MODEL",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     ):
-        _append_unique_model(claude_models, claude_seen, os.environ.get(env_key, ""))
-
+        _merge_model_id(claude_models, claude_seen, os.environ.get(env_key, ""))
     claude_settings = home / ".claude" / "settings.json"
     if claude_settings.is_file():
         try:
             data = json.loads(claude_settings.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                _append_unique_model(claude_models, claude_seen, data.get("model"))
+                _merge_model_id(claude_models, claude_seen, data.get("model"))
                 env_obj = data.get("env")
                 if isinstance(env_obj, dict):
                     for k, v in env_obj.items():
                         if isinstance(k, str) and "MODEL" in k.upper():
-                            _append_unique_model(claude_models, claude_seen, v)
+                            _merge_model_id(claude_models, claude_seen, v)
         except (OSError, ValueError):
             pass
 
-    codex_models: List[str] = []
+    codex_models: List[Dict[str, Any]] = []
     codex_seen: Set[str] = set()
+    for item in probed.get(AgentType.CODEX.value, []):
+        _merge_model_item(codex_models, codex_seen, item)
     for env_key in ("OPENAI_MODEL", "CODEX_MODEL"):
-        _append_unique_model(codex_models, codex_seen, os.environ.get(env_key, ""))
-
+        _merge_model_id(codex_models, codex_seen, os.environ.get(env_key, ""))
     codex_config = home / ".codex" / "config.toml"
     if codex_config.is_file():
         try:
             text = codex_config.read_text(encoding="utf-8", errors="replace")
             for match in _TOML_MODEL_RE.finditer(text):
-                _append_unique_model(codex_models, codex_seen, match.group(1))
+                _merge_model_id(codex_models, codex_seen, match.group(1))
         except OSError:
             pass
 
@@ -186,16 +450,11 @@ def discover_available_models(store: Optional[Store] = None) -> Dict[str, List[s
         try:
             for rec in store.list_sessions():
                 if rec.agent_type == AgentType.CLAUDE.value:
-                    _append_unique_model(claude_models, claude_seen, rec.model)
+                    _merge_model_id(claude_models, claude_seen, rec.model)
                 elif rec.agent_type == AgentType.CODEX.value:
-                    _append_unique_model(codex_models, codex_seen, rec.model)
+                    _merge_model_id(codex_models, codex_seen, rec.model)
         except Exception:
             pass
-
-    for preset in _DEFAULT_MODEL_PRESETS[AgentType.CLAUDE.value]:
-        _append_unique_model(claude_models, claude_seen, preset)
-    for preset in _DEFAULT_MODEL_PRESETS[AgentType.CODEX.value]:
-        _append_unique_model(codex_models, codex_seen, preset)
 
     return {
         AgentType.CLAUDE.value: claude_models,
@@ -463,6 +722,8 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 argv.extend(["--permission-mode", rec.permission_mode])
         if rec.model:
             argv.extend(["--model", rec.model])
+        if rec.reasoning_effort:
+            argv.extend(["--effort", rec.reasoning_effort])
         if rec.provider_session_id:
             argv.extend(["--resume", rec.provider_session_id])
         return argv
@@ -1110,6 +1371,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         }
         if self._session.record.model:
             params["model"] = self._session.record.model
+        if self._session.record.reasoning_effort:
+            params["effort"] = self._session.record.reasoning_effort
         try:
             res = self._rpc_call("turn/start", params, timeout=10.0)
         except _AppServerUnavailableError as exc:
@@ -1561,6 +1824,8 @@ class CodexExecAdapter(_BaseChatAdapter):
             perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
         elif rec.permission_mode == PermissionMode.PLAN.value:
             perm_flags.extend(["--sandbox", "read-only"])
+        if rec.reasoning_effort:
+            perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
         if rec.provider_session_id:
             argv = [codex_bin, "exec", "resume", "--json"]
             if rec.model:
