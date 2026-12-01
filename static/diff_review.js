@@ -1,11 +1,7 @@
-export function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
+import { escapeHtml } from "./markdown.js";
+import { renderFileExplorer } from "./file_viewer.js";
+
+export { escapeHtml };
 
 function lineSideAndNumber(line) {
   if (line.type === "del") {
@@ -40,6 +36,8 @@ const SPARKLE_SVG = `<svg class="sparkle-icon" viewBox="0 0 16 16" width="12" he
 const SEND_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2L7.2 8.8"></path><path d="M14 2L9.8 14 7.2 8.8 2 6.2 14 2z"></path></svg>`;
 
 const TRASH_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h11M5.8 4.2V2.8a.8.8 0 0 1 .8-.8h2.8a.8.8 0 0 1 .8.8v1.4M12 4.2l-.6 8.4a1 1 0 0 1-1 .9H5.6a1 1 0 0 1-1-.9L4 4.2"></path></svg>`;
+
+const OPEN_FILE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
 
 function renderFileList(gitStatus, selectedFilePath) {
   const files = (gitStatus && gitStatus.files) || [];
@@ -80,6 +78,7 @@ function renderFileList(gitStatus, selectedFilePath) {
             <span class="diff-file-path" title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span>
           </div>
           <div class="diff-file-actions">
+            <button type="button" class="icon-btn" data-action="open-explorer-file" data-path="${escapeHtml(file.path)}" title="Open in Code Viewer">${OPEN_FILE_SVG}</button>
             ${stageBtn}
             ${unstageBtn}
           </div>
@@ -247,7 +246,13 @@ function renderDiffViewer(state) {
       return `
         <div class="diff-file-card">
           <div class="diff-file-card-header">
-            <span class="diff-card-path" title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span>
+            <button
+              type="button"
+              class="diff-card-path-btn"
+              data-action="open-explorer-file"
+              data-path="${escapeHtml(file.path)}"
+              title="Open ${escapeHtml(file.path)} in Code Viewer"
+            >${escapeHtml(file.path)}</button>
             <span class="diff-stats">
               <span class="stat-add">+${file.additions || 0}</span>
               <span class="stat-del">-${file.deletions || 0}</span>
@@ -321,10 +326,10 @@ function renderNotesTab(state, sessions) {
   const sessionOptions =
     selectable.length > 0
       ? selectable
-          .map(
-            (s) =>
-              `<option value="${escapeHtml(s.id)}"${s.id === effectiveTarget ? " selected" : ""}>${escapeHtml(s.title)} (${escapeHtml(s.agent_type)} · ${escapeHtml(s.status)})</option>`
-          )
+          .map((s) => {
+            const modeTag = s.mode === "chat" ? "Chat" : "Terminal";
+            return `<option value="${escapeHtml(s.id)}"${s.id === effectiveTarget ? " selected" : ""}>${escapeHtml(s.title || s.agent_type)} (${escapeHtml(modeTag)} · ${escapeHtml(s.status)})</option>`;
+          })
           .join("")
       : `<option value="">No active agent session in worktree</option>`;
 
@@ -350,7 +355,7 @@ function renderNotesTab(state, sessions) {
           `
           )
           .join("")
-      : `<div class="inspector-empty">Click any line in <strong>Changes &amp; Diff</strong> to annotate AI output before sending feedback.</div>`;
+      : `<div class="inspector-empty">Click any line in <strong>Diff</strong> to annotate AI output before sending feedback.</div>`;
 
   const sentNotesHtml =
     sentNotes.length > 0
@@ -383,7 +388,7 @@ function renderNotesTab(state, sessions) {
   return `
     <div class="notes-panel">
       <div class="send-feedback-box">
-        <label class="field-label" for="feedback-session-select">Target Native Agent Session</label>
+        <label class="field-label" for="feedback-session-select">Target Agent Session</label>
         <select id="feedback-session-select" class="select-input" data-action="change-target-session" data-testid="feedback-session-select">
           ${sessionOptions}
         </select>
@@ -394,7 +399,7 @@ function renderNotesTab(state, sessions) {
             data-testid="feedback-autosubmit-checkbox"
             ${state.autoSubmit ? "checked" : ""}
           >
-          <span>Auto-submit (press Enter)</span>
+          <span>Auto-submit immediately</span>
         </label>
         <button
           type="button"
@@ -439,9 +444,21 @@ function renderCommitsTab(state) {
   `;
 }
 
-export function renderInspectorBody(container, { activeWorktree, inspectorState, worktreeSessions }) {
+export function renderInspectorBody(
+  container,
+  { activeWorktree, inspectorState, fileExplorerState, activeFilePath, worktreeSessions }
+) {
   if (!activeWorktree) {
-    container.innerHTML = `<div class="inspector-empty">Select a worktree to inspect Git changes, annotate diffs, and review commits.</div>`;
+    container.innerHTML = `<div class="inspector-empty">Select a worktree to browse files, inspect Git diffs, annotate code, and review commits.</div>`;
+    return;
+  }
+
+  if (inspectorState.tab === "files") {
+    renderFileExplorer(container, {
+      activeWorktree,
+      explorerState: fileExplorerState,
+      activeFilePath,
+    });
     return;
   }
 
@@ -473,6 +490,33 @@ export function bindInspectorEvents(container, handlers) {
 
     const action = actionEl.dataset.action;
 
+    if (action === "mention-file") {
+      event.stopPropagation();
+      if (handlers.onMentionFile) {
+        handlers.onMentionFile(actionEl.dataset.path);
+      }
+      return;
+    }
+    if (action === "open-explorer-file") {
+      event.stopPropagation();
+      if (handlers.onOpenExplorerFile) {
+        handlers.onOpenExplorerFile(actionEl.dataset.path);
+      }
+      return;
+    }
+    if (action === "toggle-dir") {
+      event.stopPropagation();
+      if (handlers.onToggleDir) {
+        handlers.onToggleDir(actionEl.dataset.path);
+      }
+      return;
+    }
+    if (action === "refresh-files") {
+      if (handlers.onRefreshFiles) {
+        handlers.onRefreshFiles();
+      }
+      return;
+    }
     if (action === "stage-file") {
       event.stopPropagation();
       handlers.onStageFile(actionEl.dataset.path);
@@ -552,6 +596,13 @@ export function bindInspectorEvents(container, handlers) {
         sessionId: select ? select.value : "",
         submit: checkbox ? checkbox.checked : false,
       });
+    }
+  });
+
+  container.addEventListener("input", (event) => {
+    const target = event.target;
+    if (target.dataset.action === "file-search-input" && handlers.onFileSearch) {
+      handlers.onFileSearch(target.value);
     }
   });
 

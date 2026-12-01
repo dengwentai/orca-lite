@@ -1,0 +1,1366 @@
+import { api, buildWsUrl } from "./api.js";
+import { escapeHtml, renderMarkdown, renderUserPrompt } from "./markdown.js";
+
+const MAX_CONSECUTIVE_FAILED_OPENS = 3;
+
+const PERMISSION_OPTIONS = [
+  { value: "default", label: "Ask" },
+  { value: "acceptEdits", label: "Accept Edits" },
+  { value: "plan", label: "Plan" },
+  { value: "full", label: "Full Access" },
+];
+
+const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
+const STOP_SQUARE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"></rect></svg>`;
+const SHIELD_SVG = `<svg class="perm-shield-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8z"></path><path d="M8 5.5v3M8 10.6h.01"></path></svg>`;
+const TERMINAL_HANDOFF_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2"></rect><path d="M4.6 6.2L7 8.2 4.6 10.2M8.4 10.2h3"></path></svg>`;
+const CHEVRON_SVG = `<svg class="chat-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
+const FILE_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
+const EDIT_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
+const BASH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
+const SEARCH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"></circle><path d="M10.2 10.2L13.5 13.5"></path></svg>`;
+const SPINNER_SVG = `<svg class="chat-spinner-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg>`;
+
+function formatDurationSeconds(msOrSec, isMs = true) {
+  const totalSec = Math.max(0, Math.round(isMs ? Number(msOrSec || 0) / 1000 : Number(msOrSec || 0)));
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function compactModelLabel(model) {
+  const raw = String(model || "").trim();
+  if (!raw) {
+    return "";
+  }
+  const claudeMatch = raw.match(/claude-([a-z]+)-(\d+)(?:-(\d+))?/i);
+  if (claudeMatch) {
+    const family = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
+    const ver = claudeMatch[3] ? `${claudeMatch[2]}.${claudeMatch[3]}` : claudeMatch[2];
+    return `${family} ${ver}`;
+  }
+  return raw.length > 22 ? `${raw.slice(0, 20)}..` : raw;
+}
+
+function safeJsonPretty(value) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function extractFilePathFromTool(toolName, input, meta) {
+  const candidate =
+    (meta && (meta.file_path || meta.path)) ||
+    (input && (input.file_path || input.path || input.target_file || input.filename)) ||
+    "";
+  if (typeof candidate === "string" && candidate.trim()) {
+    return candidate.trim();
+  }
+  const lower = String(toolName || "").toLowerCase();
+  if (lower.includes("file") || lower.includes("read") || lower.includes("edit") || lower.includes("write")) {
+    const changes = input && Array.isArray(input.changes) ? input.changes : null;
+    if (changes && changes[0] && typeof changes[0].path === "string") {
+      return changes[0].path;
+    }
+  }
+  return "";
+}
+
+function summarizeToolCall(msg) {
+  const meta = msg.metadata || {};
+  const input = meta.input && typeof meta.input === "object" ? meta.input : {};
+  const toolName = String(meta.tool_name || meta.name || "Tool");
+  const lower = toolName.toLowerCase();
+  const filePath = extractFilePathFromTool(toolName, input, meta);
+
+  let verb = toolName;
+  let icon = FILE_ICON_SVG;
+  let target = filePath || "";
+  let isFileLink = Boolean(filePath);
+
+  if (lower === "read" || lower === "read_file" || lower.includes("read")) {
+    verb = "Read";
+    icon = FILE_ICON_SVG;
+  } else if (
+    lower === "edit" ||
+    lower === "multiedit" ||
+    lower === "write" ||
+    lower === "write_file" ||
+    lower === "filechange" ||
+    lower === "file_change" ||
+    lower.includes("edit") ||
+    lower.includes("patch")
+  ) {
+    verb = lower === "write" || lower === "write_file" ? "Wrote" : "Edited";
+    icon = EDIT_ICON_SVG;
+  } else if (
+    lower === "bash" ||
+    lower === "commandexecution" ||
+    lower === "command_execution" ||
+    lower === "shell" ||
+    lower.includes("exec")
+  ) {
+    verb = "Bash";
+    icon = BASH_ICON_SVG;
+    isFileLink = false;
+    target = String(input.command || meta.command || msg.content || "").trim().split("\n")[0];
+  } else if (lower === "grep" || lower === "glob" || lower.includes("search")) {
+    verb = toolName;
+    icon = SEARCH_ICON_SVG;
+    isFileLink = false;
+    target = String(input.pattern || input.query || filePath || msg.content || "").trim();
+  } else if (!target) {
+    target = String(msg.content || "").trim().split("\n")[0];
+  }
+
+  const additions = Number(meta.additions || 0);
+  const deletions = Number(meta.deletions || 0);
+  return {
+    toolName,
+    verb,
+    icon,
+    target,
+    filePath,
+    isFileLink,
+    additions: Number.isFinite(additions) ? additions : 0,
+    deletions: Number.isFinite(deletions) ? deletions : 0,
+  };
+}
+
+function summarizeTurn(msg) {
+  const meta = msg.metadata || {};
+  let label = "";
+  if (meta.duration_ms !== undefined && meta.duration_ms !== null) {
+    label = `Worked for ${formatDurationSeconds(meta.duration_ms, true)}`;
+  } else if (meta.duration_s !== undefined && meta.duration_s !== null) {
+    label = `Worked for ${formatDurationSeconds(meta.duration_s, false)}`;
+  } else if (msg.content && msg.content.trim()) {
+    label = msg.content.trim();
+  } else {
+    label = "Turn completed";
+  }
+
+  const details = [];
+  if (meta.model) {
+    details.push(`Model: ${meta.model}`);
+  }
+  if (meta.cost_usd !== undefined && meta.cost_usd !== null) {
+    details.push(`Cost: $${Number(meta.cost_usd).toFixed(4)}`);
+  }
+  const inputTokens = meta.usage?.input_tokens ?? meta.input_tokens;
+  const outputTokens = meta.usage?.output_tokens ?? meta.output_tokens;
+  if (inputTokens !== undefined || outputTokens !== undefined) {
+    details.push(`Tokens: ${inputTokens ?? 0} in / ${outputTokens ?? 0} out`);
+  }
+  if (meta.num_turns !== undefined && meta.num_turns !== null) {
+    details.push(`Steps: ${meta.num_turns}`);
+  }
+  if (msg.content && msg.content.trim() && msg.content.trim() !== label) {
+    details.push(msg.content.trim());
+  }
+  return { label, details };
+}
+
+function copyTextToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => {});
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+  } catch {}
+  ta.remove();
+  return Promise.resolve();
+}
+
+export class ChatPane {
+  constructor(session, callbacks = {}) {
+    this.sessionId = session.id;
+    this.session = { ...session };
+    this.callbacks = callbacks;
+    this.messages = [];
+    this.pendingApprovals = new Map();
+    this.submittingApprovals = new Set();
+    this.expandedIds = new Set();
+    this.connectionState = "connecting";
+    this.disposed = false;
+    this.reconnectAttempt = 0;
+    this.consecutiveFailedOpens = 0;
+    this.reconnectTimer = null;
+    this.ws = null;
+    this.pinnedToBottom = true;
+
+    this.mentionState = {
+      open: false,
+      query: "",
+      startIdx: -1,
+      endIdx: -1,
+      items: [],
+      selectedIndex: 0,
+      loading: false,
+      debounceTimer: null,
+      requestSeq: 0,
+    };
+
+    this.hostEl = document.createElement("div");
+    this.hostEl.className = "chat-pane-root";
+    this.hostEl.dataset.sessionId = this.sessionId;
+    this.hostEl.innerHTML = this.buildShellHtml();
+
+    this.timelineEl = this.hostEl.querySelector('[data-role="timeline"]');
+    this.mentionMenuEl = this.hostEl.querySelector('[data-role="mention-menu"]');
+    this.composerInput = this.hostEl.querySelector('[data-testid="chat-composer-input"]');
+    this.permissionSelect = this.hostEl.querySelector('[data-testid="chat-permission-select"]');
+    this.modelLabelEl = this.hostEl.querySelector('[data-role="model-label"]');
+    this.handoffBtn = this.hostEl.querySelector('[data-testid="handoff-terminal-btn"]');
+    this.submitBtn = this.hostEl.querySelector('[data-role="submit-btn"]');
+
+    this.syncComposerControls();
+    this.bindEvents();
+    this.renderTimeline();
+    this.connect();
+  }
+
+  buildShellHtml() {
+    const permOptionsHtml = PERMISSION_OPTIONS.map(
+      (opt) => `<option value="${escapeHtml(opt.value)}">${escapeHtml(opt.label)}</option>`
+    ).join("");
+
+    return `
+      <div class="chat-timeline" data-role="timeline" data-testid="chat-timeline"></div>
+      <div class="chat-composer-dock">
+        <div class="chat-mention-menu hidden" data-role="mention-menu" data-testid="chat-mention-menu"></div>
+        <div class="chat-composer-card">
+          <textarea
+            class="chat-composer-input"
+            rows="1"
+            placeholder="Ask anything, @ to mention files, / for commands..."
+            data-testid="chat-composer-input"
+          ></textarea>
+          <div class="chat-composer-toolbar">
+            <div class="chat-toolbar-left">
+              <button
+                type="button"
+                class="chat-tool-btn"
+                data-action="trigger-mention"
+                title="Mention file (@)"
+                aria-label="Mention file"
+              >+</button>
+              <label class="chat-perm-wrap" title="Permission mode">
+                ${SHIELD_SVG}
+                <select
+                  class="chat-perm-select"
+                  data-testid="chat-permission-select"
+                  aria-label="Permission mode"
+                >${permOptionsHtml}</select>
+              </label>
+            </div>
+            <div class="chat-toolbar-right">
+              <span class="chat-model-label" data-role="model-label"></span>
+              <button
+                type="button"
+                class="chat-handoff-btn"
+                data-action="handoff-terminal"
+                data-testid="handoff-terminal-btn"
+                title="Open this conversation in a raw CLI terminal (--resume)"
+              >
+                ${TERMINAL_HANDOFF_SVG}
+                <span>Terminal</span>
+              </button>
+              <button
+                type="button"
+                class="chat-submit-btn"
+                data-role="submit-btn"
+                data-testid="chat-send-btn"
+                title="Send message (Enter)"
+                aria-label="Send message"
+              >${SEND_ARROW_SVG}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  mount(container) {
+    if (this.disposed || !container) {
+      return;
+    }
+    if (this.hostEl.parentElement !== container) {
+      container.replaceChildren(this.hostEl);
+    }
+    if (this.pinnedToBottom) {
+      this.scrollToBottom();
+    }
+  }
+
+  focus() {
+    if (!this.disposed && this.composerInput) {
+      this.composerInput.focus();
+    }
+  }
+
+  updateSession(nextSession) {
+    if (!nextSession) {
+      return;
+    }
+    const prevStatus = this.session.status;
+    this.session = { ...this.session, ...nextSession };
+    this.syncComposerControls();
+    if (prevStatus !== this.session.status) {
+      this.renderTimeline();
+    }
+  }
+
+  syncComposerControls() {
+    const mode = this.session.permission_mode || "default";
+    if (this.permissionSelect && this.permissionSelect.value !== mode) {
+      this.permissionSelect.value = PERMISSION_OPTIONS.some((o) => o.value === mode) ? mode : "default";
+    }
+    if (this.permissionSelect) {
+      const wrap = this.permissionSelect.closest(".chat-perm-wrap");
+      if (wrap) {
+        wrap.dataset.perm = mode;
+      }
+    }
+    if (this.modelLabelEl) {
+      const shortModel = compactModelLabel(this.session.model);
+      this.modelLabelEl.textContent = shortModel;
+      this.modelLabelEl.classList.toggle("hidden", !shortModel);
+      this.modelLabelEl.title = this.session.model || "";
+    }
+    if (this.submitBtn) {
+      const isRunning = this.session.status === "running";
+      this.submitBtn.classList.toggle("is-stop", isRunning);
+      this.submitBtn.dataset.testid = isRunning ? "chat-stop-btn" : "chat-send-btn";
+      this.submitBtn.title = isRunning ? "Stop current turn" : "Send message (Enter)";
+      this.submitBtn.setAttribute("aria-label", isRunning ? "Stop current turn" : "Send message");
+      this.submitBtn.innerHTML = isRunning ? STOP_SQUARE_SVG : SEND_ARROW_SVG;
+    }
+  }
+
+  autoResizeInput() {
+    if (!this.composerInput) {
+      return;
+    }
+    this.composerInput.style.height = "auto";
+    const nextHeight = Math.min(Math.max(this.composerInput.scrollHeight, 24), 160);
+    this.composerInput.style.height = `${nextHeight}px`;
+  }
+
+  insertText(text, { focus = true, newline = false } = {}) {
+    if (!this.composerInput || !text) {
+      return;
+    }
+    const current = this.composerInput.value;
+    let next = "";
+    if (!current.trim()) {
+      next = text;
+    } else if (newline) {
+      next = `${current.replace(/\s+$/, "")}\n\n${text}`;
+    } else {
+      const spacer = /\s$/.test(current) ? "" : " ";
+      next = `${current}${spacer}${text}`;
+    }
+    this.composerInput.value = next;
+    this.autoResizeInput();
+    if (focus) {
+      this.composerInput.focus();
+      this.composerInput.selectionStart = next.length;
+      this.composerInput.selectionEnd = next.length;
+    }
+  }
+
+  async sendText(rawText) {
+    const text = String(rawText ?? "").trim();
+    if (!text) {
+      return;
+    }
+    this.closeMentionMenu();
+    this.pinnedToBottom = true;
+    const permission_mode = this.permissionSelect ? this.permissionSelect.value : this.session.permission_mode;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "send", text, permission_mode }));
+      return;
+    }
+    try {
+      await api.sendChatMessage(this.sessionId, { text, permission_mode });
+    } catch (err) {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message, "error");
+      }
+    }
+  }
+
+  async interruptTurn() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "interrupt" }));
+      return;
+    }
+    try {
+      await api.interruptSession(this.sessionId);
+    } catch (err) {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message, "error");
+      }
+    }
+  }
+
+  async resolveApproval(requestId, decision) {
+    if (!requestId || this.submittingApprovals.has(requestId)) {
+      return;
+    }
+    this.submittingApprovals.add(requestId);
+    this.renderTimeline();
+    try {
+      await api.resolveApproval(this.sessionId, requestId, { decision });
+      this.pendingApprovals.delete(requestId);
+    } catch (err) {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message, "error");
+      }
+    } finally {
+      this.submittingApprovals.delete(requestId);
+      this.renderTimeline();
+    }
+  }
+
+  checkNearBottom() {
+    if (!this.timelineEl) {
+      return true;
+    }
+    const distance =
+      this.timelineEl.scrollHeight - this.timelineEl.scrollTop - this.timelineEl.clientHeight;
+    return distance < 72;
+  }
+
+  scrollToBottom() {
+    if (!this.timelineEl) {
+      return;
+    }
+    this.timelineEl.scrollTop = this.timelineEl.scrollHeight;
+  }
+
+  bindEvents() {
+    this.timelineEl.addEventListener("scroll", () => {
+      this.pinnedToBottom = this.checkNearBottom();
+    });
+
+    this.timelineEl.addEventListener("click", (event) => {
+      const copyBtn = event.target.closest('[data-action="copy-code"]');
+      if (copyBtn) {
+        const block = copyBtn.closest(".md-code-block");
+        const codeEl = block ? block.querySelector("code") : null;
+        if (codeEl) {
+          copyTextToClipboard(codeEl.textContent || "").then(() => {
+            copyBtn.textContent = "Copied";
+            window.setTimeout(() => {
+              copyBtn.textContent = "Copy";
+            }, 1400);
+          });
+        }
+        return;
+      }
+
+      const fileBtn = event.target.closest('[data-action="open-file"]');
+      if (fileBtn) {
+        event.stopPropagation();
+        const filePath = fileBtn.dataset.path;
+        const lineStart = fileBtn.dataset.lineStart ? Number(fileBtn.dataset.lineStart) : null;
+        const lineEnd = fileBtn.dataset.lineEnd ? Number(fileBtn.dataset.lineEnd) : lineStart;
+        if (filePath && this.callbacks.onOpenFile) {
+          this.callbacks.onOpenFile(this.session.worktree_id, filePath, { lineStart, lineEnd });
+        }
+        return;
+      }
+
+      const toggleBtn = event.target.closest('[data-action="toggle-collapse"]');
+      if (toggleBtn) {
+        const id = toggleBtn.dataset.collapseId;
+        if (id) {
+          if (this.expandedIds.has(id)) {
+            this.expandedIds.delete(id);
+          } else {
+            this.expandedIds.add(id);
+          }
+          this.renderTimeline();
+        }
+        return;
+      }
+
+      const approvalBtn = event.target.closest('[data-action="resolve-approval"]');
+      if (approvalBtn) {
+        const reqId = approvalBtn.dataset.requestId;
+        const decision = approvalBtn.dataset.decision;
+        if (reqId && decision) {
+          this.resolveApproval(reqId, decision);
+        }
+      }
+    });
+
+    this.composerInput.addEventListener("input", () => {
+      this.autoResizeInput();
+      this.detectMentionTrigger();
+    });
+
+    this.composerInput.addEventListener("keydown", (event) => {
+      if (this.mentionState.open) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          const count = this.mentionState.items.length;
+          if (count > 0) {
+            this.mentionState.selectedIndex = (this.mentionState.selectedIndex + 1) % count;
+            this.renderMentionMenu();
+          }
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          const count = this.mentionState.items.length;
+          if (count > 0) {
+            this.mentionState.selectedIndex = (this.mentionState.selectedIndex - 1 + count) % count;
+            this.renderMentionMenu();
+          }
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          const picked = this.mentionState.items[this.mentionState.selectedIndex];
+          if (picked) {
+            event.preventDefault();
+            this.applyMentionSelection(picked.path);
+            return;
+          }
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          this.closeMentionMenu();
+          return;
+        }
+      }
+
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        if (this.session.status === "running") {
+          return;
+        }
+        const value = this.composerInput.value.trim();
+        if (!value) {
+          return;
+        }
+        this.composerInput.value = "";
+        this.autoResizeInput();
+        this.sendText(value);
+      }
+    });
+
+    this.mentionMenuEl.addEventListener("mousedown", (event) => {
+      const item = event.target.closest('[data-action="pick-mention"]');
+      if (item) {
+        event.preventDefault();
+        this.applyMentionSelection(item.dataset.path);
+      }
+    });
+
+    this.hostEl.addEventListener("click", async (event) => {
+      const triggerBtn = event.target.closest('[data-action="trigger-mention"]');
+      if (triggerBtn) {
+        this.composerInput.focus();
+        const start = this.composerInput.selectionStart ?? this.composerInput.value.length;
+        const before = this.composerInput.value.slice(0, start);
+        const after = this.composerInput.value.slice(start);
+        const prefix = before && !/\s$/.test(before) ? " @" : "@";
+        this.composerInput.value = `${before}${prefix}${after}`;
+        const caret = before.length + prefix.length;
+        this.composerInput.selectionStart = caret;
+        this.composerInput.selectionEnd = caret;
+        this.autoResizeInput();
+        this.detectMentionTrigger();
+        return;
+      }
+
+      const handoff = event.target.closest('[data-action="handoff-terminal"]');
+      if (handoff) {
+        if (this.callbacks.onHandoffTerminal) {
+          this.callbacks.onHandoffTerminal(this.sessionId);
+        }
+        return;
+      }
+
+      const submitBtn = event.target.closest('[data-role="submit-btn"]');
+      if (submitBtn) {
+        if (this.session.status === "running") {
+          await this.interruptTurn();
+          return;
+        }
+        const value = this.composerInput.value.trim();
+        if (!value) {
+          this.composerInput.focus();
+          return;
+        }
+        this.composerInput.value = "";
+        this.autoResizeInput();
+        await this.sendText(value);
+      }
+    });
+
+    this.permissionSelect.addEventListener("change", async () => {
+      const nextMode = this.permissionSelect.value;
+      const prevMode = this.session.permission_mode || "default";
+      this.session.permission_mode = nextMode;
+      this.syncComposerControls();
+      try {
+        const res = await api.updateSession(this.sessionId, { permission_mode: nextMode });
+        if (res.session && this.callbacks.onSessionUpdated) {
+          this.callbacks.onSessionUpdated(res.session);
+        }
+      } catch (err) {
+        this.session.permission_mode = prevMode;
+        this.syncComposerControls();
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(err.message, "error");
+        }
+      }
+    });
+  }
+
+  detectMentionTrigger() {
+    const val = this.composerInput.value;
+    const caret = this.composerInput.selectionStart ?? val.length;
+    const beforeCaret = val.slice(0, caret);
+    const match = beforeCaret.match(/(?:^|\s)@([^\s@]*)$/);
+    if (!match) {
+      this.closeMentionMenu();
+      return;
+    }
+    const query = match[1];
+    const startIdx = caret - query.length - 1;
+    this.mentionState.open = true;
+    this.mentionState.query = query;
+    this.mentionState.startIdx = startIdx;
+    this.mentionState.endIdx = caret;
+    this.mentionState.selectedIndex = 0;
+    this.scheduleMentionQuery(query);
+  }
+
+  scheduleMentionQuery(query) {
+    if (this.mentionState.debounceTimer) {
+      window.clearTimeout(this.mentionState.debounceTimer);
+    }
+    this.mentionState.loading = true;
+    this.renderMentionMenu();
+    this.mentionState.debounceTimer = window.setTimeout(async () => {
+      this.mentionState.debounceTimer = null;
+      const reqId = ++this.mentionState.requestSeq;
+      try {
+        const res = await api.listWorktreeFiles(this.session.worktree_id, { q: query || "" });
+        if (this.disposed || reqId !== this.mentionState.requestSeq || !this.mentionState.open) {
+          return;
+        }
+        const entries = (res.entries || []).filter((e) => e.type !== "dir").slice(0, 12);
+        this.mentionState.items = entries;
+        this.mentionState.selectedIndex = 0;
+      } catch {
+        if (reqId === this.mentionState.requestSeq) {
+          this.mentionState.items = [];
+        }
+      } finally {
+        if (reqId === this.mentionState.requestSeq) {
+          this.mentionState.loading = false;
+          this.renderMentionMenu();
+        }
+      }
+    }, 90);
+  }
+
+  renderMentionMenu() {
+    if (!this.mentionState.open) {
+      this.mentionMenuEl.classList.add("hidden");
+      this.mentionMenuEl.innerHTML = "";
+      return;
+    }
+    this.mentionMenuEl.classList.remove("hidden");
+    if (this.mentionState.loading && this.mentionState.items.length === 0) {
+      this.mentionMenuEl.innerHTML = `<div class="chat-mention-empty">Searching worktree files...</div>`;
+      return;
+    }
+    if (this.mentionState.items.length === 0) {
+      this.mentionMenuEl.innerHTML = `<div class="chat-mention-empty">No matching files</div>`;
+      return;
+    }
+    this.mentionMenuEl.innerHTML = this.mentionState.items
+      .map((entry, idx) => {
+        const active = idx === this.mentionState.selectedIndex ? " active" : "";
+        return `
+          <button
+            type="button"
+            class="chat-mention-item${active}"
+            data-action="pick-mention"
+            data-path="${escapeHtml(entry.path)}"
+          >
+            ${FILE_ICON_SVG}
+            <span class="chat-mention-path">${escapeHtml(entry.path)}</span>
+          </button>
+        `;
+      })
+      .join("");
+  }
+
+  applyMentionSelection(filePath) {
+    const val = this.composerInput.value;
+    const before = val.slice(0, this.mentionState.startIdx);
+    const after = val.slice(this.mentionState.endIdx);
+    const inserted = `@${filePath} `;
+    this.composerInput.value = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    this.composerInput.focus();
+    this.composerInput.selectionStart = nextCaret;
+    this.composerInput.selectionEnd = nextCaret;
+    this.autoResizeInput();
+    this.closeMentionMenu();
+  }
+
+  closeMentionMenu() {
+    this.mentionState.open = false;
+    this.mentionState.items = [];
+    if (this.mentionState.debounceTimer) {
+      window.clearTimeout(this.mentionState.debounceTimer);
+      this.mentionState.debounceTimer = null;
+    }
+    if (this.mentionMenuEl) {
+      this.mentionMenuEl.classList.add("hidden");
+      this.mentionMenuEl.innerHTML = "";
+    }
+  }
+
+  setConnectionState(nextState) {
+    this.connectionState = nextState;
+    if (this.callbacks.onConnectionState) {
+      this.callbacks.onConnectionState(this.sessionId, nextState);
+    }
+  }
+
+  connect() {
+    if (this.disposed) {
+      return;
+    }
+    if (this.reconnectTimer) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    const isReconnect = this.reconnectAttempt > 0;
+    this.setConnectionState(isReconnect ? "reconnecting" : "connecting");
+
+    let didOpen = false;
+    const ws = new WebSocket(buildWsUrl(`/ws/chat/${encodeURIComponent(this.sessionId)}`));
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.disposed || this.ws !== ws) {
+        ws.close();
+        return;
+      }
+      didOpen = true;
+      this.reconnectAttempt = 0;
+      this.consecutiveFailedOpens = 0;
+      this.setConnectionState("connected");
+    };
+
+    ws.onmessage = (event) => {
+      if (this.disposed || this.ws !== ws) {
+        return;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      this.handleWsEvent(msg);
+    };
+
+    ws.onerror = () => {};
+
+    ws.onclose = (event) => {
+      if (this.disposed || this.ws !== ws) {
+        return;
+      }
+      this.ws = null;
+
+      if (event.code === 4001 || event.code === 4004 || event.code === 1008) {
+        this.setConnectionState("closed");
+        return;
+      }
+      if (this.session.status === "exited" && event.code === 1000) {
+        this.setConnectionState("closed");
+        return;
+      }
+
+      if (!didOpen && event.code === 1006) {
+        this.consecutiveFailedOpens += 1;
+        if (this.consecutiveFailedOpens >= MAX_CONSECUTIVE_FAILED_OPENS) {
+          this.handleFailedOpensCap();
+          return;
+        }
+      }
+
+      const delay = Math.min(500 * 2 ** this.reconnectAttempt, 5000);
+      this.reconnectAttempt += 1;
+      this.setConnectionState("reconnecting");
+      this.reconnectTimer = window.setTimeout(() => {
+        this.connect();
+      }, delay);
+    };
+  }
+
+  async handleFailedOpensCap() {
+    this.setConnectionState("closed");
+    if (this.disposed) {
+      return;
+    }
+    try {
+      const authStatus = await api.getAuthStatus();
+      if (this.disposed) {
+        return;
+      }
+      if (authStatus.auth_required && !authStatus.authenticated) {
+        if (this.callbacks.onAuthExpired) {
+          this.callbacks.onAuthExpired();
+        }
+        return;
+      }
+    } catch {
+      return;
+    }
+    try {
+      const sessionsRes = await api.listSessions();
+      if (this.disposed) {
+        return;
+      }
+      const exists = (sessionsRes.sessions || []).some((s) => s.id === this.sessionId);
+      if (!exists && this.callbacks.onSessionMissing) {
+        this.callbacks.onSessionMissing(this.sessionId);
+      }
+    } catch {}
+  }
+
+  handleWsEvent(event) {
+    if (event.type === "snapshot") {
+      if (event.session) {
+        this.session = { ...this.session, ...event.session };
+        this.syncComposerControls();
+        if (this.callbacks.onSessionUpdated) {
+          this.callbacks.onSessionUpdated(this.session);
+        }
+      }
+      this.messages = Array.isArray(event.messages) ? event.messages.map((m) => ({ ...m })) : [];
+      this.pendingApprovals.clear();
+      for (const ap of event.pending_approvals || []) {
+        if (ap && ap.request_id && ap.status !== "resolved") {
+          this.pendingApprovals.set(ap.request_id, ap);
+        }
+      }
+      this.renderTimeline();
+      return;
+    }
+
+    if (event.type === "message_added" && event.message) {
+      const incoming = { ...event.message };
+      const idx = this.messages.findIndex((m) => m.id === incoming.id);
+      if (idx >= 0) {
+        this.messages[idx] = incoming;
+      } else {
+        this.messages.push(incoming);
+      }
+      this.renderTimeline();
+      return;
+    }
+
+    if (event.type === "message_delta" && event.message_id) {
+      const target = this.messages.find((m) => m.id === event.message_id);
+      if (!target) {
+        return;
+      }
+      const field = event.field || "content";
+      if (field === "content") {
+        target.content = `${target.content || ""}${event.delta || ""}`;
+      } else {
+        target.metadata = { ...(target.metadata || {}) };
+        target.metadata[field] = `${target.metadata[field] || ""}${event.delta || ""}`;
+      }
+      if (!this.patchMessageInPlace(target)) {
+        this.renderTimeline();
+      } else if (this.pinnedToBottom) {
+        this.scrollToBottom();
+      }
+      return;
+    }
+
+    if (event.type === "message_updated" && event.message) {
+      const incoming = { ...event.message };
+      const idx = this.messages.findIndex((m) => m.id === incoming.id);
+      if (idx >= 0) {
+        this.messages[idx] = incoming;
+      } else {
+        this.messages.push(incoming);
+      }
+      this.renderTimeline();
+      return;
+    }
+
+    if (event.type === "approval_request" && event.approval && event.approval.request_id) {
+      this.pendingApprovals.set(event.approval.request_id, event.approval);
+      this.renderTimeline();
+      return;
+    }
+
+    if (event.type === "approval_resolved" && event.request_id) {
+      this.pendingApprovals.delete(event.request_id);
+      this.submittingApprovals.delete(event.request_id);
+      this.renderTimeline();
+      return;
+    }
+
+    if (event.type === "status") {
+      this.session.status = event.status || "idle";
+      this.session.exit_code = event.exit_code ?? null;
+      this.syncComposerControls();
+      if (this.callbacks.onStatus) {
+        this.callbacks.onStatus(this.sessionId, this.session.status, this.session.exit_code);
+      }
+      this.renderTimeline();
+      return;
+    }
+
+    if (event.type === "session_updated" && event.session) {
+      this.session = { ...this.session, ...event.session };
+      this.syncComposerControls();
+      if (this.callbacks.onSessionUpdated) {
+        this.callbacks.onSessionUpdated(this.session);
+      }
+      return;
+    }
+
+    if (event.type === "error" && event.error && this.callbacks.onToast) {
+      this.callbacks.onToast(String(event.error), "error");
+    }
+  }
+
+  patchMessageInPlace(msg) {
+    if (!this.timelineEl) {
+      return false;
+    }
+    const selector = `[data-msg-id="${CSS.escape(msg.id)}"]`;
+    const el = this.timelineEl.querySelector(selector);
+    if (!el) {
+      return false;
+    }
+    if (msg.kind === "text" && msg.role === "assistant") {
+      const prose = el.querySelector('[data-role="prose"]');
+      if (prose) {
+        prose.innerHTML = renderMarkdown(msg.content || "");
+        return true;
+      }
+    }
+    if (msg.kind === "thinking") {
+      const body = el.querySelector('[data-role="thinking-body"]');
+      if (body) {
+        body.textContent = msg.content || "";
+        return true;
+      }
+    }
+    return false;
+  }
+
+  renderApprovalCard(ap) {
+    const reqId = ap.request_id;
+    const busy = this.submittingApprovals.has(reqId);
+    const disabledAttr = busy ? " disabled" : "";
+    const detailPreview = safeJsonPretty(ap.input);
+    return `
+      <div class="chat-approval-card" data-testid="approval-card-${escapeHtml(reqId)}">
+        <div class="chat-approval-top">
+          <div class="chat-approval-title-row">
+            <span class="status-dot status-needs_input"></span>
+            <span class="chat-approval-badge">Needs You</span>
+            <strong class="chat-approval-title">${escapeHtml(ap.title || ap.tool_name || "Approval Required")}</strong>
+          </div>
+          ${ap.tool_name ? `<span class="chat-approval-tool">${escapeHtml(ap.tool_name)}</span>` : ""}
+        </div>
+        ${ap.summary ? `<div class="chat-approval-summary">${escapeHtml(ap.summary)}</div>` : ""}
+        ${detailPreview ? `<pre class="chat-approval-preview">${escapeHtml(detailPreview)}</pre>` : ""}
+        <div class="chat-approval-actions">
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            data-action="resolve-approval"
+            data-request-id="${escapeHtml(reqId)}"
+            data-decision="allow"
+            data-testid="approval-allow-btn"
+            ${disabledAttr}
+          >Allow</button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-action="resolve-approval"
+            data-request-id="${escapeHtml(reqId)}"
+            data-decision="allow_session"
+            data-testid="approval-allow-session-btn"
+            ${disabledAttr}
+          >Allow for session</button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs chat-deny-btn"
+            data-action="resolve-approval"
+            data-request-id="${escapeHtml(reqId)}"
+            data-decision="deny"
+            data-testid="approval-deny-btn"
+            ${disabledAttr}
+          >Deny</button>
+        </div>
+      </div>
+    `;
+  }
+
+  renderTimeline() {
+    if (!this.timelineEl) {
+      return;
+    }
+    const shouldStick = this.pinnedToBottom;
+    const approvalsList = Array.from(this.pendingApprovals.values());
+
+    if (this.messages.length === 0 && approvalsList.length === 0) {
+      const agentName =
+        this.session.agent_type === "claude"
+          ? "Claude Code"
+          : this.session.agent_type === "codex"
+            ? "Codex"
+            : this.session.agent_type || "Agent";
+      const runningHtml =
+        this.session.status === "running"
+          ? `<div class="chat-working-row">${SPINNER_SVG}<span>Working...</span></div>`
+          : "";
+      this.timelineEl.innerHTML = `
+        <div class="chat-empty-state">
+          <div class="chat-empty-title">${escapeHtml(this.session.title || agentName)}</div>
+          <p class="chat-empty-desc">
+            Native ${escapeHtml(agentName)} structured chat. Ask a question, type <code>@</code> to reference worktree files, or switch to Terminal anytime.
+          </p>
+          ${runningHtml}
+        </div>
+      `;
+      return;
+    }
+
+    const resultByToolUseId = new Map();
+    const consumedResultIds = new Set();
+    for (const msg of this.messages) {
+      if (msg.kind === "tool_result") {
+        const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
+        if (key) {
+          resultByToolUseId.set(String(key), msg);
+        }
+      }
+    }
+
+    const parts = [];
+
+    for (const msg of this.messages) {
+      if (msg.kind === "tool_result") {
+        const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
+        if (key && consumedResultIds.has(msg.id)) {
+          continue;
+        }
+      }
+
+      if (msg.role === "user" && msg.kind === "text") {
+        parts.push(`
+          <div class="chat-msg chat-msg-user" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-user">
+            <div class="chat-user-bubble">${renderUserPrompt(msg.content || "")}</div>
+          </div>
+        `);
+        continue;
+      }
+
+      if (msg.kind === "thinking") {
+        const isOpen = this.expandedIds.has(msg.id);
+        const heading = msg.status === "streaming" ? "Thinking..." : "Thought process";
+        parts.push(`
+          <div class="chat-activity-block${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+            <button
+              type="button"
+              class="chat-activity-toggle"
+              data-action="toggle-collapse"
+              data-collapse-id="${escapeHtml(msg.id)}"
+            >
+              <span>${escapeHtml(heading)}</span>
+              ${CHEVRON_SVG}
+            </button>
+            <div class="chat-thinking-body${isOpen ? "" : " hidden"}" data-role="thinking-body">${escapeHtml(msg.content || "")}</div>
+          </div>
+        `);
+        continue;
+      }
+
+      if (msg.kind === "turn_summary") {
+        const isOpen = this.expandedIds.has(msg.id);
+        const { label, details } = summarizeTurn(msg);
+        const hasDetails = details.length > 0;
+        parts.push(`
+          <div class="chat-turn-summary${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+            <button
+              type="button"
+              class="chat-activity-toggle"
+              data-action="toggle-collapse"
+              data-collapse-id="${escapeHtml(msg.id)}"
+            >
+              <span>${escapeHtml(label)}</span>
+              ${hasDetails ? CHEVRON_SVG : ""}
+            </button>
+            ${
+              hasDetails
+                ? `<div class="chat-summary-details${isOpen ? "" : " hidden"}">${details.map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>`
+                : ""
+            }
+          </div>
+        `);
+        continue;
+      }
+
+      if (msg.kind === "tool_use") {
+        const summary = summarizeToolCall(msg);
+        const meta = msg.metadata || {};
+        const key = meta.tool_use_id || meta.item_id;
+        const pairedResult = key ? resultByToolUseId.get(String(key)) : null;
+        if (pairedResult) {
+          consumedResultIds.add(pairedResult.id);
+        }
+        const isOpen = this.expandedIds.has(msg.id);
+        const targetHtml = summary.isFileLink
+          ? `<button type="button" class="chat-tool-file-btn" data-action="open-file" data-path="${escapeHtml(summary.filePath)}">${escapeHtml(summary.target)}</button>`
+          : `<span class="chat-tool-target">${escapeHtml(summary.target)}</span>`;
+        const statsHtml =
+          summary.additions > 0 || summary.deletions > 0
+            ? `<span class="chat-tool-stats">${summary.additions > 0 ? `<span class="stat-add">+${summary.additions}</span>` : ""}${summary.deletions > 0 ? `<span class="stat-del">-${summary.deletions}</span>` : ""}</span>`
+            : "";
+        const inputText = safeJsonPretty(meta.input || (msg.content && msg.content !== summary.target ? msg.content : ""));
+        const resultText = pairedResult
+          ? String(pairedResult.content || "")
+          : String(meta.output || "");
+        const hasDetail = Boolean(inputText || resultText);
+        const isErrorResult = Boolean(
+          (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
+            meta.is_error ||
+            msg.status === "error"
+        );
+
+        parts.push(`
+          <div class="chat-tool-card${isOpen ? " open" : ""}${isErrorResult ? " tool-error" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-tool-card">
+            <div class="chat-tool-row" data-action="toggle-collapse" data-collapse-id="${escapeHtml(msg.id)}">
+              <div class="chat-tool-main">
+                ${summary.icon}
+                <span class="chat-tool-verb">${escapeHtml(summary.verb)}</span>
+                ${targetHtml}
+              </div>
+              <div class="chat-tool-right">
+                ${statsHtml}
+                ${hasDetail ? CHEVRON_SVG : ""}
+              </div>
+            </div>
+            ${
+              hasDetail
+                ? `<div class="chat-tool-detail${isOpen ? "" : " hidden"}">
+                    ${inputText ? `<div class="chat-tool-section"><div class="chat-tool-section-label">Input</div><pre class="chat-tool-pre">${escapeHtml(inputText)}</pre></div>` : ""}
+                    ${resultText ? `<div class="chat-tool-section"><div class="chat-tool-section-label">Output</div><pre class="chat-tool-pre">${escapeHtml(resultText)}</pre></div>` : ""}
+                  </div>`
+                : ""
+            }
+          </div>
+        `);
+        continue;
+      }
+
+      if (msg.kind === "tool_result") {
+        if (consumedResultIds.has(msg.id)) {
+          continue;
+        }
+        const isOpen = this.expandedIds.has(msg.id);
+        const preview = String(msg.content || "").trim().split("\n")[0].slice(0, 80);
+        parts.push(`
+          <div class="chat-tool-card${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+            <div class="chat-tool-row" data-action="toggle-collapse" data-collapse-id="${escapeHtml(msg.id)}">
+              <div class="chat-tool-main">
+                ${BASH_ICON_SVG}
+                <span class="chat-tool-verb">Output</span>
+                <span class="chat-tool-target">${escapeHtml(preview || "(empty)")}</span>
+              </div>
+              <div class="chat-tool-right">${CHEVRON_SVG}</div>
+            </div>
+            <div class="chat-tool-detail${isOpen ? "" : " hidden"}">
+              <pre class="chat-tool-pre">${escapeHtml(msg.content || "")}</pre>
+            </div>
+          </div>
+        `);
+        continue;
+      }
+
+      if (msg.kind === "approval") {
+        const meta = msg.metadata || {};
+        const reqId = meta.request_id;
+        if (reqId && this.pendingApprovals.has(reqId)) {
+          continue;
+        }
+        const decision = meta.decision || msg.status || "";
+        parts.push(`
+          <div class="chat-approval-resolved" data-msg-id="${escapeHtml(msg.id)}">
+            <span class="chat-approval-resolved-label">${escapeHtml(meta.title || meta.tool_name || "Approval")}</span>
+            <span class="chat-approval-decision">${escapeHtml(decision || "resolved")}</span>
+          </div>
+        `);
+        continue;
+      }
+
+      if (msg.kind === "error") {
+        parts.push(`
+          <div class="chat-error-card" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-error-card">
+            ${escapeHtml(msg.content || "An error occurred.")}
+          </div>
+        `);
+        continue;
+      }
+
+      if (msg.role === "assistant" && msg.kind === "text") {
+        parts.push(`
+          <div class="chat-msg chat-msg-assistant" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-assistant">
+            <div class="md-prose" data-role="prose">${renderMarkdown(msg.content || "")}</div>
+          </div>
+        `);
+      }
+    }
+
+    for (const ap of approvalsList) {
+      parts.push(this.renderApprovalCard(ap));
+    }
+
+    if (this.session.status === "running" && approvalsList.length === 0) {
+      parts.push(`<div class="chat-working-row" data-testid="chat-working-indicator">${SPINNER_SVG}<span>Working...</span></div>`);
+    }
+
+    this.timelineEl.innerHTML = `<div class="chat-timeline-inner">${parts.join("")}</div>`;
+
+    if (shouldStick) {
+      this.scrollToBottom();
+    }
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.closeMentionMenu();
+    if (this.reconnectTimer) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close(1000);
+      } catch {}
+      this.ws = null;
+    }
+    this.hostEl.remove();
+  }
+}
+
+export class ChatManager {
+  constructor(callbacks = {}) {
+    this.callbacks = callbacks;
+    this.panes = new Map();
+  }
+
+  ensure(session) {
+    let pane = this.panes.get(session.id);
+    if (!pane) {
+      pane = new ChatPane(session, this.callbacks);
+      this.panes.set(session.id, pane);
+    } else {
+      pane.updateSession(session);
+    }
+    return pane;
+  }
+
+  mount(session, container) {
+    const pane = this.ensure(session);
+    pane.mount(container);
+    return pane;
+  }
+
+  updateSession(session) {
+    const pane = this.panes.get(session.id);
+    if (pane) {
+      pane.updateSession(session);
+    }
+  }
+
+  focus(sessionId) {
+    const pane = this.panes.get(sessionId);
+    if (pane) {
+      pane.focus();
+    }
+  }
+
+  insertText(sessionId, text, options = {}) {
+    const pane = this.panes.get(sessionId);
+    if (pane) {
+      pane.insertText(text, options);
+      return true;
+    }
+    return false;
+  }
+
+  sendText(sessionId, text) {
+    const pane = this.panes.get(sessionId);
+    if (pane) {
+      return pane.sendText(text);
+    }
+    return Promise.resolve();
+  }
+
+  dispose(sessionId) {
+    const pane = this.panes.get(sessionId);
+    if (pane) {
+      pane.dispose();
+      this.panes.delete(sessionId);
+    }
+  }
+
+  prune(validSessionIds) {
+    const keep = new Set(validSessionIds);
+    for (const sid of Array.from(this.panes.keys())) {
+      if (!keep.has(sid)) {
+        this.dispose(sid);
+      }
+    }
+  }
+
+  disposeAll() {
+    for (const pane of this.panes.values()) {
+      pane.dispose();
+    }
+    this.panes.clear();
+  }
+}

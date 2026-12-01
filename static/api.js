@@ -119,8 +119,32 @@ export const api = {
     return request("/api/sessions");
   },
 
-  createSession({ worktree_id, agent_type, command, title, cols = 120, rows = 36, env } = {}) {
+  createSession({
+    worktree_id,
+    agent_type,
+    mode,
+    permission_mode,
+    model,
+    provider_session_id,
+    command,
+    title,
+    cols = 120,
+    rows = 36,
+    env,
+  } = {}) {
     const body = { worktree_id, agent_type, cols, rows };
+    if (mode) {
+      body.mode = mode;
+    }
+    if (permission_mode) {
+      body.permission_mode = permission_mode;
+    }
+    if (model) {
+      body.model = model;
+    }
+    if (provider_session_id) {
+      body.provider_session_id = provider_session_id;
+    }
     if (command) {
       body.command = command;
     }
@@ -136,6 +160,23 @@ export const api = {
     });
   },
 
+  updateSession(sessionId, { title, permission_mode, model } = {}) {
+    const body = {};
+    if (title !== undefined) {
+      body.title = title;
+    }
+    if (permission_mode !== undefined) {
+      body.permission_mode = permission_mode;
+    }
+    if (model !== undefined) {
+      body.model = model;
+    }
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body,
+    });
+  },
+
   deleteSession(sessionId, killTmux = true) {
     const qs = killTmux ? "?kill_tmux=true" : "?kill_tmux=false";
     return request(`/api/sessions/${encodeURIComponent(sessionId)}${qs}`, {
@@ -147,6 +188,93 @@ export const api = {
     return request(`/api/sessions/${encodeURIComponent(sessionId)}/input`, {
       method: "POST",
       body: { text, submit },
+    });
+  },
+
+  getSessionMessages(sessionId) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`);
+  },
+
+  sendChatMessage(sessionId, { text, permission_mode, model } = {}) {
+    const body = { text };
+    if (permission_mode) {
+      body.permission_mode = permission_mode;
+    }
+    if (model) {
+      body.model = model;
+    }
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      body,
+    });
+  },
+
+  interruptSession(sessionId) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, {
+      method: "POST",
+      body: {},
+    });
+  },
+
+  resolveApproval(sessionId, requestId, { decision, message } = {}) {
+    const body = { decision };
+    if (message !== undefined) {
+      body.message = message;
+    }
+    return request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(requestId)}`,
+      {
+        method: "POST",
+        body,
+      }
+    );
+  },
+
+  handoffTerminal(sessionId) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/handoff-terminal`, {
+      method: "POST",
+      body: {},
+    });
+  },
+
+  listNativeSessions(worktreeId) {
+    return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/native-sessions`);
+  },
+
+  importNativeSession(worktreeId, { agent_type, provider_session_id, title } = {}) {
+    const body = { agent_type, provider_session_id };
+    if (title) {
+      body.title = title;
+    }
+    return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/native-sessions/import`, {
+      method: "POST",
+      body,
+    });
+  },
+
+  listWorktreeFiles(worktreeId, { dir = "", q = "" } = {}) {
+    const params = new URLSearchParams();
+    if (dir) {
+      params.set("dir", dir);
+    }
+    if (q) {
+      params.set("q", q);
+    }
+    const qs = params.toString();
+    const suffix = qs ? `?${qs}` : "";
+    return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/files${suffix}`);
+  },
+
+  readWorktreeFile(worktreeId, path) {
+    const params = new URLSearchParams();
+    params.set("path", path);
+    return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/file?${params.toString()}`);
+  },
+
+  writeWorktreeFile(worktreeId, path, content) {
+    return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/file`, {
+      method: "PUT",
+      body: { path, content },
     });
   },
 

@@ -1,5 +1,7 @@
 import { api, buildWsUrl, setUnauthorizedHandler } from "./api.js";
+import { ChatManager } from "./chat_view.js";
 import { bindInspectorEvents, escapeHtml, renderInspectorBody } from "./diff_review.js";
+import { CodeViewerManager, createFileExplorerState } from "./file_viewer.js";
 import { TerminalManager } from "./terminal.js";
 
 const THEME_STORAGE_KEY = "orca_web_theme";
@@ -19,20 +21,31 @@ const STATUS_LABEL = {
 
 const MAX_EVENTS_FAILED_OPENS = 3;
 
+const PENCIL_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
+const IMPORT_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5M5 7l3 3 3-3M2.8 11.5v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3"></path></svg>`;
+const FILE_TAB_SVG = `<svg class="agent-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
+
 const state = {
   theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
   sidebarCollapsed: false,
   searchQuery: "",
   authLocked: false,
   health: {
-    version: "0.1.0",
+    version: "0.2.0",
     tmux_available: false,
     detected_agents: [],
+    cli_capabilities: {},
     gateway_env: {},
   },
   repos: [],
   activeWorktreeId: null,
   activeSessionId: null,
+  activeItemId: null,
+  openFilesByWorktree: new Map(),
+  visibleIdsByWorktree: new Map(),
+  renaming: null,
+  importWorktreeId: null,
+  rawCliMenuOpen: false,
   layoutMode: "single",
   visibleGridKey: "",
   inspectorOpen: true,
@@ -48,6 +61,9 @@ const state = {
     targetSessionId: null,
     autoSubmit: false,
   },
+  fileExplorer: createFileExplorerState(),
+  fileSearchTimer: null,
+  fileSearchSeq: 0,
   quickSendOpen: false,
   quickSendPending: false,
   eventsWs: null,
@@ -83,6 +99,8 @@ const dom = {
   worktreeBreadcrumb: document.getElementById("worktree-breadcrumb"),
   agentLauncher: document.getElementById("agent-launcher"),
   launchCustomBtn: document.getElementById("launch-custom-btn"),
+  rawCliToggle: document.getElementById("raw-cli-toggle"),
+  rawCliMenu: document.getElementById("raw-cli-menu"),
   inspectorToggleBtn: document.getElementById("inspector-toggle-btn"),
   sessionTabs: document.getElementById("session-tabs"),
   quickSendToggle: document.getElementById("quick-send-toggle"),
@@ -115,6 +133,9 @@ const dom = {
   customCmdForm: document.getElementById("custom-cmd-form"),
   customCmdInput: document.getElementById("custom-cmd-input"),
   customTitleInput: document.getElementById("custom-title-input"),
+  importCliModal: document.getElementById("import-cli-modal"),
+  importCliSubtitle: document.getElementById("import-cli-subtitle"),
+  importCliList: document.getElementById("import-cli-list"),
   envModal: document.getElementById("env-modal"),
   envModalContent: document.getElementById("env-modal-content"),
   toastContainer: document.getElementById("toast-container"),
@@ -137,6 +158,98 @@ const terminalManager = new TerminalManager({
     scheduleFleetRefresh();
   },
 });
+
+const chatManager = new ChatManager({
+  onStatus(sessionId, status, exitCode) {
+    applySessionStatus(sessionId, status, exitCode);
+  },
+  onConnectionState(sessionId, connState) {
+    updatePaneConnectionHint(sessionId, connState);
+  },
+  onSessionUpdated(updatedSession) {
+    applySessionUpdated(updatedSession);
+  },
+  onOpenFile(worktreeId, relPath, range) {
+    openFileTab(worktreeId, relPath, range || {});
+  },
+  onHandoffTerminal(sessionId) {
+    handoffChatToTerminal(sessionId);
+  },
+  onToast(message, kind) {
+    showToast(message, kind);
+  },
+  onAuthExpired() {
+    if (!state.authLocked) {
+      lockAuth("Session expired. Enter your token to unlock.");
+    }
+  },
+  onSessionMissing(sessionId) {
+    chatManager.dispose(sessionId);
+    scheduleFleetRefresh();
+  },
+});
+
+const codeViewerManager = new CodeViewerManager({
+  onMentionInChat(worktreeId, mentionText) {
+    mentionInChat(worktreeId, mentionText);
+  },
+  onSaved(worktreeId, path) {
+    showToast(`Saved ${path}`, "success");
+    if (state.activeWorktreeId === worktreeId) {
+      refreshInspectorData();
+    }
+  },
+  onToast(message, kind) {
+    showToast(message, kind);
+  },
+});
+
+function defaultModeForAgent(agentType) {
+  return agentType === "claude" || agentType === "codex" ? "chat" : "terminal";
+}
+
+function formatRelativeTime(timestamp) {
+  if (!timestamp) {
+    return "";
+  }
+  let ms = 0;
+  if (typeof timestamp === "number") {
+    ms = timestamp > 1e12 ? timestamp : timestamp * 1000;
+  } else {
+    ms = Date.parse(String(timestamp));
+  }
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return "";
+  }
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) {
+    return "now";
+  }
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) {
+    return `${mins}m`;
+  }
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) {
+    return `${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  return `${days}d`;
+}
+
+function formatCompactModel(model) {
+  const raw = String(model || "").trim();
+  if (!raw) {
+    return "";
+  }
+  const claudeMatch = raw.match(/claude-([a-z]+)-(\d+)(?:-(\d+))?/i);
+  if (claudeMatch) {
+    const family = claudeMatch[1].toLowerCase();
+    const ver = claudeMatch[3] ? `${claudeMatch[2]}.${claudeMatch[3]}` : claudeMatch[2];
+    return `${family}-${ver}`;
+  }
+  return raw.length > 14 ? `${raw.slice(0, 12)}..` : raw;
+}
 
 function renderAgentIcon(agentType, size = 12) {
   const kind = String(agentType || "").toLowerCase();
@@ -200,11 +313,18 @@ function toggleTheme() {
   applyTheme(state.theme === "dark" ? "light" : "dark", { persist: true });
 }
 
+function fitVisibleTerminals() {
+  const visibleTermIds = getVisibleItems()
+    .filter((item) => item.kind === "terminal")
+    .map((item) => item.id);
+  terminalManager.fitVisible(visibleTermIds);
+}
+
 function setSidebarCollapsed(collapsed) {
   state.sidebarCollapsed = Boolean(collapsed);
   dom.appShell.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
   dom.sidebarExpandBtn.classList.toggle("hidden", !state.sidebarCollapsed);
-  terminalManager.fitVisible(getVisibleSessions().map((s) => s.id));
+  fitVisibleTerminals();
 }
 
 function showToast(message, kind = "info") {
@@ -246,29 +366,155 @@ function getAllSessions() {
   return sessions;
 }
 
+function findSessionById(sessionId) {
+  if (!sessionId) {
+    return null;
+  }
+  for (const entry of getAllSessions()) {
+    if (entry.session.id === sessionId) {
+      return entry.session;
+    }
+  }
+  return null;
+}
+
 function getActiveWorktreeSessions() {
   const ctx = getActiveContext();
   return ctx ? ctx.worktree.sessions || [] : [];
 }
 
-function getVisibleSessions() {
-  const sessions = getActiveWorktreeSessions();
-  if (sessions.length === 0) {
+function getOpenFilesForWorktree(worktreeId) {
+  if (!worktreeId) {
+    return [];
+  }
+  return state.openFilesByWorktree.get(worktreeId) || [];
+}
+
+function getActiveWorktreeItems() {
+  const sessions = getActiveWorktreeSessions().map((session) => ({
+    id: session.id,
+    kind: session.mode === "chat" ? "chat" : "terminal",
+    session,
+  }));
+  const files = getOpenFilesForWorktree(state.activeWorktreeId);
+  return [...sessions, ...files];
+}
+
+function getWorktreeVisibleIds(worktreeId, items, capacity) {
+  const validIds = new Set(items.map((it) => it.id));
+  const stored = state.visibleIdsByWorktree.get(worktreeId) || [];
+  const next = [];
+  for (const id of stored) {
+    if (validIds.has(id) && !next.includes(id)) {
+      next.push(id);
+    }
+    if (next.length >= capacity) {
+      break;
+    }
+  }
+  for (const item of items) {
+    if (next.length >= capacity) {
+      break;
+    }
+    if (!next.includes(item.id)) {
+      next.push(item.id);
+    }
+  }
+  return next;
+}
+
+function ensureItemVisible(itemId, { companionId = null } = {}) {
+  const wtId = state.activeWorktreeId;
+  if (!wtId || !itemId) {
+    return;
+  }
+  const items = getActiveWorktreeItems();
+  if (!items.some((it) => it.id === itemId)) {
+    return;
+  }
+  const capacity = LAYOUT_CAPACITY[state.layoutMode] || 1;
+  const current = getWorktreeVisibleIds(wtId, items, capacity);
+
+  if (current.includes(itemId)) {
+    state.visibleIdsByWorktree.set(wtId, current);
+    return;
+  }
+
+  if (capacity <= 1) {
+    state.visibleIdsByWorktree.set(wtId, [itemId]);
+    return;
+  }
+
+  if (current.length < capacity) {
+    state.visibleIdsByWorktree.set(wtId, [...current, itemId]);
+    return;
+  }
+
+  const next = [...current];
+  let replaceIdx = next.length - 1;
+  if (companionId && next[replaceIdx] === companionId) {
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      if (next[i] !== companionId) {
+        replaceIdx = i;
+        break;
+      }
+    }
+  }
+  next[replaceIdx] = itemId;
+  state.visibleIdsByWorktree.set(wtId, next);
+}
+
+function getVisibleItems() {
+  const wtId = state.activeWorktreeId;
+  const items = getActiveWorktreeItems();
+  if (!wtId || items.length === 0) {
     return [];
   }
   const capacity = LAYOUT_CAPACITY[state.layoutMode] || 1;
-  const firstSlice = sessions.slice(0, capacity);
-  if (!state.activeSessionId || firstSlice.some((s) => s.id === state.activeSessionId)) {
-    return firstSlice;
+  const byId = new Map(items.map((it) => [it.id, it]));
+  let visibleIds = getWorktreeVisibleIds(wtId, items, capacity);
+  if (state.activeItemId && byId.has(state.activeItemId) && !visibleIds.includes(state.activeItemId)) {
+    ensureItemVisible(state.activeItemId, {
+      companionId:
+        state.activeSessionId && state.activeSessionId !== state.activeItemId
+          ? state.activeSessionId
+          : null,
+    });
+    visibleIds = getWorktreeVisibleIds(wtId, items, capacity);
+  } else {
+    state.visibleIdsByWorktree.set(wtId, visibleIds);
   }
-  const active = sessions.find((s) => s.id === state.activeSessionId);
-  if (!active) {
-    return firstSlice;
+  return visibleIds.map((id) => byId.get(id)).filter(Boolean);
+}
+
+function getActiveFilePath() {
+  const items = getOpenFilesForWorktree(state.activeWorktreeId);
+  const found = items.find((f) => f.id === state.activeItemId);
+  return found ? found.path : null;
+}
+
+function focusItem(itemId) {
+  const items = getActiveWorktreeItems();
+  const item = items.find((it) => it.id === itemId);
+  if (!item) {
+    return;
   }
-  return [active, ...sessions.filter((s) => s.id !== active.id).slice(0, capacity - 1)];
+  if (item.kind === "chat") {
+    chatManager.focus(item.id);
+  } else if (item.kind === "terminal") {
+    terminalManager.focus(item.id);
+  } else if (item.kind === "file") {
+    codeViewerManager.focus(item.id);
+  }
+}
+
+function closeRawCliMenu() {
+  state.rawCliMenuOpen = false;
+  dom.rawCliMenu.classList.add("hidden");
 }
 
 function openModal(modalId) {
+  closeRawCliMenu();
   const el = document.getElementById(modalId);
   if (el) {
     el.classList.remove("hidden");
@@ -283,7 +529,14 @@ function closeModal(modalId) {
 }
 
 function closeAllModals() {
-  for (const id of ["add-repo-modal", "worktree-modal", "custom-cmd-modal", "env-modal"]) {
+  closeRawCliMenu();
+  for (const id of [
+    "add-repo-modal",
+    "worktree-modal",
+    "custom-cmd-modal",
+    "import-cli-modal",
+    "env-modal",
+  ]) {
     closeModal(id);
   }
 }
@@ -297,6 +550,8 @@ function lockAuth(errorMessage = "") {
   }
   disconnectEventsSocket();
   terminalManager.disposeAll();
+  chatManager.disposeAll();
+  codeViewerManager.disposeAll();
   state.visibleGridKey = "";
   dom.authOverlay.classList.remove("hidden");
   if (errorMessage) {
@@ -318,7 +573,7 @@ function unlockAuth() {
 }
 
 function renderHealth() {
-  dom.appVersion.textContent = `v${state.health.version || "0.1.0"}`;
+  dom.appVersion.textContent = `v${state.health.version || "0.2.0"}`;
 
   const agents = state.health.detected_agents || [];
   const availabilityById = new Map(agents.map((a) => [a.id, a]));
@@ -333,13 +588,15 @@ function renderHealth() {
 
   for (const btn of dom.agentLauncher.querySelectorAll("[data-agent]")) {
     const agentId = btn.dataset.agent;
+    const mode = btn.dataset.mode || defaultModeForAgent(agentId);
     const info = availabilityById.get(agentId);
     if (info && !info.available) {
       btn.classList.add("agent-unavailable");
       btn.title = `${info.label || agentId} not detected on PATH`;
     } else {
       btn.classList.remove("agent-unavailable");
-      btn.title = info ? `Launch native ${info.label} (${info.command})` : `Launch ${agentId}`;
+      const modeHint = mode === "chat" ? "Native Chat" : "Terminal";
+      btn.title = info ? `Launch ${info.label} (${modeHint})` : `Launch ${agentId} (${modeHint})`;
     }
   }
 
@@ -416,6 +673,7 @@ function filterReposByQuery(repos, query) {
           (s) =>
             (s.title || "").toLowerCase().includes(needle) ||
             (s.agent_type || "").toLowerCase().includes(needle) ||
+            (s.model || "").toLowerCase().includes(needle) ||
             (s.status || "").toLowerCase().includes(needle)
         );
         if (matchedSessions.length > 0) {
@@ -464,6 +722,7 @@ function renderSidebarRepos() {
             wt.dirty_count > 0
               ? `<span class="dirty-badge" title="${wt.dirty_count} modified files">${wt.dirty_count}</span>`
               : "";
+          const importBtn = `<button type="button" class="icon-btn icon-btn-xs wt-import-btn" data-action="open-import-cli" data-worktree-id="${escapeHtml(wt.id)}" data-branch="${escapeHtml(wt.branch)}" data-testid="import-cli-btn" title="Import existing Claude / Codex CLI sessions">${IMPORT_SVG}</button>`;
           const deleteBtn = wt.is_main
             ? ""
             : `<button type="button" class="icon-btn icon-btn-xs icon-btn-danger wt-delete-btn" data-action="delete-worktree" data-worktree-id="${escapeHtml(wt.id)}" data-branch="${escapeHtml(wt.branch)}" data-testid="worktree-delete-btn-${escapeHtml(wt.id)}" title="Remove worktree">&times;</button>`;
@@ -473,25 +732,74 @@ function renderSidebarRepos() {
               ? `<div class="worktree-sessions">
                   ${sessions
                     .map((s) => {
-                      const isActiveSession = isActiveWt && s.id === state.activeSessionId;
+                      const isActiveSession = isActiveWt && s.id === state.activeItemId;
                       const sStatus = s.status || "idle";
-                      const shortStatus = STATUS_LABEL[sStatus] || sStatus;
+                      const isRenaming =
+                        state.renaming &&
+                        state.renaming.sessionId === s.id &&
+                        state.renaming.surface === "sidebar";
+                      const compactModel = formatCompactModel(s.model);
+                      const relTime = formatRelativeTime(s.updated_at || s.created_at);
+                      const metaParts = [];
+                      if (sStatus === "needs_input") {
+                        metaParts.push(`<span class="status-text-needs_input">Needs You</span>`);
+                      }
+                      if (compactModel) {
+                        metaParts.push(escapeHtml(compactModel));
+                      }
+                      if (relTime) {
+                        metaParts.push(escapeHtml(relTime));
+                      }
+                      if (metaParts.length === 0) {
+                        metaParts.push(
+                          `<span class="status-text-${escapeHtml(sStatus)}">${escapeHtml(STATUS_LABEL[sStatus] || sStatus)}</span>`
+                        );
+                      }
+                      const metaBadge = `<span class="nested-session-meta" title="${escapeHtml(s.model || STATUS_LABEL[sStatus] || sStatus)}">${metaParts.join(" · ")}</span>`;
+
+                      const titlePart = isRenaming
+                        ? `<input
+                            type="text"
+                            class="inline-rename-input"
+                            value="${escapeHtml(s.title || s.agent_type)}"
+                            data-rename-session-id="${escapeHtml(s.id)}"
+                            data-testid="rename-session-input"
+                          >`
+                        : `<span
+                            class="nested-session-title"
+                            data-rename-dblclick="${escapeHtml(s.id)}"
+                            data-rename-surface="sidebar"
+                            title="${escapeHtml(s.title || s.agent_type)}"
+                          >${escapeHtml(s.title || s.agent_type)}</span>`;
+
                       return `
-                        <button
-                          type="button"
+                        <div
+                          role="button"
+                          tabindex="0"
                           class="nested-session-row${isActiveSession ? " active" : ""}"
                           data-action="jump-session"
                           data-worktree-id="${escapeHtml(wt.id)}"
                           data-session-id="${escapeHtml(s.id)}"
                           data-testid="sidebar-session-${escapeHtml(s.id)}"
                         >
-                          <span class="nested-session-left">
-                            ${renderStatusGlyph(sStatus)}
-                            ${renderAgentIcon(s.agent_type, 12)}
-                            <span class="nested-session-title" title="${escapeHtml(s.title || s.agent_type)}">${escapeHtml(s.title || s.agent_type)}</span>
-                          </span>
-                          <span class="nested-session-status status-text-${escapeHtml(sStatus)}">${escapeHtml(shortStatus)}</span>
-                        </button>
+                          <div class="nested-session-top">
+                            <span class="nested-session-left">
+                              ${renderStatusGlyph(sStatus)}
+                              ${renderAgentIcon(s.agent_type, 12)}
+                              ${titlePart}
+                            </span>
+                            <button
+                              type="button"
+                              class="icon-btn icon-btn-xs session-rename-btn"
+                              data-action="rename-session"
+                              data-session-id="${escapeHtml(s.id)}"
+                              data-surface="sidebar"
+                              data-testid="rename-session-btn"
+                              title="Rename session"
+                            >${PENCIL_SVG}</button>
+                          </div>
+                          <div class="nested-session-sub">${metaBadge}</div>
+                        </div>
                       `;
                     })
                     .join("")}
@@ -513,6 +821,7 @@ function renderSidebarRepos() {
                 </div>
                 <div class="worktree-meta">
                   ${dirtyHtml}
+                  ${importBtn}
                   ${deleteBtn}
                 </div>
               </div>
@@ -557,6 +866,8 @@ function renderSidebarRepos() {
       `;
     })
     .join("");
+
+  focusInlineRenameInput();
 }
 
 function renderBreadcrumb() {
@@ -580,30 +891,74 @@ function renderBreadcrumb() {
 
 function renderSessionTabs() {
   const ctx = getActiveContext();
-  const sessions = getActiveWorktreeSessions();
-  const visibleIds = new Set(getVisibleSessions().map((s) => s.id));
+  const items = getActiveWorktreeItems();
+  const visibleIds = new Set(getVisibleItems().map((it) => it.id));
 
-  if (sessions.length === 0) {
+  if (items.length === 0) {
     dom.sessionTabs.innerHTML = ctx
-      ? `<span class="tabs-empty-hint">No active terminals</span>`
+      ? `<span class="tabs-empty-hint">No open sessions or files</span>`
       : `<span class="tabs-empty-hint">Select or add a repository</span>`;
     return;
   }
 
-  const tabsHtml = sessions
-    .map((s) => {
-      const active = s.id === state.activeSessionId ? " active" : "";
-      const visible = visibleIds.has(s.id) ? " visible-in-grid" : "";
+  const tabsHtml = items
+    .map((item) => {
+      const active = item.id === state.activeItemId ? " active" : "";
+      const visible = visibleIds.has(item.id) ? " visible-in-grid" : "";
+
+      if (item.kind === "file") {
+        return `
+          <div
+            class="session-tab session-tab-file${active}${visible}"
+            data-action="select-item"
+            data-item-id="${escapeHtml(item.id)}"
+            data-testid="file-tab-${escapeHtml(item.path)}"
+            title="${escapeHtml(item.path)}"
+          >
+            ${FILE_TAB_SVG}
+            <span class="session-tab-title">${escapeHtml(item.title)}</span>
+            <button
+              type="button"
+              class="tab-close-btn"
+              data-action="close-file-tab"
+              data-item-id="${escapeHtml(item.id)}"
+              title="Close file tab"
+            >&times;</button>
+          </div>
+        `;
+      }
+
+      const s = item.session;
+      const isRenaming =
+        state.renaming &&
+        state.renaming.sessionId === s.id &&
+        state.renaming.surface === "tab";
+
+      const titleHtml = isRenaming
+        ? `<input
+            type="text"
+            class="inline-rename-input inline-rename-tab"
+            value="${escapeHtml(s.title || s.agent_type)}"
+            data-rename-session-id="${escapeHtml(s.id)}"
+            data-testid="rename-session-input"
+          >`
+        : `<span
+            class="session-tab-title"
+            data-rename-dblclick="${escapeHtml(s.id)}"
+            data-rename-surface="tab"
+            title="${escapeHtml(s.title || s.agent_type)}"
+          >${escapeHtml(s.title || s.agent_type)}</span>`;
+
       return `
         <div
           class="session-tab${active}${visible}"
-          data-action="select-session"
-          data-session-id="${escapeHtml(s.id)}"
+          data-action="select-item"
+          data-item-id="${escapeHtml(s.id)}"
           data-testid="session-tab-${escapeHtml(s.id)}"
         >
           ${renderStatusGlyph(s.status || "idle")}
           ${renderAgentIcon(s.agent_type, 12)}
-          <span class="session-tab-title">${escapeHtml(s.title || s.agent_type)}</span>
+          ${titleHtml}
           <button
             type="button"
             class="tab-close-btn"
@@ -617,16 +972,94 @@ function renderSessionTabs() {
     })
     .join("");
 
-  dom.sessionTabs.innerHTML = `${tabsHtml}<button type="button" class="tab-add-btn" data-action="quick-new-session" title="New Shell tab">+</button>`;
+  dom.sessionTabs.innerHTML = `${tabsHtml}<button type="button" class="tab-add-btn" data-action="quick-new-session" title="New Claude Chat">+</button>`;
+  focusInlineRenameInput();
+  const activeTabEl = dom.sessionTabs.querySelector(".session-tab.active");
+  if (activeTabEl && typeof activeTabEl.scrollIntoView === "function") {
+    activeTabEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
 }
 
-function updatePaneMetadataInPlace(visibleSessions) {
-  for (const session of visibleSessions) {
-    const paneEl = dom.terminalGrid.querySelector(`[data-session-id="${CSS.escape(session.id)}"]`);
+function focusInlineRenameInput() {
+  if (!state.renaming) {
+    return;
+  }
+  const input = document.querySelector('[data-testid="rename-session-input"]');
+  if (input && document.activeElement !== input) {
+    input.focus();
+    input.select();
+  }
+}
+
+function startInlineRename(sessionId, surface) {
+  state.renaming = { sessionId, surface, cancelling: false };
+  renderSidebarRepos();
+  renderSessionTabs();
+}
+
+async function commitInlineRename(inputEl) {
+  if (!state.renaming || state.renaming.cancelling) {
+    return;
+  }
+  const sessionId = inputEl.dataset.renameSessionId;
+  const nextTitle = inputEl.value.trim();
+  const existing = findSessionById(sessionId);
+  state.renaming = null;
+
+  if (!existing || !nextTitle || nextTitle === existing.title) {
+    renderSidebarRepos();
+    renderSessionTabs();
+    return;
+  }
+
+  existing.title = nextTitle;
+  existing.title_source = "user";
+  renderSidebarRepos();
+  renderSessionTabs();
+  updatePaneMetadataInPlace(getVisibleItems());
+
+  try {
+    const res = await api.updateSession(sessionId, { title: nextTitle });
+    if (res.session) {
+      applySessionUpdated(res.session);
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+    await refreshFleet();
+  }
+}
+
+function cancelInlineRename() {
+  if (!state.renaming) {
+    return;
+  }
+  state.renaming.cancelling = true;
+  state.renaming = null;
+  renderSidebarRepos();
+  renderSessionTabs();
+}
+
+function updatePaneMetadataInPlace(visibleItems) {
+  for (const item of visibleItems) {
+    const paneEl = dom.terminalGrid.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`);
     if (!paneEl) {
       continue;
     }
-    paneEl.classList.toggle("focused", session.id === state.activeSessionId);
+    paneEl.classList.toggle("focused", item.id === state.activeItemId);
+    if (item.kind === "file") {
+      continue;
+    }
+    const session = item.session;
+    const titleEl = paneEl.querySelector("[data-pane-title]");
+    if (titleEl) {
+      titleEl.textContent = session.title || session.agent_type;
+    }
+    const modelEl = paneEl.querySelector("[data-pane-model]");
+    if (modelEl) {
+      const shortModel = formatCompactModel(session.model);
+      modelEl.textContent = shortModel;
+      modelEl.classList.toggle("hidden", !shortModel);
+    }
     const dot = paneEl.querySelector("[data-pane-dot]");
     const label = paneEl.querySelector("[data-pane-status]");
     const status = session.status || "idle";
@@ -648,7 +1081,7 @@ function updatePaneMetadataInPlace(visibleSessions) {
 }
 
 function updatePaneConnectionHint(sessionId, connState) {
-  const paneEl = dom.terminalGrid.querySelector(`[data-session-id="${CSS.escape(sessionId)}"]`);
+  const paneEl = dom.terminalGrid.querySelector(`[data-item-id="${CSS.escape(sessionId)}"]`);
   if (!paneEl) {
     return;
   }
@@ -661,8 +1094,8 @@ function updatePaneConnectionHint(sessionId, connState) {
   } else if (connState === "connecting") {
     hint.textContent = "Connecting...";
   } else if (connState === "closed") {
-    const entry = getAllSessions().find(({ session }) => session.id === sessionId);
-    hint.textContent = entry && entry.session.status === "exited" ? "" : "Disconnected";
+    const session = findSessionById(sessionId);
+    hint.textContent = session && session.status === "exited" ? "" : "Disconnected";
   } else {
     hint.textContent = "";
   }
@@ -670,9 +1103,9 @@ function updatePaneConnectionHint(sessionId, connState) {
 
 function renderTerminalStage() {
   const ctx = getActiveContext();
-  const visibleSessions = getVisibleSessions();
+  const visibleItems = getVisibleItems();
 
-  if (!ctx || visibleSessions.length === 0) {
+  if (!ctx || visibleItems.length === 0) {
     state.visibleGridKey = "";
     dom.terminalGrid.classList.add("hidden");
     dom.terminalEmpty.classList.remove("hidden");
@@ -680,19 +1113,19 @@ function renderTerminalStage() {
     if (!ctx) {
       dom.emptyStateTitle.textContent = "Welcome to Orca Web";
       dom.emptyStateDesc.textContent =
-        "Register a local Git repository to spin up isolated parallel worktrees and native Claude Code, Codex, OpenCode, or Shell terminals.";
+        "Register a local Git repository to spin up parallel worktrees with Native Claude Code & Codex Chat, Code Viewer tabs, and companion PTY terminals.";
       dom.emptyActions.innerHTML = `
         <button type="button" class="btn btn-primary" data-action="open-add-repo">+ Add local repository</button>
       `;
     } else {
       dom.emptyStateTitle.textContent = `${ctx.repo.name} · ${ctx.worktree.branch}`;
       dom.emptyStateDesc.textContent =
-        "Launch a native CLI agent directly inside this worktree PTY with zero prompt wrapping.";
+        "Start a Native Chat with Claude Code or Codex, import an existing CLI conversation, or open a raw Shell terminal.";
       dom.emptyActions.innerHTML = `
-        <button type="button" class="btn btn-primary" data-action="launch-agent" data-agent="claude">${renderAgentIcon("claude", 13)} Claude Code</button>
-        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="codex">${renderAgentIcon("codex", 13)} Codex</button>
-        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="opencode">${renderAgentIcon("opencode", 13)} OpenCode</button>
-        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="shell">${renderAgentIcon("shell", 13)} Shell</button>
+        <button type="button" class="btn btn-primary" data-action="launch-agent" data-agent="claude" data-mode="chat">${renderAgentIcon("claude", 13)} Claude Code</button>
+        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="codex" data-mode="chat">${renderAgentIcon("codex", 13)} Codex</button>
+        <button type="button" class="btn btn-secondary" data-action="launch-agent" data-agent="shell" data-mode="terminal">${renderAgentIcon("shell", 13)} Shell</button>
+        <button type="button" class="btn btn-ghost" data-action="open-import-cli" data-worktree-id="${escapeHtml(ctx.worktree.id)}" data-branch="${escapeHtml(ctx.worktree.branch)}">${IMPORT_SVG} Import CLI</button>
       `;
     }
     return;
@@ -703,10 +1136,10 @@ function renderTerminalStage() {
   dom.terminalGrid.className = `terminal-grid layout-${state.layoutMode}`;
 
   const capacity = LAYOUT_CAPACITY[state.layoutMode] || 1;
-  const nextGridKey = `${state.layoutMode}:${visibleSessions.map((s) => s.id).join(",")}`;
+  const nextGridKey = `${state.layoutMode}:${visibleItems.map((it) => `${it.kind}:${it.id}`).join(",")}`;
 
   if (nextGridKey === state.visibleGridKey) {
-    updatePaneMetadataInPlace(visibleSessions);
+    updatePaneMetadataInPlace(visibleItems);
     return;
   }
 
@@ -714,17 +1147,17 @@ function renderTerminalStage() {
   dom.terminalGrid.replaceChildren();
 
   for (let i = 0; i < capacity; i += 1) {
-    const session = visibleSessions[i];
-    if (!session) {
+    const item = visibleItems[i];
+    if (!item) {
       const slot = document.createElement("div");
       slot.className = "terminal-slot-empty";
       slot.dataset.paneSlot = String(i);
       slot.innerHTML = `
         <span>Empty split pane</span>
         <div class="empty-slot-actions">
-          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="claude">${renderAgentIcon("claude", 11)} Claude</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="codex">${renderAgentIcon("codex", 11)} Codex</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="shell">${renderAgentIcon("shell", 11)} Shell</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="claude" data-mode="chat">${renderAgentIcon("claude", 11)} Claude</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="codex" data-mode="chat">${renderAgentIcon("codex", 11)} Codex</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-action="launch-agent" data-agent="shell" data-mode="terminal">${renderAgentIcon("shell", 11)} Shell</button>
         </div>
       `;
       dom.terminalGrid.appendChild(slot);
@@ -732,59 +1165,242 @@ function renderTerminalStage() {
     }
 
     const paneEl = document.createElement("div");
-    paneEl.className = `terminal-pane${session.id === state.activeSessionId ? " focused" : ""}`;
-    paneEl.dataset.sessionId = session.id;
+    const kindClass =
+      item.kind === "chat"
+        ? " chat-pane"
+        : item.kind === "file"
+          ? " file-pane"
+          : "";
+    paneEl.className = `terminal-pane${kindClass}${item.id === state.activeItemId ? " focused" : ""}`;
+    paneEl.dataset.itemId = item.id;
+    paneEl.dataset.paneKind = item.kind;
     paneEl.dataset.paneSlot = String(i);
-    paneEl.dataset.testid = `terminal-pane-${session.id}`;
 
-    const status = session.status || "idle";
-    const statusText =
-      status === "exited" && session.exit_code !== null && session.exit_code !== undefined
-        ? `Exited (${session.exit_code})`
-        : STATUS_LABEL[status] || status;
-
-    paneEl.innerHTML = `
-      <div class="pane-header">
-        <div class="pane-title-group">
-          ${renderStatusGlyph(status, { withDataAttr: true })}
-          ${renderAgentIcon(session.agent_type, 12)}
-          <span class="pane-title">${escapeHtml(session.title || session.agent_type)}</span>
-          <span class="pane-status-text status-text-${escapeHtml(status)}" data-pane-status>${escapeHtml(statusText)}</span>
-          <span class="pane-status-text" data-pane-conn></span>
+    if (item.kind === "file") {
+      paneEl.dataset.testid = `file-pane-${item.path}`;
+      paneEl.innerHTML = `
+        <div class="pane-header">
+          <div class="pane-title-group">
+            ${FILE_TAB_SVG}
+            <span class="pane-title mono" data-pane-title>${escapeHtml(item.path)}</span>
+          </div>
+          <button
+            type="button"
+            class="tab-close-btn"
+            data-action="close-file-tab"
+            data-item-id="${escapeHtml(item.id)}"
+            title="Close file tab"
+          >&times;</button>
         </div>
-        <button
-          type="button"
-          class="tab-close-btn"
-          data-action="close-session"
-          data-session-id="${escapeHtml(session.id)}"
-          title="Close terminal"
-        >&times;</button>
-      </div>
-      <div class="pane-body"></div>
-    `;
+        <div class="pane-body pane-body-flush"></div>
+      `;
+    } else {
+      const session = item.session;
+      paneEl.dataset.sessionId = session.id;
+      paneEl.dataset.testid =
+        item.kind === "chat" ? `chat-pane-${session.id}` : `terminal-pane-${session.id}`;
+      const status = session.status || "idle";
+      const statusText =
+        status === "exited" && session.exit_code !== null && session.exit_code !== undefined
+          ? `Exited (${session.exit_code})`
+          : STATUS_LABEL[status] || status;
+      const shortModel = formatCompactModel(session.model);
+      const modePill = item.kind === "chat" ? `<span class="pane-mode-pill">Chat</span>` : `<span class="pane-mode-pill">PTY</span>`;
+
+      paneEl.innerHTML = `
+        <div class="pane-header">
+          <div class="pane-title-group">
+            ${renderStatusGlyph(status, { withDataAttr: true })}
+            ${renderAgentIcon(session.agent_type, 12)}
+            <span class="pane-title" data-pane-title title="${escapeHtml(session.title || session.agent_type)}">${escapeHtml(session.title || session.agent_type)}</span>
+            ${modePill}
+            <span class="pane-model-pill${shortModel ? "" : " hidden"}" data-pane-model>${escapeHtml(shortModel)}</span>
+            <span class="pane-status-text status-text-${escapeHtml(status)}" data-pane-status>${escapeHtml(statusText)}</span>
+            <span class="pane-status-text" data-pane-conn></span>
+          </div>
+          <button
+            type="button"
+            class="tab-close-btn"
+            data-action="close-session"
+            data-session-id="${escapeHtml(session.id)}"
+            title="Close session"
+          >&times;</button>
+        </div>
+        <div class="pane-body${item.kind === "chat" ? " pane-body-flush" : ""}"></div>
+      `;
+    }
 
     paneEl.addEventListener("mousedown", () => {
-      if (state.activeSessionId !== session.id) {
-        state.activeSessionId = session.id;
-        state.inspector.targetSessionId = session.id;
-        renderSidebarRepos();
-        renderSessionTabs();
-        updatePaneMetadataInPlace(visibleSessions);
-        if (state.inspector.tab === "notes") {
-          renderInspector();
-        }
+      if (state.activeItemId !== item.id) {
+        selectWorkspaceItem(item.id, { focus: false });
       }
     });
 
     dom.terminalGrid.appendChild(paneEl);
     const bodyEl = paneEl.querySelector(".pane-body");
-    terminalManager.mount(session.id, bodyEl);
+
+    if (item.kind === "chat") {
+      chatManager.mount(item.session, bodyEl);
+    } else if (item.kind === "terminal") {
+      terminalManager.mount(item.session.id, bodyEl);
+    } else if (item.kind === "file") {
+      codeViewerManager.mount(item, bodyEl);
+    }
   }
 
-  terminalManager.fitVisible(visibleSessions.map((s) => s.id));
-  if (state.activeSessionId) {
-    terminalManager.focus(state.activeSessionId);
+  fitVisibleTerminals();
+}
+
+function selectWorkspaceItem(itemId, { focus = true } = {}) {
+  const items = getActiveWorktreeItems();
+  const item = items.find((it) => it.id === itemId);
+  if (!item) {
+    return;
   }
+  const prevActiveId = state.activeItemId;
+  state.activeItemId = item.id;
+  if (item.kind !== "file") {
+    state.activeSessionId = item.id;
+    state.inspector.targetSessionId = item.id;
+  }
+  ensureItemVisible(item.id, {
+    companionId: item.kind === "file" ? state.activeSessionId : prevActiveId,
+  });
+  renderSidebarRepos();
+  renderSessionTabs();
+  renderTerminalStage();
+  if (state.inspector.tab === "notes" || state.inspector.tab === "files") {
+    renderInspector();
+  }
+  if (focus) {
+    focusItem(item.id);
+  }
+}
+
+function openFileTab(worktreeId, relPath, { lineStart = null, lineEnd = null } = {}) {
+  const targetWtId = worktreeId || state.activeWorktreeId;
+  if (!targetWtId || !relPath) {
+    return;
+  }
+  const targetEntry =
+    getAllWorktrees().find((e) => e.worktree.id === targetWtId) || getActiveContext();
+  let rawPath = String(relPath).trim();
+  if (targetEntry && targetEntry.worktree && targetEntry.worktree.path) {
+    const wtRoot = String(targetEntry.worktree.path).replace(/\/+$/, "");
+    const prefix = `${wtRoot}/`;
+    if (wtRoot && rawPath.startsWith(prefix)) {
+      rawPath = rawPath.slice(prefix.length);
+    }
+  }
+  const cleanPath = rawPath.replace(/^\/+/, "");
+  if (!cleanPath) {
+    return;
+  }
+  const fileId = `file:${targetWtId}:${cleanPath}`;
+  const list = state.openFilesByWorktree.get(targetWtId) || [];
+  let existing = list.find((f) => f.id === fileId);
+  if (!existing) {
+    const parts = cleanPath.split("/");
+    existing = {
+      id: fileId,
+      kind: "file",
+      worktreeId: targetWtId,
+      path: cleanPath,
+      title: parts[parts.length - 1] || cleanPath,
+    };
+    list.push(existing);
+    state.openFilesByWorktree.set(targetWtId, list);
+  }
+
+  if (state.activeWorktreeId !== targetWtId) {
+    state.activeWorktreeId = targetWtId;
+  }
+  state.activeItemId = existing.id;
+  ensureItemVisible(existing.id, { companionId: state.activeSessionId });
+  renderSessionTabs();
+  renderTerminalStage();
+  if (state.inspector.tab === "files") {
+    renderInspector();
+  }
+  if (lineStart) {
+    codeViewerManager.selectLines(existing.id, lineStart, lineEnd || lineStart);
+  }
+}
+
+function closeFileTab(fileId) {
+  const wtId = state.activeWorktreeId;
+  if (!wtId) {
+    return;
+  }
+  const list = state.openFilesByWorktree.get(wtId) || [];
+  const next = list.filter((f) => f.id !== fileId);
+  state.openFilesByWorktree.set(wtId, next);
+  codeViewerManager.dispose(fileId);
+
+  if (state.activeItemId === fileId) {
+    const items = getActiveWorktreeItems();
+    const fallback =
+      items.find((it) => it.id === state.activeSessionId) ||
+      items[0] ||
+      null;
+    state.activeItemId = fallback ? fallback.id : null;
+  }
+  renderSessionTabs();
+  renderTerminalStage();
+  if (state.inspector.tab === "files") {
+    renderInspector();
+  }
+}
+
+function mentionInChat(worktreeId, mentionText) {
+  const wtId = worktreeId || state.activeWorktreeId;
+  const ctx = getAllWorktrees().find((e) => e.worktree.id === wtId);
+  const sessions = ctx ? ctx.worktree.sessions || [] : [];
+  const visibleChat = getVisibleItems().find((it) => it.kind === "chat");
+  const activeSession = sessions.find((s) => s.id === state.activeSessionId);
+  const targetChat =
+    (activeSession && activeSession.mode === "chat" && activeSession) ||
+    (visibleChat && visibleChat.session) ||
+    sessions.find((s) => s.mode === "chat") ||
+    null;
+
+  if (targetChat) {
+    const visibleIds = new Set(getVisibleItems().map((it) => it.id));
+    if (!visibleIds.has(targetChat.id)) {
+      const prevActiveId = state.activeItemId;
+      state.activeSessionId = targetChat.id;
+      state.activeItemId = targetChat.id;
+      ensureItemVisible(targetChat.id, { companionId: prevActiveId });
+      renderSidebarRepos();
+      renderSessionTabs();
+      renderTerminalStage();
+    } else {
+      state.activeSessionId = targetChat.id;
+    }
+    chatManager.ensure(targetChat);
+    chatManager.insertText(targetChat.id, `${mentionText} `, { focus: true });
+    showToast(`Inserted ${mentionText} into ${targetChat.title || targetChat.agent_type}`, "info");
+    return;
+  }
+
+  const targetTerm =
+    (activeSession && activeSession.mode !== "chat" && activeSession) ||
+    sessions.find((s) => s.mode !== "chat") ||
+    null;
+  if (targetTerm) {
+    api
+      .sendSessionInput(targetTerm.id, `${mentionText} `, false)
+      .then(() => {
+        showToast(`Inserted ${mentionText} into terminal`, "info");
+      })
+      .catch((err) => showToast(err.message, "error"));
+    return;
+  }
+
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(mentionText).catch(() => {});
+  }
+  showToast(`No Chat session open — copied ${mentionText} to clipboard`, "info");
 }
 
 function renderInspector() {
@@ -799,6 +1415,8 @@ function renderInspector() {
   renderInspectorBody(dom.inspectorBody, {
     activeWorktree: ctx ? ctx.worktree : null,
     inspectorState: state.inspector,
+    fileExplorerState: state.fileExplorer,
+    activeFilePath: getActiveFilePath(),
     worktreeSessions: getActiveWorktreeSessions(),
   });
 }
@@ -836,7 +1454,35 @@ function applySessionStatus(sessionId, status, exitCode) {
   renderNeedsYou();
   renderSidebarRepos();
   renderSessionTabs();
-  updatePaneMetadataInPlace(getVisibleSessions());
+  updatePaneMetadataInPlace(getVisibleItems());
+  if (state.inspector.tab === "notes") {
+    renderInspector();
+  }
+}
+
+function applySessionUpdated(incoming) {
+  if (!incoming || !incoming.id) {
+    return;
+  }
+  let matched = null;
+  for (const { session } of getAllSessions()) {
+    if (session.id === incoming.id) {
+      Object.assign(session, incoming);
+      matched = session;
+      break;
+    }
+  }
+  if (!matched) {
+    scheduleFleetRefresh();
+    return;
+  }
+  if (matched.mode === "chat") {
+    chatManager.updateSession(matched);
+  }
+  renderNeedsYou();
+  renderSidebarRepos();
+  renderSessionTabs();
+  updatePaneMetadataInPlace(getVisibleItems());
   if (state.inspector.tab === "notes") {
     renderInspector();
   }
@@ -844,23 +1490,49 @@ function applySessionStatus(sessionId, status, exitCode) {
 
 function reconcileSelection() {
   const allWorktrees = getAllWorktrees();
+  const validWtIds = new Set(allWorktrees.map((e) => e.worktree.id));
+
+  for (const wtId of Array.from(state.openFilesByWorktree.keys())) {
+    if (!validWtIds.has(wtId)) {
+      state.openFilesByWorktree.delete(wtId);
+      codeViewerManager.disposeWorktree(wtId);
+    }
+  }
+
+  for (const wtId of Array.from(state.visibleIdsByWorktree.keys())) {
+    if (!validWtIds.has(wtId)) {
+      state.visibleIdsByWorktree.delete(wtId);
+    }
+  }
+
   if (allWorktrees.length === 0) {
     state.activeWorktreeId = null;
     state.activeSessionId = null;
+    state.activeItemId = null;
     terminalManager.disposeAll();
+    chatManager.disposeAll();
+    codeViewerManager.disposeAll();
     return;
   }
 
-  if (!allWorktrees.some((e) => e.worktree.id === state.activeWorktreeId)) {
+  if (!validWtIds.has(state.activeWorktreeId)) {
     state.activeWorktreeId = allWorktrees[0].worktree.id;
   }
 
-  const allSessionIds = getAllSessions().map((item) => item.session.id);
-  terminalManager.prune(allSessionIds);
+  const allSessions = getAllSessions().map((item) => item.session);
+  const termIds = allSessions.filter((s) => s.mode !== "chat").map((s) => s.id);
+  const chatIds = allSessions.filter((s) => s.mode === "chat").map((s) => s.id);
+  terminalManager.prune(termIds);
+  chatManager.prune(chatIds);
 
   const wtSessions = getActiveWorktreeSessions();
   if (!wtSessions.some((s) => s.id === state.activeSessionId)) {
     state.activeSessionId = wtSessions[0] ? wtSessions[0].id : null;
+  }
+
+  const wtItems = getActiveWorktreeItems();
+  if (!wtItems.some((it) => it.id === state.activeItemId)) {
+    state.activeItemId = state.activeSessionId || (wtItems[0] ? wtItems[0].id : null);
   }
 }
 
@@ -871,6 +1543,9 @@ async function refreshFleet({ reloadInspector = false } = {}) {
   renderAll();
   if (reloadInspector) {
     await refreshInspectorData();
+    if (state.inspector.tab === "files") {
+      await loadFileExplorerDir("", { force: true });
+    }
   }
 }
 
@@ -882,6 +1557,94 @@ function scheduleFleetRefresh() {
     state.fleetRefreshTimer = null;
     refreshFleet().catch(() => {});
   }, 150);
+}
+
+async function loadFileExplorerDir(relDir = "", { force = false } = {}) {
+  const ctx = getActiveContext();
+  if (!ctx) {
+    return;
+  }
+  const wtId = ctx.worktree.id;
+  if (state.fileExplorer.worktreeId !== wtId) {
+    state.fileExplorer = createFileExplorerState();
+    state.fileExplorer.worktreeId = wtId;
+  }
+  if (!force && state.fileExplorer.dirEntries.has(relDir)) {
+    return;
+  }
+  if (relDir === "") {
+    state.fileExplorer.rootLoading = true;
+  } else {
+    state.fileExplorer.loadingDirs.add(relDir);
+  }
+  if (state.inspector.tab === "files") {
+    renderInspector();
+  }
+  try {
+    const res = await api.listWorktreeFiles(wtId, { dir: relDir });
+    if (state.activeWorktreeId !== wtId) {
+      return;
+    }
+    state.fileExplorer.dirEntries.set(relDir, res.entries || []);
+    if (relDir === "") {
+      state.fileExplorer.rootLoaded = true;
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    if (relDir === "") {
+      state.fileExplorer.rootLoading = false;
+    } else {
+      state.fileExplorer.loadingDirs.delete(relDir);
+    }
+    if (state.inspector.tab === "files") {
+      renderInspector();
+    }
+  }
+}
+
+function handleFileExplorerSearch(query) {
+  state.fileExplorer.searchQuery = query;
+  if (state.fileSearchTimer) {
+    window.clearTimeout(state.fileSearchTimer);
+    state.fileSearchTimer = null;
+  }
+  const trimmed = query.trim();
+  if (!trimmed) {
+    state.fileExplorer.searchResults = [];
+    state.fileExplorer.searchLoading = false;
+    renderInspector();
+    return;
+  }
+  state.fileExplorer.searchLoading = true;
+  renderInspector();
+  const ctx = getActiveContext();
+  if (!ctx) {
+    return;
+  }
+  const wtId = ctx.worktree.id;
+  const seq = ++state.fileSearchSeq;
+  state.fileSearchTimer = window.setTimeout(async () => {
+    state.fileSearchTimer = null;
+    try {
+      const res = await api.listWorktreeFiles(wtId, { q: trimmed });
+      if (seq !== state.fileSearchSeq || state.activeWorktreeId !== wtId) {
+        return;
+      }
+      state.fileExplorer.searchResults = res.entries || [];
+    } catch {
+      if (seq === state.fileSearchSeq) {
+        state.fileExplorer.searchResults = [];
+      }
+    } finally {
+      if (seq === state.fileSearchSeq) {
+        state.fileExplorer.searchLoading = false;
+        if (state.inspector.tab === "files") {
+          renderInspector();
+        }
+      }
+    }
+  }, 120);
 }
 
 async function refreshInspectorData() {
@@ -927,31 +1690,44 @@ async function refreshInspectorData() {
 
 async function selectWorktree(worktreeId, preferredSessionId = null) {
   const changed = state.activeWorktreeId !== worktreeId;
+  const prevActiveId = changed ? null : state.activeItemId;
   state.activeWorktreeId = worktreeId;
   const sessions = getActiveWorktreeSessions();
 
   if (preferredSessionId && sessions.some((s) => s.id === preferredSessionId)) {
     state.activeSessionId = preferredSessionId;
+    state.activeItemId = preferredSessionId;
   } else if (changed || !sessions.some((s) => s.id === state.activeSessionId)) {
     state.activeSessionId = sessions[0] ? sessions[0].id : null;
+    const items = getActiveWorktreeItems();
+    state.activeItemId = state.activeSessionId || (items[0] ? items[0].id : null);
   }
 
   if (changed) {
     state.inspector.selectedFilePath = null;
     state.inspector.composer = null;
     state.inspector.targetSessionId = state.activeSessionId;
+    state.fileExplorer = createFileExplorerState();
+    state.fileExplorer.worktreeId = worktreeId;
   } else if (preferredSessionId) {
     state.inspector.targetSessionId = state.activeSessionId;
   }
 
+  if (state.activeItemId) {
+    ensureItemVisible(state.activeItemId, { companionId: prevActiveId });
+  }
+
   renderAll();
-  if (state.activeSessionId) {
-    terminalManager.focus(state.activeSessionId);
+  if (state.activeItemId) {
+    focusItem(state.activeItemId);
   }
   await refreshInspectorData();
+  if (state.inspector.tab === "files") {
+    await loadFileExplorerDir("", { force: true });
+  }
 }
 
-async function launchAgent(agentType, { command = "", title = "" } = {}) {
+async function launchAgent(agentType, { mode = "", command = "", title = "" } = {}) {
   const ctx = getActiveContext();
   if (!ctx) {
     showToast("Add or select a repository worktree first.", "error");
@@ -959,11 +1735,14 @@ async function launchAgent(agentType, { command = "", title = "" } = {}) {
     return;
   }
 
+  const prevActiveId = state.activeItemId;
+  const resolvedMode = mode || defaultModeForAgent(agentType);
   const dims = terminalManager.getEstimatedDimensions();
   try {
     const res = await api.createSession({
       worktree_id: ctx.worktree.id,
       agent_type: agentType,
+      mode: resolvedMode,
       command: command || undefined,
       title: title || undefined,
       cols: dims.cols,
@@ -973,15 +1752,98 @@ async function launchAgent(agentType, { command = "", title = "" } = {}) {
     await refreshFleet();
     if (created && created.id) {
       state.activeSessionId = created.id;
+      state.activeItemId = created.id;
       state.inspector.targetSessionId = created.id;
+      ensureItemVisible(created.id, { companionId: prevActiveId });
       renderSidebarRepos();
       renderSessionTabs();
       renderTerminalStage();
       renderInspector();
-      terminalManager.focus(created.id);
+      focusItem(created.id);
     }
   } catch (err) {
     showToast(err.message, "error");
+  }
+}
+
+async function handoffChatToTerminal(sessionId) {
+  try {
+    const res = await api.handoffTerminal(sessionId);
+    const created = res.session;
+    await refreshFleet();
+    if (created && created.id) {
+      state.activeSessionId = created.id;
+      state.activeItemId = created.id;
+      state.inspector.targetSessionId = created.id;
+      ensureItemVisible(created.id, { companionId: sessionId });
+      renderSidebarRepos();
+      renderSessionTabs();
+      renderTerminalStage();
+      focusItem(created.id);
+      showToast("Opened conversation in companion CLI Terminal", "success");
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function openImportCliModal(worktreeId, branchLabel = "") {
+  if (!worktreeId) {
+    return;
+  }
+  state.importWorktreeId = worktreeId;
+  dom.importCliSubtitle.textContent = branchLabel
+    ? `Existing local Claude Code & Codex conversations for ${branchLabel}`
+    : "Existing local Claude Code & Codex conversations for this worktree.";
+  dom.importCliList.innerHTML = `<div class="inspector-empty">Scanning local ~/.claude and ~/.codex history...</div>`;
+  openModal("import-cli-modal");
+
+  try {
+    const res = await api.listNativeSessions(worktreeId);
+    const sessions = res.sessions || [];
+    if (state.importWorktreeId !== worktreeId) {
+      return;
+    }
+    if (sessions.length === 0) {
+      dom.importCliList.innerHTML = `
+        <div class="inspector-empty">
+          No existing local Claude Code or Codex sessions found for this worktree directory.
+        </div>
+      `;
+      return;
+    }
+    dom.importCliList.innerHTML = sessions
+      .map((item) => {
+        const rel = formatRelativeTime(item.updated_at);
+        const msgCount = item.message_count ? `${item.message_count} msgs` : "";
+        return `
+          <div class="import-cli-row" data-testid="native-session-item">
+            <div class="import-cli-info">
+              <div class="import-cli-title-row">
+                ${renderAgentIcon(item.agent_type, 13)}
+                <strong class="import-cli-title">${escapeHtml(item.title || item.provider_session_id)}</strong>
+              </div>
+              <div class="import-cli-meta">
+                <span class="mono">${escapeHtml(item.agent_type)}</span>
+                ${msgCount ? `<span>${escapeHtml(msgCount)}</span>` : ""}
+                ${rel ? `<span>${escapeHtml(rel)}</span>` : ""}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              data-action="import-native-session"
+              data-agent-type="${escapeHtml(item.agent_type)}"
+              data-provider-session-id="${escapeHtml(item.provider_session_id)}"
+              data-title="${escapeHtml(item.title || "")}"
+              data-testid="import-native-session-btn"
+            >Import</button>
+          </div>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    dom.importCliList.innerHTML = `<div class="form-error">${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -989,6 +1851,7 @@ async function closeSession(sessionId) {
   try {
     await api.deleteSession(sessionId, true);
     terminalManager.dispose(sessionId);
+    chatManager.dispose(sessionId);
     await refreshFleet();
   } catch (err) {
     showToast(err.message, "error");
@@ -1008,17 +1871,34 @@ async function sendNotesToAgent({ sessionId, noteIds = null, submit = false }) {
     showToast("Launch or select a target agent session first.", "error");
     return;
   }
+  const targetSession = findSessionById(effectiveSessionId);
   try {
-    await api.sendNotes(ctx.worktree.id, {
+    const res = await api.sendNotes(ctx.worktree.id, {
       session_id: effectiveSessionId,
       note_ids: noteIds,
       submit,
     });
+    const prevActiveId = state.activeItemId;
     state.activeSessionId = effectiveSessionId;
+    state.activeItemId = effectiveSessionId;
+    ensureItemVisible(effectiveSessionId, { companionId: prevActiveId });
     renderSidebarRepos();
     renderSessionTabs();
     renderTerminalStage();
     await refreshInspectorData();
+
+    if (targetSession && targetSession.mode === "chat") {
+      chatManager.ensure(targetSession);
+      if (!submit && res.sent_text) {
+        chatManager.insertText(effectiveSessionId, res.sent_text, { focus: true, newline: true });
+        showToast("Inserted review notes into Chat composer — review and press Enter.", "success");
+      } else {
+        chatManager.focus(effectiveSessionId);
+        showToast("Sent review notes to Native Chat session.", "success");
+      }
+      return;
+    }
+
     terminalManager.focus(effectiveSessionId);
     showToast(
       submit
@@ -1082,6 +1962,8 @@ function connectEventsSocket() {
 
     if (msg.type === "session_status" && msg.session_id) {
       applySessionStatus(msg.session_id, msg.status, msg.exit_code ?? null);
+    } else if (msg.type === "session_updated" && msg.session) {
+      applySessionUpdated(msg.session);
     } else if (msg.type === "sessions_changed") {
       scheduleFleetRefresh();
     }
@@ -1128,6 +2010,7 @@ function disconnectEventsSocket() {
 function renderEnvModal() {
   const envEntries = Object.entries(state.health.gateway_env || {});
   const agents = state.health.detected_agents || [];
+  const caps = state.health.cli_capabilities || {};
 
   const envRows =
     envEntries.length > 0
@@ -1145,20 +2028,26 @@ function renderEnvModal() {
       : `<tr><td colspan="2" class="muted">No gateway environment variables reported.</td></tr>`;
 
   const agentRows = agents
-    .map(
-      (a) => `
+    .map((a) => {
+      const cap = caps[a.id];
+      const capLabel = cap
+        ? [cap.version, cap.stream_json ? "stream-json" : "", cap.app_server ? "app-server" : ""]
+            .filter(Boolean)
+            .join(" · ")
+        : "";
+      return `
       <tr>
         <td>${escapeHtml(a.label || a.id)}</td>
-        <td>${escapeHtml(a.command || "")}</td>
+        <td>${escapeHtml(capLabel || a.command || "")}</td>
         <td class="${a.available ? "env-val-set" : "env-val-empty"}">${a.available ? escapeHtml(a.path || "available") : "not found"}</td>
       </tr>
-    `
-    )
+    `;
+    })
     .join("");
 
   dom.envModalContent.innerHTML = `
     <p class="field-hint">
-      Native agent PTYs inherit your shell environment directly (including corporate LLM gateways and proxies). Secret tokens are redacted below.
+      Native Chat adapters and companion PTYs inherit your shell environment directly (including corporate LLM gateways and proxies). Secret tokens are redacted below.
     </p>
     <table class="env-table" data-testid="env-table">
       <thead>
@@ -1173,7 +2062,7 @@ function renderEnvModal() {
       <thead>
         <tr>
           <th>Agent CLI</th>
-          <th>Command</th>
+          <th>Protocol / Command</th>
           <th>Resolved Path</th>
         </tr>
       </thead>
@@ -1191,6 +2080,9 @@ async function bootstrapApp() {
     renderAll();
     connectEventsSocket();
     await refreshInspectorData();
+    if (state.inspector.tab === "files") {
+      await loadFileExplorerDir("", { force: true });
+    }
   } catch (err) {
     if (err.status !== 401) {
       showToast(err.message, "error");
@@ -1289,7 +2181,7 @@ function bindGlobalEvents() {
       if (res.worktree && res.worktree.id) {
         await selectWorktree(res.worktree.id);
         if (selectedAgent) {
-          await launchAgent(selectedAgent);
+          await launchAgent(selectedAgent, { mode: defaultModeForAgent(selectedAgent) });
         }
       }
       showToast(`Created worktree ${branch}`, "success");
@@ -1317,13 +2209,58 @@ function bindGlobalEvents() {
       return;
     }
     closeModal("custom-cmd-modal");
-    await launchAgent("custom", { command, title: title || command.split(/\s+/)[0] });
+    await launchAgent("custom", {
+      mode: "terminal",
+      command,
+      title: title || command.split(/\s+/)[0],
+    });
+  });
+
+  dom.rawCliToggle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    state.rawCliMenuOpen = !state.rawCliMenuOpen;
+    dom.rawCliMenu.classList.toggle("hidden", !state.rawCliMenuOpen);
+  });
+
+  dom.rawCliMenu.addEventListener("click", (event) => {
+    const item = event.target.closest("[data-raw-agent]");
+    if (!item) {
+      return;
+    }
+    closeRawCliMenu();
+    launchAgent(item.dataset.rawAgent, { mode: "terminal" });
   });
 
   dom.agentLauncher.addEventListener("click", (event) => {
     const btn = event.target.closest("[data-agent]");
     if (btn) {
-      launchAgent(btn.dataset.agent);
+      closeRawCliMenu();
+      launchAgent(btn.dataset.agent, { mode: btn.dataset.mode || defaultModeForAgent(btn.dataset.agent) });
+    }
+  });
+
+  dom.importCliList.addEventListener("click", async (event) => {
+    const btn = event.target.closest('[data-action="import-native-session"]');
+    if (!btn || !state.importWorktreeId) {
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const res = await api.importNativeSession(state.importWorktreeId, {
+        agent_type: btn.dataset.agentType,
+        provider_session_id: btn.dataset.providerSessionId,
+        title: btn.dataset.title || undefined,
+      });
+      closeModal("import-cli-modal");
+      const wtId = state.importWorktreeId;
+      await refreshFleet();
+      if (res.session && res.session.id) {
+        await selectWorktree(wtId, res.session.id);
+        showToast(`Imported "${res.session.title || res.session.agent_type}"`, "success");
+      }
+    } catch (err) {
+      btn.disabled = false;
+      showToast(err.message, "error");
     }
   });
 
@@ -1333,6 +2270,14 @@ function bindGlobalEvents() {
       return;
     }
     state.layoutMode = btn.dataset.layout;
+    if (state.activeItemId) {
+      ensureItemVisible(state.activeItemId, {
+        companionId:
+          state.activeSessionId && state.activeSessionId !== state.activeItemId
+            ? state.activeSessionId
+            : null,
+      });
+    }
     renderLayoutButtons();
     renderSessionTabs();
     renderTerminalStage();
@@ -1342,14 +2287,14 @@ function bindGlobalEvents() {
     state.inspectorOpen = !state.inspectorOpen;
     dom.appShell.classList.toggle("inspector-collapsed", !state.inspectorOpen);
     dom.inspectorToggleBtn.classList.toggle("active", state.inspectorOpen);
-    terminalManager.fitVisible(getVisibleSessions().map((s) => s.id));
+    fitVisibleTerminals();
   });
 
   dom.quickSendToggle.addEventListener("click", () => {
     state.quickSendOpen = !state.quickSendOpen;
     dom.quickSendBar.classList.toggle("hidden", !state.quickSendOpen);
     dom.quickSendToggle.classList.toggle("active", state.quickSendOpen);
-    terminalManager.fitVisible(getVisibleSessions().map((s) => s.id));
+    fitVisibleTerminals();
     if (state.quickSendOpen) {
       dom.quickSendInput.focus();
     }
@@ -1365,15 +2310,26 @@ function bindGlobalEvents() {
       return;
     }
     if (!state.activeSessionId) {
-      showToast("No active terminal session selected.", "error");
+      showToast("No active session selected.", "error");
       return;
     }
     const submit = !dom.quickSendSubmitToggle.checked;
+    const activeSession = findSessionById(state.activeSessionId);
     state.quickSendPending = true;
     try {
-      await api.sendSessionInput(state.activeSessionId, text, submit);
-      dom.quickSendInput.value = "";
-      terminalManager.focus(state.activeSessionId);
+      if (activeSession && activeSession.mode === "chat") {
+        chatManager.ensure(activeSession);
+        if (submit) {
+          await chatManager.sendText(activeSession.id, text);
+        } else {
+          chatManager.insertText(activeSession.id, text, { focus: true });
+        }
+        dom.quickSendInput.value = "";
+      } else {
+        await api.sendSessionInput(state.activeSessionId, text, submit);
+        dom.quickSendInput.value = "";
+        terminalManager.focus(state.activeSessionId);
+      }
     } catch (err) {
       showToast(err.message, "error");
     } finally {
@@ -1390,6 +2346,11 @@ function bindGlobalEvents() {
   });
 
   dom.repoList.addEventListener("click", async (event) => {
+    if (event.target.matches('[data-testid="rename-session-input"]')) {
+      event.stopPropagation();
+      return;
+    }
+
     const actionEl = event.target.closest("[data-action]");
     if (!actionEl) {
       return;
@@ -1412,6 +2373,18 @@ function bindGlobalEvents() {
       dom.wtAgentSelect.value = "";
       openModal("worktree-modal");
       dom.wtBranchInput.focus();
+      return;
+    }
+
+    if (action === "open-import-cli") {
+      event.stopPropagation();
+      openImportCliModal(actionEl.dataset.worktreeId, actionEl.dataset.branch || "");
+      return;
+    }
+
+    if (action === "rename-session") {
+      event.stopPropagation();
+      startInlineRename(actionEl.dataset.sessionId, actionEl.dataset.surface || "sidebar");
       return;
     }
 
@@ -1452,30 +2425,67 @@ function bindGlobalEvents() {
     }
   });
 
+  document.addEventListener("dblclick", (event) => {
+    const titleEl = event.target.closest("[data-rename-dblclick]");
+    if (!titleEl) {
+      return;
+    }
+    event.stopPropagation();
+    startInlineRename(titleEl.dataset.renameDblclick, titleEl.dataset.renameSurface || "sidebar");
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.target.matches('[data-testid="rename-session-input"]')) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        commitInlineRename(event.target);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        cancelInlineRename();
+      }
+      return;
+    }
+    if (event.key === "Escape") {
+      closeAllModals();
+    }
+  });
+
+  document.addEventListener(
+    "blur",
+    (event) => {
+      if (event.target && event.target.matches && event.target.matches('[data-testid="rename-session-input"]')) {
+        commitInlineRename(event.target);
+      }
+    },
+    true
+  );
+
   dom.sessionTabs.addEventListener("click", (event) => {
+    if (event.target.matches('[data-testid="rename-session-input"]')) {
+      event.stopPropagation();
+      return;
+    }
     const closeBtn = event.target.closest('[data-action="close-session"]');
     if (closeBtn) {
       event.stopPropagation();
       closeSession(closeBtn.dataset.sessionId);
       return;
     }
+    const closeFileBtn = event.target.closest('[data-action="close-file-tab"]');
+    if (closeFileBtn) {
+      event.stopPropagation();
+      closeFileTab(closeFileBtn.dataset.itemId);
+      return;
+    }
     const addBtn = event.target.closest('[data-action="quick-new-session"]');
     if (addBtn) {
       event.stopPropagation();
-      launchAgent("shell");
+      launchAgent("claude", { mode: "chat" });
       return;
     }
-    const tab = event.target.closest('[data-action="select-session"]');
+    const tab = event.target.closest('[data-action="select-item"]');
     if (tab) {
-      state.activeSessionId = tab.dataset.sessionId;
-      state.inspector.targetSessionId = state.activeSessionId;
-      renderSidebarRepos();
-      renderSessionTabs();
-      renderTerminalStage();
-      if (state.inspector.tab === "notes") {
-        renderInspector();
-      }
-      terminalManager.focus(state.activeSessionId);
+      selectWorkspaceItem(tab.dataset.itemId, { focus: true });
     }
   });
 
@@ -1488,7 +2498,11 @@ function bindGlobalEvents() {
       openModal("add-repo-modal");
       dom.repoPathInput.focus();
     } else if (btn.dataset.action === "launch-agent") {
-      launchAgent(btn.dataset.agent);
+      launchAgent(btn.dataset.agent, {
+        mode: btn.dataset.mode || defaultModeForAgent(btn.dataset.agent),
+      });
+    } else if (btn.dataset.action === "open-import-cli") {
+      openImportCliModal(btn.dataset.worktreeId, btn.dataset.branch || "");
     }
   });
 
@@ -1499,9 +2513,17 @@ function bindGlobalEvents() {
       closeSession(closeBtn.dataset.sessionId);
       return;
     }
+    const closeFileBtn = event.target.closest('[data-action="close-file-tab"]');
+    if (closeFileBtn) {
+      event.stopPropagation();
+      closeFileTab(closeFileBtn.dataset.itemId);
+      return;
+    }
     const launchBtn = event.target.closest('[data-action="launch-agent"]');
     if (launchBtn) {
-      launchAgent(launchBtn.dataset.agent);
+      launchAgent(launchBtn.dataset.agent, {
+        mode: launchBtn.dataset.mode || defaultModeForAgent(launchBtn.dataset.agent),
+      });
     }
   });
 
@@ -1512,9 +2534,54 @@ function bindGlobalEvents() {
     }
     state.inspector.tab = btn.dataset.tab;
     renderInspector();
+    if (state.inspector.tab === "files") {
+      loadFileExplorerDir("");
+    }
   });
 
   bindInspectorEvents(dom.inspectorBody, {
+    async onToggleDir(dirPath) {
+      if (state.fileExplorer.expandedDirs.has(dirPath)) {
+        state.fileExplorer.expandedDirs.delete(dirPath);
+        renderInspector();
+        return;
+      }
+      state.fileExplorer.expandedDirs.add(dirPath);
+      renderInspector();
+      await loadFileExplorerDir(dirPath);
+    },
+    onOpenExplorerFile(relPath) {
+      if (state.activeWorktreeId && relPath) {
+        openFileTab(state.activeWorktreeId, relPath);
+      }
+    },
+    onMentionFile(relPath) {
+      if (state.activeWorktreeId && relPath) {
+        mentionInChat(state.activeWorktreeId, `@${relPath}`);
+      }
+    },
+    onFileSearch(query) {
+      handleFileExplorerSearch(query);
+    },
+    async onRefreshFiles() {
+      const ctx = getActiveContext();
+      if (!ctx) {
+        return;
+      }
+      const prevExpanded = new Set(state.fileExplorer.expandedDirs);
+      const prevQuery = state.fileExplorer.searchQuery;
+      state.fileExplorer = createFileExplorerState();
+      state.fileExplorer.worktreeId = ctx.worktree.id;
+      state.fileExplorer.expandedDirs = prevExpanded;
+      state.fileExplorer.searchQuery = prevQuery;
+      await loadFileExplorerDir("", { force: true });
+      for (const dirPath of prevExpanded) {
+        await loadFileExplorerDir(dirPath, { force: true });
+      }
+      if (prevQuery.trim()) {
+        handleFileExplorerSearch(prevQuery);
+      }
+    },
     async onStageFile(path) {
       const ctx = getActiveContext();
       if (!ctx) {
@@ -1569,6 +2636,9 @@ function bindGlobalEvents() {
     onSwitchTab(tab) {
       state.inspector.tab = tab;
       renderInspector();
+      if (tab === "files") {
+        loadFileExplorerDir("");
+      }
     },
     async onQuickSendNotes(noteIds) {
       await sendNotesToAgent({
@@ -1649,6 +2719,9 @@ function bindGlobalEvents() {
   });
 
   document.addEventListener("click", (event) => {
+    if (state.rawCliMenuOpen && !event.target.closest(".raw-cli-dropdown")) {
+      closeRawCliMenu();
+    }
     const closeBtn = event.target.closest("[data-close-modal]");
     if (closeBtn) {
       closeModal(closeBtn.dataset.closeModal);
@@ -1656,12 +2729,6 @@ function bindGlobalEvents() {
     }
     if (event.target.classList.contains("overlay") && event.target.id !== "auth-overlay") {
       closeModal(event.target.id);
-    }
-  });
-
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      closeAllModals();
     }
   });
 }
