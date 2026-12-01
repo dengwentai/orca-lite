@@ -9,6 +9,37 @@ const PERMISSION_OPTIONS = [
   { value: "plan", label: "Plan" },
   { value: "full", label: "Full Access" },
 ];
+const CUSTOM_MODELS_STORAGE_KEY = "orca_web_custom_models";
+
+function loadSavedCustomModels(agentType) {
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_MODELS_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed = JSON.parse(raw);
+    const list = parsed && Array.isArray(parsed[agentType]) ? parsed[agentType] : [];
+    return list.filter((m) => typeof m === "string" && m.trim());
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomModel(agentType, model) {
+  const clean = String(model || "").trim();
+  if (!clean) {
+    return;
+  }
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_MODELS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    const store = parsed && typeof parsed === "object" ? parsed : {};
+    const prev = Array.isArray(store[agentType]) ? store[agentType] : [];
+    const next = [clean, ...prev.filter((m) => m !== clean)].slice(0, 12);
+    store[agentType] = next;
+    window.localStorage.setItem(CUSTOM_MODELS_STORAGE_KEY, JSON.stringify(store));
+  } catch {}
+}
 
 const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
 const STOP_SQUARE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"></rect></svg>`;
@@ -227,7 +258,16 @@ export class ChatPane {
     this.mentionMenuEl = this.hostEl.querySelector('[data-role="mention-menu"]');
     this.composerInput = this.hostEl.querySelector('[data-testid="chat-composer-input"]');
     this.permissionSelect = this.hostEl.querySelector('[data-testid="chat-permission-select"]');
+    this.modelBtnEl = this.hostEl.querySelector('[data-testid="chat-model-btn"]');
     this.modelLabelEl = this.hostEl.querySelector('[data-role="model-label"]');
+    this.modelMenuEl = this.hostEl.querySelector('[data-role="model-menu"]');
+    this.modelMenuOpen = false;
+    this.boundOutsideClick = (event) => {
+      if (this.modelMenuOpen && !this.hostEl.contains(event.target)) {
+        this.closeModelMenu();
+      }
+    };
+    document.addEventListener("mousedown", this.boundOutsideClick);
     this.handoffBtn = this.hostEl.querySelector('[data-testid="handoff-terminal-btn"]');
     this.submitBtn = this.hostEl.querySelector('[data-role="submit-btn"]');
 
@@ -272,7 +312,19 @@ export class ChatPane {
               </label>
             </div>
             <div class="chat-toolbar-right">
-              <span class="chat-model-label" data-role="model-label"></span>
+              <div class="chat-model-picker">
+                <div class="chat-model-menu hidden" data-role="model-menu" data-testid="chat-model-menu"></div>
+                <button
+                  type="button"
+                  class="chat-model-btn"
+                  data-action="toggle-model-menu"
+                  data-testid="chat-model-btn"
+                  title="Switch model"
+                >
+                  <span class="chat-model-label" data-role="model-label">Default</span>
+                  <span class="chat-model-caret" aria-hidden="true">▾</span>
+                </button>
+              </div>
               <button
                 type="button"
                 class="chat-handoff-btn"
@@ -341,9 +393,19 @@ export class ChatPane {
     }
     if (this.modelLabelEl) {
       const shortModel = compactModelLabel(this.session.model);
-      this.modelLabelEl.textContent = shortModel;
-      this.modelLabelEl.classList.toggle("hidden", !shortModel);
-      this.modelLabelEl.title = this.session.model || "";
+      this.modelLabelEl.textContent = shortModel || "Default";
+    }
+    if (this.modelBtnEl) {
+      const isRunning = this.session.status === "running";
+      this.modelBtnEl.disabled = isRunning;
+      this.modelBtnEl.title = isRunning
+        ? "Wait for current turn to finish or Stop to switch model"
+        : this.session.model
+          ? `Model: ${this.session.model} (click to switch)`
+          : "Using CLI default model (click to switch)";
+      if (isRunning && this.modelMenuOpen) {
+        this.closeModelMenu();
+      }
     }
     if (this.submitBtn) {
       const isRunning = this.session.status === "running";
@@ -594,6 +656,41 @@ export class ChatPane {
         return;
       }
 
+      const modelToggle = event.target.closest('[data-action="toggle-model-menu"]');
+      if (modelToggle) {
+        event.stopPropagation();
+        if (this.modelMenuOpen) {
+          this.closeModelMenu();
+        } else {
+          this.openModelMenu();
+        }
+        return;
+      }
+
+      const pickModelBtn = event.target.closest('[data-action="pick-model"]');
+      if (pickModelBtn) {
+        event.stopPropagation();
+        const chosen = pickModelBtn.dataset.model ?? "";
+        await this.selectModel(chosen);
+        return;
+      }
+
+      const applyCustomModelBtn = event.target.closest('[data-action="apply-custom-model"]');
+      if (applyCustomModelBtn) {
+        event.stopPropagation();
+        const customInput = this.modelMenuEl.querySelector('[data-testid="chat-model-custom-input"]');
+        const chosen = customInput ? customInput.value.trim() : "";
+        if (chosen) {
+          saveCustomModel(this.session.agent_type, chosen);
+          await this.selectModel(chosen);
+        }
+        return;
+      }
+
+      if (this.modelMenuOpen && !event.target.closest(".chat-model-picker")) {
+        this.closeModelMenu();
+      }
+
       const handoff = event.target.closest('[data-action="handoff-terminal"]');
       if (handoff) {
         if (this.callbacks.onHandoffTerminal) {
@@ -616,6 +713,22 @@ export class ChatPane {
         this.composerInput.value = "";
         this.autoResizeInput();
         await this.sendText(value);
+      }
+    });
+
+    this.modelMenuEl.addEventListener("keydown", async (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this.closeModelMenu();
+        return;
+      }
+      if (event.key === "Enter" && event.target.matches('[data-testid="chat-model-custom-input"]')) {
+        event.preventDefault();
+        const chosen = event.target.value.trim();
+        if (chosen) {
+          saveCustomModel(this.session.agent_type, chosen);
+          await this.selectModel(chosen);
+        }
       }
     });
 
@@ -1269,9 +1382,110 @@ export class ChatPane {
     }
   }
 
+  getModelChoices() {
+    const agentType = this.session.agent_type;
+    const serverModels =
+      this.callbacks.getAvailableModels ? this.callbacks.getAvailableModels(agentType) || [] : [];
+    const savedCustom = loadSavedCustomModels(agentType);
+    const seen = new Set();
+    const merged = [];
+    const pushUnique = (val) => {
+      const clean = String(val || "").trim();
+      if (!clean || seen.has(clean)) {
+        return;
+      }
+      seen.add(clean);
+      merged.push(clean);
+    };
+    pushUnique(this.session.model);
+    for (const m of savedCustom) {
+      pushUnique(m);
+    }
+    for (const m of serverModels) {
+      pushUnique(m);
+    }
+    return merged;
+  }
+
+  openModelMenu() {
+    if (!this.modelMenuEl || this.session.status === "running") {
+      return;
+    }
+    this.closeMentionMenu();
+    this.modelMenuOpen = true;
+    const current = String(this.session.model || "").trim();
+    const choices = this.getModelChoices();
+    const itemsHtml = [
+      `<button type="button" class="chat-model-option ${!current ? "active" : ""}" data-action="pick-model" data-model="" data-testid="model-option-default">
+        <span class="chat-model-opt-name">Default (CLI config)</span>
+        <span class="chat-model-opt-check">${!current ? "✓" : ""}</span>
+      </button>`,
+      ...choices.map((modelId) => {
+        const isCurrent = current === modelId;
+        const shortName = compactModelLabel(modelId);
+        const showRaw = shortName && shortName !== modelId;
+        return `<button type="button" class="chat-model-option ${isCurrent ? "active" : ""}" data-action="pick-model" data-model="${escapeHtml(modelId)}" title="${escapeHtml(modelId)}">
+          <span class="chat-model-opt-label">
+            <span class="chat-model-opt-name">${escapeHtml(shortName || modelId)}</span>
+            ${showRaw ? `<span class="chat-model-opt-raw mono">${escapeHtml(modelId)}</span>` : ""}
+          </span>
+          <span class="chat-model-opt-check">${isCurrent ? "✓" : ""}</span>
+        </button>`;
+      }),
+    ].join("");
+    this.modelMenuEl.innerHTML = `
+      <div class="chat-model-menu-header">Model (${escapeHtml(this.session.agent_type)})</div>
+      <div class="chat-model-list">${itemsHtml}</div>
+      <div class="chat-model-custom-row">
+        <input type="text" class="chat-model-custom-input mono" data-testid="chat-model-custom-input" placeholder="Custom model ID..." />
+        <button type="button" class="btn btn-sm" data-action="apply-custom-model" data-testid="chat-model-custom-apply">Use</button>
+      </div>
+    `;
+    this.modelMenuEl.classList.remove("hidden");
+  }
+
+  closeModelMenu() {
+    this.modelMenuOpen = false;
+    if (this.modelMenuEl) {
+      this.modelMenuEl.classList.add("hidden");
+    }
+  }
+
+  async selectModel(nextModel) {
+    const clean = String(nextModel || "").trim();
+    const prevModel = this.session.model || "";
+    this.closeModelMenu();
+    if (clean === prevModel) {
+      return;
+    }
+    this.session.model = clean;
+    this.syncComposerControls();
+    try {
+      const res = await api.updateSession(this.sessionId, { model: clean });
+      if (res.session && this.callbacks.onSessionUpdated) {
+        this.callbacks.onSessionUpdated(res.session);
+      }
+      if (this.callbacks.onToast) {
+        const label = clean ? compactModelLabel(clean) || clean : "CLI default";
+        this.callbacks.onToast(`Model switched to ${label}`, "success");
+      }
+    } catch (err) {
+      this.session.model = prevModel;
+      this.syncComposerControls();
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message, "error");
+      }
+    }
+  }
+
   dispose() {
     this.disposed = true;
     this.closeMentionMenu();
+    this.closeModelMenu();
+    if (this.boundOutsideClick) {
+      document.removeEventListener("mousedown", this.boundOutsideClick);
+      this.boundOutsideClick = null;
+    }
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

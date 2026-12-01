@@ -160,6 +160,10 @@ const terminalManager = new TerminalManager({
 });
 
 const chatManager = new ChatManager({
+  getAvailableModels(agentType) {
+    const catalog = state.health && state.health.available_models;
+    return catalog && Array.isArray(catalog[agentType]) ? catalog[agentType] : [];
+  },
   onStatus(sessionId, status, exitCode) {
     applySessionStatus(sessionId, status, exitCode);
   },

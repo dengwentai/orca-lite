@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from . import __version__, file_service, git_service
 from .chat_manager import (
     ChatManager,
+    discover_available_models,
     discover_native_sessions,
     probe_cli_capabilities,
 )
@@ -615,6 +616,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     "tmux_available": bool(app.pty_manager.use_tmux),
                     "detected_agents": [a.to_dict() for a in detect_agents()],
                     "cli_capabilities": probe_cli_capabilities(),
+                    "available_models": discover_available_models(app.store),
                     "gateway_env": inspect_gateway_env(),
                 },
             )

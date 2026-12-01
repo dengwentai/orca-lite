@@ -1492,6 +1492,54 @@ sys.exit(1)
             self.app.chat_manager.terminate_session(session.record.id)
             self.app.store.delete_session(session.record.id)
 
+    def test_available_models_discovery_and_session_model_switch(self) -> None:
+        claude_dir = Path(self.fake_home) / ".claude"
+        codex_dir = Path(self.fake_home) / ".codex"
+        claude_dir.mkdir(parents=True, exist_ok=True)
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        (claude_dir / "settings.json").write_text(
+            json.dumps({"model": "corp-claude-internal", "env": {"ANTHROPIC_MODEL": "corp-env-sonnet"}}),
+            encoding="utf-8",
+        )
+        (codex_dir / "config.toml").write_text(
+            'model = "corp-codex-v1"\n[profiles.fast]\nmodel = "corp-codex-fast"\n',
+            encoding="utf-8",
+        )
+
+        status, _, health = self.request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        models = health["available_models"]
+        self.assertIn("corp-claude-internal", models["claude"])
+        self.assertIn("corp-env-sonnet", models["claude"])
+        self.assertIn("corp-codex-v1", models["codex"])
+        self.assertIn("corp-codex-fast", models["codex"])
+
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+        try:
+            status, _, patched = self.request(
+                "PATCH",
+                f"/api/sessions/{sid}",
+                body={"model": "corp-custom-gateway-model"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(patched["session"]["model"], "corp-custom-gateway-model")
+
+            status, _, cleared = self.request(
+                "PATCH",
+                f"/api/sessions/{sid}",
+                body={"model": ""},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(cleared["session"]["model"], "")
+        finally:
+            self.request("DELETE", f"/api/sessions/{sid}")
+
 
 if __name__ == "__main__":
     unittest.main()

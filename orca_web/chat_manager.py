@@ -114,6 +114,95 @@ def probe_cli_capabilities(force_refresh: bool = False) -> Dict[str, Any]:
     return json.loads(json.dumps(result))
 
 
+_DEFAULT_MODEL_PRESETS: Dict[str, Tuple[str, ...]] = {
+    AgentType.CLAUDE.value: (
+        "opus",
+        "sonnet",
+        "haiku",
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+    ),
+    AgentType.CODEX.value: (
+        "gpt-5.4",
+        "gpt-5.3-codex",
+        "o3",
+        "o4-mini",
+    ),
+}
+_TOML_MODEL_RE = re.compile(r'^\s*model\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+
+
+def _append_unique_model(target: List[str], seen: Set[str], value: Any) -> None:
+    if not isinstance(value, str):
+        return
+    clean = value.strip()
+    if not clean or clean in seen:
+        return
+    seen.add(clean)
+    target.append(clean)
+
+
+def discover_available_models(store: Optional[Store] = None) -> Dict[str, List[str]]:
+    home = Path.home()
+    claude_models: List[str] = []
+    claude_seen: Set[str] = set()
+    for env_key in (
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ):
+        _append_unique_model(claude_models, claude_seen, os.environ.get(env_key, ""))
+
+    claude_settings = home / ".claude" / "settings.json"
+    if claude_settings.is_file():
+        try:
+            data = json.loads(claude_settings.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _append_unique_model(claude_models, claude_seen, data.get("model"))
+                env_obj = data.get("env")
+                if isinstance(env_obj, dict):
+                    for k, v in env_obj.items():
+                        if isinstance(k, str) and "MODEL" in k.upper():
+                            _append_unique_model(claude_models, claude_seen, v)
+        except (OSError, ValueError):
+            pass
+
+    codex_models: List[str] = []
+    codex_seen: Set[str] = set()
+    for env_key in ("OPENAI_MODEL", "CODEX_MODEL"):
+        _append_unique_model(codex_models, codex_seen, os.environ.get(env_key, ""))
+
+    codex_config = home / ".codex" / "config.toml"
+    if codex_config.is_file():
+        try:
+            text = codex_config.read_text(encoding="utf-8", errors="replace")
+            for match in _TOML_MODEL_RE.finditer(text):
+                _append_unique_model(codex_models, codex_seen, match.group(1))
+        except OSError:
+            pass
+
+    if store is not None:
+        try:
+            for rec in store.list_sessions():
+                if rec.agent_type == AgentType.CLAUDE.value:
+                    _append_unique_model(claude_models, claude_seen, rec.model)
+                elif rec.agent_type == AgentType.CODEX.value:
+                    _append_unique_model(codex_models, codex_seen, rec.model)
+        except Exception:
+            pass
+
+    for preset in _DEFAULT_MODEL_PRESETS[AgentType.CLAUDE.value]:
+        _append_unique_model(claude_models, claude_seen, preset)
+    for preset in _DEFAULT_MODEL_PRESETS[AgentType.CODEX.value]:
+        _append_unique_model(codex_models, codex_seen, preset)
+
+    return {
+        AgentType.CLAUDE.value: claude_models,
+        AgentType.CODEX.value: codex_models,
+    }
+
+
 def derive_session_title(text: str) -> str:
     raw = text.strip()
     if not raw:
