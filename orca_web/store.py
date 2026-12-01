@@ -11,8 +11,6 @@ import uuid
 
 from .models import (
     ChatMessage,
-    DiffNote,
-    NoteStatus,
     PermissionMode,
     Repo,
     SessionMode,
@@ -73,17 +71,6 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session_seq
     ON chat_messages(session_id, seq);
-
-CREATE TABLE IF NOT EXISTS diff_notes (
-    id TEXT PRIMARY KEY,
-    worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
-    file_path TEXT NOT NULL,
-    line_number INTEGER NOT NULL,
-    side TEXT NOT NULL,
-    body TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'open',
-    created_at TEXT NOT NULL
-);
 """
 
 _SESSION_V2_COLUMNS = (
@@ -184,19 +171,6 @@ def _row_to_chat_message(row: sqlite3.Row) -> ChatMessage:
     )
 
 
-def _row_to_note(row: sqlite3.Row) -> DiffNote:
-    return DiffNote(
-        id=row["id"],
-        worktree_id=row["worktree_id"],
-        file_path=row["file_path"],
-        line_number=int(row["line_number"]),
-        side=row["side"],
-        body=row["body"],
-        status=row["status"],
-        created_at=row["created_at"],
-    )
-
-
 def _harden_db_permissions(resolved: Path) -> None:
     parent = resolved.parent
     protected_parents = {
@@ -252,6 +226,7 @@ class Store:
         self._conn.execute(
             "UPDATE sessions SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL"
         )
+        self._conn.execute("DROP TABLE IF EXISTS diff_notes")
 
     def close(self) -> None:
         with self._lock:
@@ -605,71 +580,3 @@ class Store:
                     (now, session_id),
                 )
             return cur.rowcount
-
-    def list_notes(self, worktree_id: str) -> List[DiffNote]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM diff_notes WHERE worktree_id = ? ORDER BY created_at ASC",
-                (worktree_id,),
-            ).fetchall()
-            return [_row_to_note(r) for r in rows]
-
-    def get_note(self, note_id: str) -> Optional[DiffNote]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM diff_notes WHERE id = ?", (note_id,)
-            ).fetchone()
-            return _row_to_note(row) if row is not None else None
-
-    def create_note(
-        self, worktree_id: str, file_path: str, line_number: int, side: str, body: str
-    ) -> DiffNote:
-        note = DiffNote(
-            id=_new_id(),
-            worktree_id=worktree_id,
-            file_path=file_path,
-            line_number=line_number,
-            side=side,
-            body=body,
-            status=NoteStatus.OPEN.value,
-            created_at=utc_now_iso(),
-        )
-        with self._lock:
-            with self._conn:
-                self._conn.execute(
-                    "INSERT INTO diff_notes (id, worktree_id, file_path, line_number, side, body, status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        note.id,
-                        note.worktree_id,
-                        note.file_path,
-                        note.line_number,
-                        note.side,
-                        note.body,
-                        note.status,
-                        note.created_at,
-                    ),
-                )
-        return note
-
-    def delete_note(self, note_id: str) -> bool:
-        with self._lock:
-            with self._conn:
-                cur = self._conn.execute("DELETE FROM diff_notes WHERE id = ?", (note_id,))
-            return cur.rowcount > 0
-
-    def mark_notes_sent(self, note_ids: List[str]) -> List[DiffNote]:
-        if not note_ids:
-            return []
-        placeholders = ",".join("?" for _ in note_ids)
-        with self._lock:
-            with self._conn:
-                self._conn.execute(
-                    f"UPDATE diff_notes SET status = ? WHERE id IN ({placeholders})",
-                    [NoteStatus.SENT.value, *note_ids],
-                )
-                rows = self._conn.execute(
-                    f"SELECT * FROM diff_notes WHERE id IN ({placeholders}) ORDER BY created_at ASC",
-                    note_ids,
-                ).fetchall()
-            return [_row_to_note(r) for r in rows]

@@ -54,11 +54,7 @@ const state = {
     selectedFilePath: null,
     gitStatus: null,
     diffFiles: [],
-    notes: [],
     loading: false,
-    composer: null,
-    targetSessionId: null,
-    autoSubmit: false,
   },
   fileExplorer: createFileExplorerState(),
   fileSearchTimer: null,
@@ -112,7 +108,6 @@ const dom = {
   quickSendSubmitToggle: document.getElementById("quick-send-submit-toggle"),
   inspectorPanel: document.getElementById("inspector-panel"),
   inspectorBody: document.getElementById("inspector-body"),
-  notesCountBadge: document.getElementById("notes-count-badge"),
   commitBar: document.getElementById("commit-bar"),
   commitMessageInput: document.getElementById("commit-message-input"),
   addRepoModal: document.getElementById("add-repo-modal"),
@@ -1250,7 +1245,6 @@ function selectWorkspaceItem(itemId, { focus = true } = {}) {
   state.activeItemId = item.id;
   if (item.kind !== "file") {
     state.activeSessionId = item.id;
-    state.inspector.targetSessionId = item.id;
   }
   ensureItemVisible(item.id, {
     companionId: item.kind === "file" ? state.activeSessionId : prevActiveId,
@@ -1258,7 +1252,7 @@ function selectWorkspaceItem(itemId, { focus = true } = {}) {
   renderSidebarRepos();
   renderSessionTabs();
   renderTerminalStage();
-  if (state.inspector.tab === "notes" || state.inspector.tab === "files") {
+  if (state.inspector.tab === "files") {
     renderInspector();
   }
   if (focus) {
@@ -1432,9 +1426,6 @@ function mentionInChat(worktreeId, mentionText) {
 }
 
 function renderInspector() {
-  const openCount = state.inspector.notes.filter((n) => n.status === "open").length;
-  dom.notesCountBadge.textContent = String(openCount);
-
   for (const btn of dom.inspectorPanel.querySelectorAll(".tab-btn")) {
     btn.classList.toggle("active", btn.dataset.tab === state.inspector.tab);
   }
@@ -1445,7 +1436,6 @@ function renderInspector() {
     inspectorState: state.inspector,
     fileExplorerState: state.fileExplorer,
     activeFilePath: getActiveFilePath(),
-    worktreeSessions: getActiveWorktreeSessions(),
   });
 }
 
@@ -1483,9 +1473,6 @@ function applySessionStatus(sessionId, status, exitCode) {
   renderSidebarRepos();
   renderSessionTabs();
   updatePaneMetadataInPlace(getVisibleItems());
-  if (state.inspector.tab === "notes") {
-    renderInspector();
-  }
 }
 
 function applySessionUpdated(incoming) {
@@ -1511,9 +1498,6 @@ function applySessionUpdated(incoming) {
   renderSidebarRepos();
   renderSessionTabs();
   updatePaneMetadataInPlace(getVisibleItems());
-  if (state.inspector.tab === "notes") {
-    renderInspector();
-  }
 }
 
 function reconcileSelection() {
@@ -1680,7 +1664,6 @@ async function refreshInspectorData() {
   if (!ctx) {
     state.inspector.gitStatus = null;
     state.inspector.diffFiles = [];
-    state.inspector.notes = [];
     renderInspector();
     return;
   }
@@ -1690,13 +1673,12 @@ async function refreshInspectorData() {
   renderInspector();
 
   try {
-    const [gitStatus, diffRes, notesRes] = await Promise.all([
+    const [gitStatus, diffRes] = await Promise.all([
       api.getGitStatus(wtId),
       api.getGitDiff(wtId, {
         path: state.inspector.selectedFilePath || "",
         staged: state.inspector.diffMode === "staged",
       }),
-      api.listNotes(wtId),
     ]);
 
     if (state.activeWorktreeId !== wtId) {
@@ -1705,7 +1687,6 @@ async function refreshInspectorData() {
 
     state.inspector.gitStatus = gitStatus;
     state.inspector.diffFiles = diffRes.files || [];
-    state.inspector.notes = notesRes.notes || [];
     ctx.worktree.dirty_count = (gitStatus.files || []).length;
   } catch (err) {
     showToast(err.message, "error");
@@ -1733,12 +1714,8 @@ async function selectWorktree(worktreeId, preferredSessionId = null) {
 
   if (changed) {
     state.inspector.selectedFilePath = null;
-    state.inspector.composer = null;
-    state.inspector.targetSessionId = state.activeSessionId;
     state.fileExplorer = createFileExplorerState();
     state.fileExplorer.worktreeId = worktreeId;
-  } else if (preferredSessionId) {
-    state.inspector.targetSessionId = state.activeSessionId;
   }
 
   if (state.activeItemId) {
@@ -1781,7 +1758,6 @@ async function launchAgent(agentType, { mode = "", command = "", title = "" } = 
     if (created && created.id) {
       state.activeSessionId = created.id;
       state.activeItemId = created.id;
-      state.inspector.targetSessionId = created.id;
       ensureItemVisible(created.id, { companionId: prevActiveId });
       renderSidebarRepos();
       renderSessionTabs();
@@ -1860,59 +1836,6 @@ async function closeSession(sessionId) {
     terminalManager.dispose(sessionId);
     chatManager.dispose(sessionId);
     await refreshFleet();
-  } catch (err) {
-    showToast(err.message, "error");
-  }
-}
-
-async function sendNotesToAgent({ sessionId, noteIds = null, submit = false }) {
-  const ctx = getActiveContext();
-  const sessions = getActiveWorktreeSessions();
-  const effectiveSessionId =
-    sessionId ||
-    state.inspector.targetSessionId ||
-    state.activeSessionId ||
-    (sessions[0] ? sessions[0].id : "");
-
-  if (!ctx || !effectiveSessionId) {
-    showToast("Launch or select a target agent session first.", "error");
-    return;
-  }
-  const targetSession = findSessionById(effectiveSessionId);
-  try {
-    const res = await api.sendNotes(ctx.worktree.id, {
-      session_id: effectiveSessionId,
-      note_ids: noteIds,
-      submit,
-    });
-    const prevActiveId = state.activeItemId;
-    state.activeSessionId = effectiveSessionId;
-    state.activeItemId = effectiveSessionId;
-    ensureItemVisible(effectiveSessionId, { companionId: prevActiveId });
-    renderSidebarRepos();
-    renderSessionTabs();
-    renderTerminalStage();
-    await refreshInspectorData();
-
-    if (targetSession && targetSession.mode === "chat") {
-      chatManager.ensure(targetSession);
-      if (!submit && res.sent_text) {
-        chatManager.insertText(effectiveSessionId, res.sent_text, { focus: true, newline: true });
-        showToast("Inserted review notes into Chat composer — review and press Enter.", "success");
-      } else {
-        chatManager.focus(effectiveSessionId);
-        showToast("Sent review notes to Native Chat session.", "success");
-      }
-      return;
-    }
-
-    terminalManager.focus(effectiveSessionId);
-    showToast(
-      submit
-        ? "Sent review notes and pressed Enter in agent terminal."
-        : "Pasted review notes into agent CLI input — inspect and press Enter.",
-      "success"
-    );
   } catch (err) {
     showToast(err.message, "error");
   }
@@ -2613,76 +2536,14 @@ function bindGlobalEvents() {
     async onSelectFile(path) {
       state.inspector.selectedFilePath =
         state.inspector.selectedFilePath === path ? null : path;
-      state.inspector.composer = null;
       await refreshInspectorData();
     },
     async onSetDiffMode(mode) {
       state.inspector.diffMode = mode;
-      state.inspector.composer = null;
       await refreshInspectorData();
     },
     async onRefreshGit() {
       await refreshInspectorData();
-    },
-    onSwitchTab(tab) {
-      state.inspector.tab = tab;
-      renderInspector();
-      if (tab === "files") {
-        loadFileExplorerDir("");
-      }
-    },
-    async onQuickSendNotes(noteIds) {
-      await sendNotesToAgent({
-        sessionId: state.inspector.targetSessionId || state.activeSessionId,
-        noteIds,
-        submit: state.inspector.autoSubmit,
-      });
-    },
-    onOpenComposer({ filePath, lineNumber, side }) {
-      state.inspector.composer = { filePath, lineNumber, side, draft: "" };
-      renderInspector();
-    },
-    onCancelComposer() {
-      state.inspector.composer = null;
-      renderInspector();
-    },
-    async onSaveComposer(text) {
-      const ctx = getActiveContext();
-      const composer = state.inspector.composer;
-      const body = text.trim();
-      if (!ctx || !composer || !body) {
-        return;
-      }
-      try {
-        await api.createNote(ctx.worktree.id, {
-          file_path: composer.filePath,
-          line_number: composer.lineNumber,
-          side: composer.side,
-          body,
-        });
-        state.inspector.composer = null;
-        await refreshInspectorData();
-        showToast(`Added note on ${composer.filePath}:${composer.lineNumber}`, "success");
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    },
-    async onDeleteNote(noteId) {
-      try {
-        await api.deleteNote(noteId);
-        await refreshInspectorData();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    },
-    onChangeTargetSession(sessionId) {
-      state.inspector.targetSessionId = sessionId;
-    },
-    onToggleAutoSubmit(checked) {
-      state.inspector.autoSubmit = checked;
-    },
-    async onSendFeedback({ sessionId, submit }) {
-      await sendNotesToAgent({ sessionId, noteIds: null, submit });
     },
   });
 

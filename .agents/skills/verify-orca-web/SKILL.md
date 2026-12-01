@@ -44,7 +44,7 @@ Confirm `auth_required: true`, `ok: true`, `ANTHROPIC_AUTH_TOKEN` is `"***set***
    - Unlock Auth Gate with `verify-token` (`data-testid="auth-token-input"`, `data-testid="auth-submit-btn"`).
    - Add `/tmp/orca-verify-repo`, create worktree `feat/verify`, launch two `Shell` sessions, switch to `Split 2`.
    - Use Direct Input (`Paste into CLI input (no Enter)` unchecked) to run `echo ORCA_OK && echo 'def bye(): return "bye"' >> app.py`; confirm `ORCA_OK` prints without manual Enter.
-   - Open `Changes & Diff` -> `app.py` -> click added line -> save inline note -> switch to `Review Notes` -> keep `Auto-submit` unchecked -> click `Send Feedback to Agent`; confirm multiline text pastes into zsh without executing line 1.
+   - Open `Changes & Diff` -> `app.py` -> verify the unified diff renders added lines cleanly, scrolls smoothly, and toggles stage/unstage.
    - Stage & commit; confirm toast appears at top-center (not over `Commit`) and commit appears in `Commits`.
    - Open `Gateway Env` modal and verify secret/proxy credential redaction.
 

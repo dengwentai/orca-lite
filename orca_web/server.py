@@ -22,8 +22,6 @@ from .chat import (
 )
 from .models import (
     AgentType,
-    DiffNote,
-    NoteStatus,
     NotFoundError,
     OrcaError,
     PermissionMode,
@@ -96,13 +94,6 @@ def inspect_gateway_env() -> Dict[str, str]:
     for key in _REDACTED_GATEWAY_VARS:
         result[key] = "***set***" if os.environ.get(key) else ""
     return result
-
-
-def format_notes_block(notes: List[DiffNote]) -> str:
-    lines = ["Review feedback:"]
-    for note in notes:
-        lines.append(f"- {note.file_path}:{note.line_number} ({note.side}): {note.body}")
-    return "\n".join(lines)
 
 
 def _parse_bool(value: Optional[str], default: bool = False) -> bool:
@@ -1131,89 +1122,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 commit_hash = git_service.commit(wt.path, message)
                 self._send_json(HTTPStatus.OK, {"ok": True, "commit_hash": commit_hash})
                 return
-
-        if len(parts) == 4 and parts[:2] == ["api", "worktrees"] and parts[3] == "notes":
-            wt_id = parts[2]
-            wt = app.store.get_worktree(wt_id)
-            if wt is None:
-                raise NotFoundError(f"Worktree not found: {wt_id}")
-            if method == "GET":
-                notes = [n.to_dict() for n in app.store.list_notes(wt.id)]
-                self._send_json(HTTPStatus.OK, {"notes": notes})
-                return
-            if method == "POST":
-                body = self._read_json_body()
-                file_path = body.get("file_path")
-                line_number = body.get("line_number")
-                side = "new" if body.get("side") is None else body.get("side")
-                note_body = body.get("body")
-                if not isinstance(file_path, str) or not file_path.strip():
-                    raise ValidationError("file_path is required")
-                clean_path = git_service.validate_worktree_path(wt.path, file_path)
-                if not isinstance(line_number, int) or isinstance(line_number, bool) or line_number < 1:
-                    raise ValidationError("line_number must be a positive integer")
-                if side not in ("new", "old"):
-                    raise ValidationError("side must be 'new' or 'old'")
-                if not isinstance(note_body, str) or not note_body.strip():
-                    raise ValidationError("body is required")
-                note = app.store.create_note(wt.id, clean_path, line_number, side, note_body.strip())
-                self._send_json(HTTPStatus.CREATED, {"note": note.to_dict()})
-                return
-
-        if (
-            len(parts) == 5
-            and parts[:2] == ["api", "worktrees"]
-            and parts[3] == "notes"
-            and parts[4] == "send"
-            and method == "POST"
-        ):
-            wt_id = parts[2]
-            wt = app.store.get_worktree(wt_id)
-            if wt is None:
-                raise NotFoundError(f"Worktree not found: {wt_id}")
-            body = self._read_json_body()
-            session_id = body.get("session_id")
-            if not isinstance(session_id, str) or not session_id.strip():
-                raise ValidationError("session_id is required")
-            note_ids = body.get("note_ids")
-            if note_ids is not None and not isinstance(note_ids, list):
-                raise ValidationError("note_ids must be a list or null")
-            submit = bool(body.get("submit", False))
-
-            open_notes = [
-                n for n in app.store.list_notes(wt.id) if n.status == NoteStatus.OPEN.value
-            ]
-            if note_ids is not None:
-                wanted = {str(nid) for nid in note_ids}
-                selected = [n for n in open_notes if n.id in wanted]
-            else:
-                selected = open_notes
-            if not selected:
-                raise ValidationError("No open notes to send")
-
-            sent_text = format_notes_block(selected)
-            target_rec = app.store.get_session(session_id)
-            if target_rec is not None and target_rec.mode == SessionMode.CHAT.value:
-                if submit:
-                    app.chat_manager.send_message(session_id, sent_text)
-                app.store.mark_notes_sent([n.id for n in selected])
-                self._send_json(HTTPStatus.OK, {"ok": True, "sent_text": sent_text})
-                return
-
-            if app.pty_manager.get(session_id) is None and target_rec is not None:
-                app.pty_manager.reattach_session(target_rec)
-            payload = format_pty_input(sent_text, submit=submit)
-            app.pty_manager.write_input(session_id, payload)
-            app.store.mark_notes_sent([n.id for n in selected])
-            self._send_json(HTTPStatus.OK, {"ok": True, "sent_text": sent_text})
-            return
-
-        if len(parts) == 3 and parts[:2] == ["api", "notes"] and method == "DELETE":
-            note_id = parts[2]
-            if not app.store.delete_note(note_id):
-                raise NotFoundError(f"Note not found: {note_id}")
-            self._send_json(HTTPStatus.OK, {"ok": True})
-            return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 

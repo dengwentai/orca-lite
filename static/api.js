@@ -321,28 +321,4 @@ export const api = {
       body: { message },
     });
   },
-
-  listNotes(worktreeId) {
-    return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/notes`);
-  },
-
-  createNote(worktreeId, { file_path, line_number, side = "new", body }) {
-    return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/notes`, {
-      method: "POST",
-      body: { file_path, line_number, side, body },
-    });
-  },
-
-  deleteNote(noteId) {
-    return request(`/api/notes/${encodeURIComponent(noteId)}`, {
-      method: "DELETE",
-    });
-  },
-
-  sendNotes(worktreeId, { session_id, note_ids = null, submit = false }) {
-    return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/notes/send`, {
-      method: "POST",
-      body: { session_id, note_ids, submit },
-    });
-  },
 };
