@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import threading
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ..models import (
     AgentType,
@@ -25,7 +26,7 @@ from ..models import (
 from ..store import Store
 from ..websocket import WebSocketConnection
 from .claude_adapter import ClaudeStreamAdapter
-from .codex_adapter import CodexAppServerAdapter, CodexExecAdapter
+from .codex_adapter import CodexAppServerAdapter, CodexExecAdapter, fork_codex_thread
 from .common import (
     _AppServerUnavailableError,
     _BaseChatAdapter,
@@ -180,6 +181,11 @@ class ChatSession:
         with self._lock:
             if provider_session_id and provider_session_id != self.record.provider_session_id:
                 fields["provider_session_id"] = provider_session_id
+            if provider_session_id and (
+                self.record.pending_fork_session_id or self.record.pending_fork_resume_at
+            ):
+                fields["pending_fork_session_id"] = ""
+                fields["pending_fork_resume_at"] = ""
             if resolved_model and resolved_model != self.record.resolved_model:
                 fields["resolved_model"] = resolved_model
         if fields:
@@ -502,6 +508,7 @@ class ChatSession:
         with self._lock:
             adapter = self._adapter
             self._adapter = None
+            has_pending_fork = bool(self.record.pending_fork_session_id)
         resume_uuid = None if is_first_user_turn else prev_assistant_uuid
         if adapter is not None:
             if not adapter.rewind(resume_uuid):
@@ -511,8 +518,18 @@ class ChatSession:
             self.set_resume_at_uuid(resume_uuid)
         if is_first_user_turn or not prev_assistant_uuid:
             self.set_resume_at_uuid(None)
+            clear_fields: Dict[str, Any] = {}
             if self.record.provider_session_id:
-                self.update_record_fields(broadcast=False, provider_session_id="")
+                clear_fields["provider_session_id"] = ""
+            if self.record.pending_fork_session_id:
+                clear_fields["pending_fork_session_id"] = ""
+            if self.record.pending_fork_resume_at:
+                clear_fields["pending_fork_resume_at"] = ""
+            if clear_fields:
+                self.update_record_fields(broadcast=False, **clear_fields)
+        elif has_pending_fork:
+            self.set_resume_at_uuid(None)
+            self.update_record_fields(broadcast=False, pending_fork_resume_at=prev_assistant_uuid)
 
     def rewind_to_message(self, message_id: str) -> Dict[str, Any]:
         clean_id = message_id.strip() if isinstance(message_id, str) else ""
@@ -797,6 +814,200 @@ class ChatManager:
     def rewind_session(self, session_id: str, message_id: str) -> Dict[str, Any]:
         session = self.get_or_load(session_id)
         return session.rewind_to_message(message_id)
+
+    def fork_session(
+        self,
+        session_id: str,
+        turn_message_id: Optional[str] = None,
+        title: Optional[str] = None,
+        clone_attachment: Optional[Callable[[str, str, str], Optional[Attachment]]] = None,
+        cleanup_attachments: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        parent = self.get_or_load(session_id)
+        with parent._adapter_lifecycle_lock:
+            with parent._lock:
+                if parent.status == SessionStatus.EXITED:
+                    raise ConflictError("Chat session has been terminated")
+                if parent.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
+                    raise ConflictError("Stop the active turn before forking")
+                parent_rec = parent.record
+                parent_env = dict(parent._env_overrides)
+                use_codex_exec_fallback = parent._use_codex_exec_fallback
+                parent_resume_at_uuid = (parent._resume_at_uuid or "").strip()
+
+            all_msgs = self._store.list_chat_messages(parent_rec.id)
+            clean_turn_msg_id = turn_message_id.strip() if isinstance(turn_message_id, str) else ""
+
+            def _is_steered(msg: ChatMessage) -> bool:
+                meta = msg.metadata or {}
+                return bool(meta.get("steered") or meta.get("is_steered") or meta.get("steer"))
+
+            target_turn_msg: Optional[ChatMessage] = None
+            is_last_turn = True
+            included_msgs = list(all_msgs)
+
+            if clean_turn_msg_id:
+                target_turn_msg = next((m for m in all_msgs if m.id == clean_turn_msg_id), None)
+                if target_turn_msg is None:
+                    raise NotFoundError(f"Message not found: {clean_turn_msg_id}")
+                if target_turn_msg.role != "user" or _is_steered(target_turn_msg):
+                    raise ValidationError("Can only fork after a user turn")
+                next_user_seq: Optional[int] = None
+                for msg in all_msgs:
+                    if msg.seq > target_turn_msg.seq and msg.role == "user" and not _is_steered(msg):
+                        next_user_seq = msg.seq
+                        break
+                if next_user_seq is not None:
+                    is_last_turn = False
+                    included_msgs = [m for m in all_msgs if m.seq < next_user_seq]
+            else:
+                for msg in reversed(all_msgs):
+                    if msg.role == "user" and not _is_steered(msg):
+                        target_turn_msg = msg
+                        break
+
+            source_provider_sid = (
+                parent_rec.provider_session_id or parent_rec.pending_fork_session_id or ""
+            ).strip()
+            new_provider_sid = ""
+            pending_fork_sid = ""
+            pending_fork_resume_at = ""
+
+            if source_provider_sid:
+                if parent_rec.agent_type == AgentType.CODEX.value:
+                    if use_codex_exec_fallback:
+                        raise ValidationError("Codex app-server is required to fork sessions")
+                    last_turn_id: Optional[str] = None
+                    if not is_last_turn:
+                        raw_tid = (
+                            str(target_turn_msg.metadata.get("turn_id") or "").strip()
+                            if target_turn_msg is not None
+                            else ""
+                        )
+                        if not raw_tid:
+                            raise ValidationError(
+                                "Cannot fork Codex from an earlier turn without a turn ID"
+                            )
+                        last_turn_id = raw_tid
+                    new_provider_sid = fork_codex_thread(
+                        cwd=parent_rec.cwd,
+                        source_thread_id=source_provider_sid,
+                        permission_mode=parent_rec.permission_mode,
+                        model=parent_rec.model,
+                        last_turn_id=last_turn_id,
+                        env_overrides=parent_env,
+                    )
+                else:
+                    pending_fork_sid = source_provider_sid
+                    if not is_last_turn:
+                        target_turn_seq = target_turn_msg.seq if target_turn_msg is not None else 0
+                        checkpoint_uuid = ""
+                        for msg in reversed(included_msgs):
+                            if msg.seq < target_turn_seq:
+                                break
+                            if msg.role == "assistant":
+                                raw_uuid = msg.metadata.get("provider_uuid")
+                                if isinstance(raw_uuid, str) and raw_uuid.strip():
+                                    checkpoint_uuid = raw_uuid.strip()
+                                    break
+                        if not checkpoint_uuid:
+                            raise ValidationError(
+                                "Cannot fork Claude from an earlier turn without a provider checkpoint"
+                            )
+                        pending_fork_resume_at = checkpoint_uuid
+                    elif parent_resume_at_uuid:
+                        pending_fork_resume_at = parent_resume_at_uuid
+                    elif parent_rec.pending_fork_resume_at and not parent_rec.provider_session_id:
+                        pending_fork_resume_at = parent_rec.pending_fork_resume_at
+
+            explicit_title = (title or "").strip()
+            if explicit_title:
+                fork_title = explicit_title
+            else:
+                base_title = parent_rec.title.strip() or (
+                    "Claude Chat" if parent_rec.agent_type == AgentType.CLAUDE.value else "Codex Chat"
+                )
+                if base_title.endswith(" (Fork)"):
+                    base_title = base_title[:-7].strip() or base_title
+                fork_title = f"{base_title} (Fork)"
+
+            now = utc_now_iso()
+            new_rec = SessionRecord(
+                id=_new_id(),
+                worktree_id=parent_rec.worktree_id,
+                title=fork_title,
+                agent_type=parent_rec.agent_type,
+                command=parent_rec.command,
+                cwd=parent_rec.cwd,
+                tmux_session=None,
+                env_overrides_json=parent_rec.env_overrides_json,
+                created_at=now,
+                mode=SessionMode.CHAT.value,
+                provider_session_id=new_provider_sid,
+                model=parent_rec.model,
+                reasoning_effort=parent_rec.reasoning_effort,
+                permission_mode=parent_rec.permission_mode,
+                title_source="user" if explicit_title else "auto",
+                updated_at=now,
+                resolved_model=parent_rec.resolved_model,
+                fork_parent_session_id=parent_rec.id,
+                pending_fork_session_id=pending_fork_sid,
+                pending_fork_resume_at=pending_fork_resume_at,
+            )
+
+            created_in_db = False
+            try:
+                self._store.create_session(new_rec)
+                created_in_db = True
+                cloned_att_map: Dict[str, Dict[str, Any]] = {}
+                for msg in included_msgs:
+                    meta = copy.deepcopy(msg.metadata) if isinstance(msg.metadata, dict) else {}
+                    raw_atts = meta.get("attachments")
+                    if isinstance(raw_atts, list) and clone_attachment is not None:
+                        next_atts: List[Dict[str, Any]] = []
+                        for item in raw_atts:
+                            if not isinstance(item, dict):
+                                continue
+                            src_id = str(item.get("id") or "").strip()
+                            if not src_id:
+                                continue
+                            if src_id in cloned_att_map:
+                                next_atts.append(dict(cloned_att_map[src_id]))
+                                continue
+                            cloned = clone_attachment(src_id, new_rec.id, parent_rec.id)
+                            if cloned is not None:
+                                pub = cloned.to_public_dict()
+                                cloned_att_map[src_id] = pub
+                                next_atts.append(dict(pub))
+                        meta["attachments"] = next_atts
+                    self._store.append_chat_message(
+                        session_id=new_rec.id,
+                        role=msg.role,
+                        kind=msg.kind,
+                        content=msg.content,
+                        metadata=meta,
+                        status=msg.status,
+                    )
+                forked_session = ChatSession(
+                    record=new_rec,
+                    store=self._store,
+                    on_status_change=self._on_status_change,
+                    on_session_updated=self._on_session_updated,
+                    env_overrides=parent_env,
+                )
+                with self._lock:
+                    self._sessions[new_rec.id] = forked_session
+                snap = forked_session.snapshot_payload()
+            except Exception:
+                if cleanup_attachments is not None:
+                    cleanup_attachments(new_rec.id)
+                if created_in_db:
+                    self._store.delete_session(new_rec.id)
+                with self._lock:
+                    self._sessions.pop(new_rec.id, None)
+                raise
+
+        return {"session": snap["session"], "messages": snap["messages"]}
 
     def interrupt(self, session_id: str) -> None:
         session = self.get_or_load(session_id)

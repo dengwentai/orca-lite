@@ -272,6 +272,20 @@ export const api = {
     });
   },
 
+  forkChatSession(sessionId, { turn_message_id, title } = {}) {
+    const body = {};
+    if (turn_message_id) {
+      body.turn_message_id = turn_message_id;
+    }
+    if (title) {
+      body.title = title;
+    }
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
+      method: "POST",
+      body,
+    });
+  },
+
   listNativeSessions(worktreeId) {
     return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/native-sessions`);
   },

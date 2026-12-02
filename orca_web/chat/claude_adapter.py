@@ -88,7 +88,12 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             argv.extend(["--model", rec.model])
         if rec.reasoning_effort:
             argv.extend(["--effort", rec.reasoning_effort])
-        if rec.provider_session_id:
+        if rec.pending_fork_session_id:
+            argv.extend(["--resume", rec.pending_fork_session_id, "--fork-session"])
+            effective_resume_at = resume_at_uuid or rec.pending_fork_resume_at
+            if effective_resume_at:
+                argv.extend(["--resume-session-at", effective_resume_at])
+        elif rec.provider_session_id:
             argv.extend(["--resume", rec.provider_session_id])
             if resume_at_uuid:
                 argv.extend(["--resume-session-at", resume_at_uuid])

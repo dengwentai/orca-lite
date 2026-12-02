@@ -56,7 +56,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     permission_mode TEXT NOT NULL DEFAULT 'default',
     title_source TEXT NOT NULL DEFAULT 'default',
     updated_at TEXT NOT NULL DEFAULT '',
-    resolved_model TEXT NOT NULL DEFAULT ''
+    resolved_model TEXT NOT NULL DEFAULT '',
+    fork_parent_session_id TEXT NOT NULL DEFAULT '',
+    pending_fork_session_id TEXT NOT NULL DEFAULT '',
+    pending_fork_resume_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -97,6 +100,9 @@ _SESSION_V2_COLUMNS = (
     ("title_source", "TEXT NOT NULL DEFAULT 'default'"),
     ("updated_at", "TEXT NOT NULL DEFAULT ''"),
     ("resolved_model", "TEXT NOT NULL DEFAULT ''"),
+    ("fork_parent_session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("pending_fork_session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("pending_fork_resume_at", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _UPDATABLE_SESSION_FIELDS = frozenset(
@@ -112,6 +118,9 @@ _UPDATABLE_SESSION_FIELDS = frozenset(
         "updated_at",
         "command",
         "tmux_session",
+        "fork_parent_session_id",
+        "pending_fork_session_id",
+        "pending_fork_resume_at",
     }
 )
 
@@ -162,6 +171,9 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         title_source=row["title_source"] or "default",
         updated_at=row["updated_at"] or created_at,
         resolved_model=row["resolved_model"] or "",
+        fork_parent_session_id=row["fork_parent_session_id"] or "",
+        pending_fork_session_id=row["pending_fork_session_id"] or "",
+        pending_fork_resume_at=row["pending_fork_resume_at"] or "",
     )
 
 
@@ -414,8 +426,9 @@ class Store:
                     "INSERT INTO sessions ("
                     "id, worktree_id, title, agent_type, command, cwd, tmux_session, "
                     "env_overrides_json, created_at, mode, provider_session_id, model, "
-                    "reasoning_effort, permission_mode, title_source, updated_at, resolved_model"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "reasoning_effort, permission_mode, title_source, updated_at, resolved_model, "
+                    "fork_parent_session_id, pending_fork_session_id, pending_fork_resume_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -434,6 +447,9 @@ class Store:
                         record.title_source,
                         updated_at,
                         record.resolved_model,
+                        record.fork_parent_session_id,
+                        record.pending_fork_session_id,
+                        record.pending_fork_resume_at,
                     ),
                 )
             return record

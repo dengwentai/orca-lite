@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from .. import __version__
@@ -23,6 +24,7 @@ from .common import (
     _AppServerRpcError,
     _AppServerUnavailableError,
     _BaseChatAdapter,
+    _build_agent_env,
     _build_tool_metadata,
     _close_proc_pipes,
     _drain_stderr_stream,
@@ -35,6 +37,7 @@ from .common import (
     _summarize_tool_call,
     _wait_or_kill_process,
 )
+from .discovery import _read_matching_json
 
 if TYPE_CHECKING:
     from .session import ChatSession
@@ -785,3 +788,107 @@ class CodexExecAdapter(_BaseChatAdapter):
         if self._worker is not None and threading.current_thread() is not self._worker:
             self._worker.join(timeout=2.0)
         return code
+
+
+def fork_codex_thread(
+    cwd: str,
+    source_thread_id: str,
+    permission_mode: str = PermissionMode.DEFAULT.value,
+    model: str = "",
+    last_turn_id: Optional[str] = None,
+    env_overrides: Optional[Dict[str, str]] = None,
+) -> str:
+    codex_bin = resolve_binary("codex")
+    if not codex_bin:
+        raise ValidationError("Executable not found on PATH: codex")
+    if permission_mode == PermissionMode.FULL.value:
+        approval_policy, sandbox = "never", "danger-full-access"
+    elif permission_mode == PermissionMode.PLAN.value:
+        approval_policy, sandbox = "on-request", "read-only"
+    else:
+        approval_policy, sandbox = "on-request", "workspace-write"
+
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        proc = subprocess.Popen(
+            [codex_bin, "app-server"],
+            cwd=cwd,
+            env=_build_agent_env(env_overrides),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=False,
+            bufsize=0,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
+                "capabilities": {"experimentalApi": True},
+            },
+        }
+        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        deadline = time.monotonic() + 8.0
+        stdout_buf = bytearray()
+        init_resp = _read_matching_json(
+            proc.stdout,
+            deadline,
+            lambda o: o.get("id") == 1,
+            buf=stdout_buf,
+        )
+        if init_resp is None or "result" not in init_resp:
+            raise ValidationError("Codex app-server is required to fork sessions")
+
+        proc.stdin.write(
+            (json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8")
+        )
+        fork_params: Dict[str, Any] = {
+            "threadId": source_thread_id,
+            "cwd": cwd,
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox,
+        }
+        if model:
+            fork_params["model"] = model
+        if last_turn_id:
+            fork_params["lastTurnId"] = last_turn_id
+        proc.stdin.write(
+            (
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "thread/fork", "params": fork_params})
+                + "\n"
+            ).encode("utf-8")
+        )
+        proc.stdin.flush()
+        fork_resp = _read_matching_json(
+            proc.stdout,
+            deadline,
+            lambda o: o.get("id") == 2,
+            buf=stdout_buf,
+        )
+        if fork_resp is None:
+            raise ValidationError("Codex app-server timed out while forking thread")
+        if "error" in fork_resp:
+            err = fork_resp["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise ValidationError(f"Codex fork failed: {msg}")
+        res = fork_resp.get("result")
+        if not isinstance(res, dict):
+            raise ValidationError("Codex fork returned an unexpected response")
+        thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+        new_thread_id = str(thread_obj.get("id") or res.get("threadId") or res.get("id") or "").strip()
+        if not new_thread_id:
+            raise ValidationError("Codex fork did not return a new thread ID")
+        return new_thread_id
+    except ValidationError:
+        raise
+    except OSError as exc:
+        raise ValidationError(f"Failed launching codex app-server for fork: {exc}") from exc
+    finally:
+        if proc is not None:
+            _kill_process_group(proc, timeout=0.5)
+            _close_proc_pipes(proc)

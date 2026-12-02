@@ -2767,7 +2767,8 @@ body.is-resizing-inspector * {
 }
 
 .chat-msg-user:hover .chat-user-actions,
-.chat-msg-user:focus-within .chat-user-actions {
+.chat-msg-user:focus-within .chat-user-actions,
+.chat-user-actions.is-armed {
   opacity: 1;
 }
 
@@ -2792,7 +2793,62 @@ body.is-resizing-inspector * {
   color: var(--text);
 }
 
+.chat-rewind-btn.is-armed,
+.chat-rewind-btn.is-armed:hover:not(:disabled) {
+  background: var(--red-bg);
+  border-color: var(--red);
+  color: var(--red);
+  font-weight: 600;
+}
+
 .chat-rewind-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.chat-turn-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-height: 22px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.chat-turn-footer.is-latest {
+  opacity: 0.78;
+}
+
+.chat-turn:hover .chat-turn-footer,
+.chat-turn:focus-within .chat-turn-footer,
+.chat-turn-footer.is-latest:hover {
+  opacity: 1;
+}
+
+.chat-fork-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chat-fork-btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.chat-fork-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
