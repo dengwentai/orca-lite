@@ -6,7 +6,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from .. import __version__
 from ..models import (
@@ -25,17 +25,23 @@ from .common import (
     _AppServerUnavailableError,
     _BaseChatAdapter,
     _COLLAB_ACTION_LABELS,
+    _attach_truncated_output,
+    _build_context_usage,
+    _build_subagent_activity_card_meta,
     _build_tool_metadata,
     _close_proc_pipes,
     _compact_single_line,
     _drain_stderr_stream,
     _extract_reasoning_headline,
     _extract_text_blocks,
+    _finalize_pipe_process,
     _iter_json_stream,
     _kill_process_group,
+    _match_question_answers,
     _new_id,
     _normalize_questions,
     _normalize_todos,
+    _patch_subagent_card_meta,
     _run_codex_app_server_rpc,
     _spawn_pipe_process,
     _stop_pipe_process,
@@ -43,6 +49,7 @@ from .common import (
     _summarize_tool_call,
     _truncate_tool_output,
     _wait_or_kill_process,
+    _write_json_line,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +61,14 @@ _DECISION_MAP = {
     "deny": "decline",
     "cancel": "cancel",
 }
+
+
+def _codex_permission_policy(mode: str) -> Tuple[str, str]:
+    if mode == PermissionMode.FULL.value:
+        return "never", "danger-full-access"
+    if mode == PermissionMode.PLAN.value:
+        return "on-request", "read-only"
+    return "on-request", "workspace-write"
 
 
 class CodexAppServerAdapter(_BaseChatAdapter):
@@ -75,6 +90,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self._turn_id: Optional[str] = None
         self._active_user_msg_id: Optional[str] = None
         self._item_msgs: Dict[str, Dict[str, Any]] = {}
+        self._child_item_keys: Set[str] = set()
         self._subagent_thread_to_call_id: Dict[str, str] = {}
         self._subagent_call_msg_ids: Dict[str, str] = {}
         self._approval_rpc_ids: Dict[str, Dict[str, Any]] = {}
@@ -94,24 +110,17 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         )
 
     def _permission_policy(self) -> Tuple[str, str]:
-        mode = self._session.record.permission_mode
-        if mode == PermissionMode.FULL.value:
-            return "never", "danger-full-access"
-        if mode == PermissionMode.PLAN.value:
-            return "on-request", "read-only"
-        return "on-request", "workspace-write"
+        return _codex_permission_policy(self._session.record.permission_mode)
 
     def _write_json(self, obj: Dict[str, Any]) -> None:
-        raw = json.dumps(obj, separators=(",", ":")) + "\n"
-        with self._write_lock:
-            proc = self._proc
-            if proc is None or proc.stdin is None or proc.poll() is not None:
-                raise _AppServerUnavailableError("codex app-server is not running")
-            try:
-                proc.stdin.write(raw)
-                proc.stdin.flush()
-            except OSError as exc:
-                raise _AppServerUnavailableError(f"Failed writing to codex app-server: {exc}") from exc
+        _write_json_line(
+            self._write_lock,
+            self._proc,
+            obj,
+            _AppServerUnavailableError,
+            "codex app-server is not running",
+            "Failed writing to codex app-server",
+        )
 
     def _rpc_call(self, method: str, params: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
         ev = threading.Event()
@@ -295,6 +304,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self._rpc_call("thread/revert", {"threadId": thread_id, "beforeTurnId": anchor}, timeout=10.0)
         with self._state_lock:
             self._item_msgs.clear()
+            self._child_item_keys.clear()
             self._subagent_thread_to_call_id.clear()
             self._subagent_call_msg_ids.clear()
             self._turn_id = None
@@ -319,41 +329,17 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 result_obj: Dict[str, Any] = {"answers": {}}
             else:
                 questions = entry.get("questions") if isinstance(entry.get("questions"), list) else []
-                raw_answers = answers if isinstance(answers, dict) else {}
-                formatted: Dict[str, Dict[str, List[str]]] = {}
-                for q in questions:
-                    if not isinstance(q, dict):
-                        continue
-                    qid = str(q.get("id") or "")
-                    qtext = str(q.get("question") or "")
-                    val: Any = None
-                    if qid and qid in raw_answers:
-                        val = raw_answers[qid]
-                    elif qtext and qtext in raw_answers:
-                        val = raw_answers[qtext]
-                    if val is not None and qid:
-                        if isinstance(val, list):
-                            vals = [str(x) for x in val if x is not None and str(x)]
-                        else:
-                            s = str(val)
-                            vals = [s] if s else []
-                        formatted[qid] = {"answers": vals}
-                known_keys = {
-                    str(q.get("id") or "") for q in questions if isinstance(q, dict)
-                } | {
-                    str(q.get("question") or "") for q in questions if isinstance(q, dict)
+                matched = _match_question_answers(questions, answers, key_by="id")
+                formatted = {
+                    k: {
+                        "answers": (
+                            [str(x) for x in v if x is not None and str(x)]
+                            if isinstance(v, list)
+                            else ([str(v)] if str(v) else [])
+                        )
+                    }
+                    for k, v in matched.items()
                 }
-                for key, val in raw_answers.items():
-                    if val is None:
-                        continue
-                    key_str = str(key)
-                    if key_str not in formatted and key_str not in known_keys:
-                        if isinstance(val, list):
-                            vals = [str(x) for x in val if x is not None and str(x)]
-                        else:
-                            s = str(val)
-                            vals = [s] if s else []
-                        formatted[key_str] = {"answers": vals}
                 result_obj = {"answers": formatted}
         else:
             mapped = _DECISION_MAP.get(decision, "decline")
@@ -416,6 +402,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         initial_content: str = "",
         metadata: Optional[Dict[str, Any]] = None,
         status: str = "streaming",
+        *,
+        is_child: bool = False,
     ) -> Dict[str, Any]:
         with self._state_lock:
             existing = self._item_msgs.get(item_id)
@@ -427,13 +415,16 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         entry = {"msg_id": msg.id, "kind": kind, "content": initial_content, "metadata": dict(metadata or {})}
         with self._state_lock:
             self._item_msgs[item_id] = entry
+            if is_child:
+                self._child_item_keys.add(item_id)
         return entry
 
     def _finalize_child_items(self, child_tid: str) -> None:
         prefix = f"{child_tid}:"
         with self._state_lock:
-            child_keys = [k for k in self._item_msgs if k.startswith(prefix)]
+            child_keys = [k for k in self._item_msgs if k in self._child_item_keys and k.startswith(prefix)]
             child_entries = [self._item_msgs.pop(k) for k in child_keys]
+            self._child_item_keys.difference_update(child_keys)
         for entry in child_entries:
             self._session.update_message(
                 entry["msg_id"],
@@ -441,6 +432,19 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 metadata=entry["metadata"],
                 status="done",
             )
+
+    def _sync_subagent_card(
+        self,
+        call_id: Optional[str],
+        msg_id: str,
+        meta: Dict[str, Any],
+        status: Optional[str] = None,
+    ) -> None:
+        with self._state_lock:
+            live_entry = self._item_msgs.get(call_id) if call_id else None
+            if live_entry is not None:
+                live_entry["metadata"] = dict(meta)
+        self._session.update_message(msg_id, metadata=meta, status=status)
 
     def _update_parent_subagent_card(
         self,
@@ -464,13 +468,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         if last_message is not None and meta.get("subagent_last_message") != last_message:
             meta["subagent_last_message"] = last_message
             changed = True
-        if not changed:
-            return
-        with self._state_lock:
-            live_entry = self._item_msgs.get(call_id)
-            if live_entry is not None:
-                live_entry["metadata"] = dict(meta)
-        self._session.update_message(msg_id, metadata=meta)
+        if changed:
+            self._sync_subagent_card(call_id, msg_id, meta)
 
     def _handle_subagent_thread_started(self, thread: Dict[str, Any]) -> None:
         child_tid = str(thread.get("id") or "").strip()
@@ -510,8 +509,6 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             or ""
         ).strip()
         base_name = agent_path.rsplit("/", 1)[-1].strip() if agent_path else ""
-        role = nickname or base_name or "Subagent"
-        title = nickname or base_name or agent_path or "Subagent"
 
         with self._state_lock:
             existing_call_id = self._subagent_thread_to_call_id.get(child_tid)
@@ -522,57 +519,28 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             if existing is None:
                 return
             meta = dict(existing.metadata)
-            changed = False
-            if agent_path and not meta.get("subagent_path"):
-                meta["subagent_path"] = agent_path
-                changed = True
-            if (nickname or base_name) and meta.get("subagent_role") in ("", "Spawn", "Subagent"):
-                meta["subagent_role"] = role
-                changed = True
-            if (nickname or base_name) and meta.get("subagent_title") in ("", "Spawn subagent", "Subagent"):
-                meta["subagent_title"] = title
-                changed = True
-            if model and not meta.get("subagent_model"):
-                meta["subagent_model"] = model
-                changed = True
-            if effort and not meta.get("subagent_effort"):
-                meta["subagent_effort"] = effort
-                changed = True
-            if changed:
-                with self._state_lock:
-                    live_entry = self._item_msgs.get(existing_call_id) if existing_call_id else None
-                    if live_entry is not None:
-                        live_entry["metadata"] = dict(meta)
-                self._session.update_message(existing_msg_id, metadata=meta)
+            if _patch_subagent_card_meta(
+                meta,
+                agent_path=agent_path,
+                nickname=nickname,
+                agent_name=base_name,
+                model=model,
+                effort=effort,
+                patch_title=True,
+            ):
+                self._sync_subagent_card(existing_call_id, existing_msg_id, meta)
             return
 
         call_id = existing_call_id or f"subagent-{child_tid}"
-        tool_input: Dict[str, Any] = {"agentThreadId": child_tid}
-        if agent_path:
-            tool_input["agentPath"] = agent_path
-        if nickname:
-            tool_input["agentNickname"] = nickname
-        if model:
-            tool_input["model"] = model
-        if effort:
-            tool_input["reasoningEffort"] = effort
-        extra: Dict[str, Any] = {
-            "tool_use_id": call_id,
-            "item_id": call_id,
-            "is_subagent": True,
-            "subagent_action": "spawn",
-            "subagent_role": role,
-            "subagent_title": title,
-            "receiver_thread_ids": [child_tid],
-            "subagent_activity": "started",
-        }
-        if agent_path:
-            extra["subagent_path"] = agent_path
-        if model:
-            extra["subagent_model"] = model
-        if effort:
-            extra["subagent_effort"] = effort
-        meta = _build_tool_metadata("subAgentActivity", tool_input, self._session.record.cwd, title, extra)
+        title, meta = _build_subagent_activity_card_meta(
+            call_id,
+            self._session.record.cwd,
+            agent_tid=child_tid,
+            agent_path=agent_path,
+            nickname=nickname,
+            model=model,
+            effort=effort,
+        )
         msg = self._session.append_message(
             role="assistant", kind="tool_use", content=title, metadata=meta, status="running"
         )
@@ -590,8 +558,6 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         model = str(item.get("model") or "").strip()
         effort = str(item.get("reasoningEffort") or item.get("reasoning_effort") or "").strip()
         agent_name = agent_path.rsplit("/", 1)[-1].strip() if agent_path else ""
-        role = agent_name or "Subagent"
-        title = agent_name or agent_path or "Subagent"
 
         if act_lower in ("started", "interacted", "resumed"):
             with self._state_lock:
@@ -607,53 +573,26 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                     if act_lower == "started" and existing.status in ("done", "error"):
                         return
                     meta = dict(existing.metadata)
-                    meta["subagent_activity"] = act_lower
-                    if agent_path and not meta.get("subagent_path"):
-                        meta["subagent_path"] = agent_path
-                    if agent_name and meta.get("subagent_role") in ("", "Spawn", "Subagent"):
-                        meta["subagent_role"] = agent_name
-                    if model and not meta.get("subagent_model"):
-                        meta["subagent_model"] = model
-                    if effort and not meta.get("subagent_effort"):
-                        meta["subagent_effort"] = effort
-                    if agent_tid:
-                        rids = list(meta.get("receiver_thread_ids") or [])
-                        if agent_tid not in rids:
-                            rids.append(agent_tid)
-                            meta["receiver_thread_ids"] = rids
-                    with self._state_lock:
-                        live_entry = self._item_msgs.get(call_id)
-                        if live_entry is not None:
-                            live_entry["metadata"] = dict(meta)
-                    self._session.update_message(msg_id, metadata=meta, status="running")
+                    _patch_subagent_card_meta(
+                        meta,
+                        agent_path=agent_path,
+                        agent_name=agent_name,
+                        model=model,
+                        effort=effort,
+                        activity=act_lower,
+                        agent_tid=agent_tid,
+                    )
+                    self._sync_subagent_card(call_id, msg_id, meta, status="running")
             else:
-                tool_input: Dict[str, Any] = {"kind": act_kind}
-                if agent_tid:
-                    tool_input["agentThreadId"] = agent_tid
-                if agent_path:
-                    tool_input["agentPath"] = agent_path
-                if model:
-                    tool_input["model"] = model
-                if effort:
-                    tool_input["reasoningEffort"] = effort
-                extra: Dict[str, Any] = {
-                    "tool_use_id": call_id,
-                    "item_id": call_id,
-                    "is_subagent": True,
-                    "subagent_action": "spawn",
-                    "subagent_role": role,
-                    "subagent_title": title,
-                    "subagent_activity": act_lower,
-                }
-                if agent_path:
-                    extra["subagent_path"] = agent_path
-                if model:
-                    extra["subagent_model"] = model
-                if effort:
-                    extra["subagent_effort"] = effort
-                if agent_tid:
-                    extra["receiver_thread_ids"] = [agent_tid]
-                meta = _build_tool_metadata("subAgentActivity", tool_input, self._session.record.cwd, title, extra)
+                title, meta = _build_subagent_activity_card_meta(
+                    call_id,
+                    self._session.record.cwd,
+                    agent_tid=agent_tid,
+                    agent_path=agent_path,
+                    act_kind=act_kind,
+                    model=model,
+                    effort=effort,
+                )
                 msg = self._session.append_message(
                     role="assistant", kind="tool_use", content=title, metadata=meta, status="running"
                 )
@@ -673,25 +612,19 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         if existing is None:
             return
         meta = dict(existing.metadata)
-        if act_kind:
-            meta["subagent_activity"] = act_kind
-        if agent_path and not meta.get("subagent_path"):
-            meta["subagent_path"] = agent_path
-        if agent_name and meta.get("subagent_role") in ("", "Spawn", "Subagent"):
-            meta["subagent_role"] = agent_name
-        if model and not meta.get("subagent_model"):
-            meta["subagent_model"] = model
-        if effort and not meta.get("subagent_effort"):
-            meta["subagent_effort"] = effort
+        _patch_subagent_card_meta(
+            meta,
+            agent_path=agent_path,
+            agent_name=agent_name,
+            model=model,
+            effort=effort,
+            activity=act_kind,
+        )
         next_status: Optional[str] = None
         if act_lower in ("completed", "failed", "interrupted", "stopped", "cancelled"):
             meta["subagent_current_op"] = ""
             next_status = "error" if act_lower == "failed" else "done"
-        with self._state_lock:
-            live_entry = self._item_msgs.get(call_id) if call_id else None
-            if live_entry is not None:
-                live_entry["metadata"] = dict(meta)
-        self._session.update_message(msg_id, metadata=meta, status=next_status)
+        self._sync_subagent_card(call_id, msg_id, meta, status=next_status)
 
     def _finalize_running_subagent_cards(self) -> None:
         with self._state_lock:
@@ -791,11 +724,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 if isinstance(st, dict)
             ):
                 next_status = "done"
-        with self._state_lock:
-            live_entry = self._item_msgs.get(existing_call_id) if existing_call_id else None
-            if live_entry is not None:
-                live_entry["metadata"] = dict(merged)
-        self._session.update_message(existing_msg_id, metadata=merged, status=next_status)
+        self._sync_subagent_card(existing_call_id, existing_msg_id, merged, status=next_status)
         return True
 
     def _activity_for_codex_item_started(self, item: Dict[str, Any]) -> str:
@@ -860,6 +789,307 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             is_completed=is_completed,
         )
 
+    def _handle_child_notification(self, method: str, notif_tid: str) -> Optional[str]:
+        if method == "thread/closed":
+            self._finalize_child_items(notif_tid)
+            with self._state_lock:
+                call_id = self._subagent_thread_to_call_id.get(notif_tid, "")
+                msg_id = self._subagent_call_msg_ids.get(call_id) if call_id else None
+            if msg_id:
+                existing = self._session.store.get_chat_message(msg_id)
+                if existing is not None:
+                    meta = dict(existing.metadata)
+                    meta["subagent_current_op"] = ""
+                    next_status = "done" if existing.status == "running" else None
+                    self._sync_subagent_card(call_id, msg_id, meta, status=next_status)
+            return None
+        if method == "turn/completed":
+            self._finalize_child_items(notif_tid)
+            with self._state_lock:
+                parent_cid = self._subagent_thread_to_call_id.get(notif_tid, "")
+            if parent_cid:
+                self._update_parent_subagent_card(parent_cid, current_op="")
+            return None
+        if method in (
+            "turn/started",
+            "thread/name/updated",
+            "thread/tokenUsage/updated",
+            "turn/plan/updated",
+            "thread/compacted",
+            "error",
+        ):
+            return None
+        with self._state_lock:
+            parent_cid = self._subagent_thread_to_call_id.get(notif_tid, "")
+        return parent_cid or None
+
+    def _handle_item_started(self, params: Dict[str, Any], notif_tid: str, is_child_thread: bool, child_parent_call_id: str) -> None:
+        item = params.get("item") if isinstance(params.get("item"), dict) else {}
+        itype = str(item.get("type") or "")
+        if itype == "userMessage":
+            return
+        if itype == "contextCompaction":
+            if not is_child_thread:
+                self._session.set_activity("Compacting context...")
+            return
+        if itype == "subAgentActivity":
+            if not is_child_thread:
+                self._handle_subagent_activity(item)
+            return
+        if not is_child_thread:
+            act_text = self._activity_for_codex_item_started(item)
+            if act_text:
+                self._session.set_activity(act_text)
+        raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
+        scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
+        kind, content, meta = _summarize_codex_item_data(
+            item, cwd=self._session.record.cwd, item_id=scoped_id, allow_empty_text=False
+        )
+        if is_child_thread:
+            child_op = self._child_op_for_codex_item_started(item, content)
+            if child_op:
+                self._update_parent_subagent_card(child_parent_call_id, current_op=child_op)
+        if kind == "skip":
+            return
+        if is_child_thread:
+            meta["parent_tool_use_id"] = child_parent_call_id
+        elif meta.get("is_subagent"):
+            if self._merge_collab_spawn_into_existing(scoped_id, meta, is_completed=False, failed=False):
+                return
+            receivers = meta.get("receiver_thread_ids") or []
+            if not receivers:
+                return
+            with self._state_lock:
+                for tid in receivers:
+                    self._subagent_thread_to_call_id.setdefault(tid, scoped_id)
+        entry = self._ensure_item_message(
+            scoped_id,
+            kind,
+            content,
+            meta,
+            status="running" if kind == "tool_use" else "streaming",
+            is_child=is_child_thread,
+        )
+        if meta.get("is_subagent"):
+            with self._state_lock:
+                self._subagent_call_msg_ids[scoped_id] = entry["msg_id"]
+
+    def _handle_text_delta(self, method: str, params: Dict[str, Any], notif_tid: str, is_child_thread: bool, child_parent_call_id: str) -> None:
+        if method == "item/plan/delta":
+            delta_kind, default_id = "plan", "plan_default"
+        elif "reasoning" in method:
+            delta_kind, default_id = "thinking", "reasoning_default"
+        else:
+            delta_kind, default_id = "text", "agent_default"
+        raw_item_id = str(params.get("itemId") or params.get("id") or default_id)
+        scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
+        delta = str(params.get("delta") or params.get("text") or "")
+        if not delta:
+            return
+        with self._state_lock:
+            already_exists = scoped_id in self._item_msgs
+        if not already_exists and not delta.strip():
+            return
+        child_meta = {"parent_tool_use_id": child_parent_call_id} if is_child_thread else None
+        entry = self._ensure_item_message(
+            scoped_id,
+            delta_kind,
+            "",
+            metadata=child_meta,
+            status="streaming",
+            is_child=is_child_thread,
+        )
+        entry["content"] += delta
+        self._session.emit_message_delta(entry["msg_id"], "content", delta, entry["content"])
+        if not is_child_thread and method == "item/reasoning/summaryTextDelta":
+            headline = _extract_reasoning_headline(entry["content"])
+            if headline:
+                self._session.set_activity(headline)
+
+    def _handle_output_delta(self, method: str, params: Dict[str, Any], notif_tid: str, is_child_thread: bool, child_parent_call_id: str) -> None:
+        raw_item_id = str(params.get("itemId") or params.get("id") or "")
+        delta = str(params.get("delta") or params.get("output") or "")
+        if not raw_item_id or not delta:
+            return
+        scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
+        is_cmd = "command" in method
+        meta: Dict[str, Any] = {"tool_name": "commandExecution" if is_cmd else "fileChange"}
+        if is_child_thread:
+            meta["parent_tool_use_id"] = child_parent_call_id
+        entry = self._ensure_item_message(
+            scoped_id,
+            "tool_use",
+            "Run command" if is_cmd else "Edit files",
+            metadata=meta,
+            status="running",
+            is_child=is_child_thread,
+        )
+        raw_output = str(entry["metadata"].get("output") or "") + delta
+        capped_output, truncated = _truncate_tool_output(raw_output)
+        entry["metadata"]["output"] = capped_output
+        if truncated:
+            entry["metadata"]["output_truncated"] = True
+        now = time.monotonic()
+        last_flush = float(entry.get("last_output_flush") or 0.0)
+        should_flush = (now - last_flush) >= 0.25
+        if should_flush:
+            entry["last_output_flush"] = now
+        self._session.emit_message_delta(
+            entry["msg_id"],
+            "output",
+            delta,
+            capped_output,
+            persist_now=should_flush,
+            output_truncated=bool(entry["metadata"].get("output_truncated")),
+        )
+
+    def _handle_item_completed(self, params: Dict[str, Any], notif_tid: str, is_child_thread: bool, child_parent_call_id: str) -> None:
+        item = params.get("item") if isinstance(params.get("item"), dict) else {}
+        itype = str(item.get("type") or "")
+        if itype == "userMessage":
+            return
+        if itype == "contextCompaction":
+            if not is_child_thread:
+                self._session.append_message(
+                    role="system",
+                    kind="notice",
+                    content="Context compacted",
+                    metadata={"notice_kind": "compaction"},
+                    status="done",
+                )
+            return
+        if itype == "subAgentActivity":
+            if not is_child_thread:
+                self._handle_subagent_activity(item)
+            return
+        raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
+        scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
+        with self._state_lock:
+            has_existing = scoped_id in self._item_msgs
+        kind, content, meta = _summarize_codex_item_data(
+            item,
+            cwd=self._session.record.cwd,
+            item_id=scoped_id,
+            allow_empty_text=has_existing,
+            is_completed=True,
+        )
+        if kind == "skip":
+            return
+        if is_child_thread:
+            meta["parent_tool_use_id"] = child_parent_call_id
+            if itype == "agentMessage" and content.strip():
+                self._update_parent_subagent_card(
+                    child_parent_call_id,
+                    last_message=_compact_single_line(content, limit=120),
+                )
+        failed = (
+            item.get("status") == "failed"
+            or bool(meta.get("is_error"))
+            or (isinstance(item.get("exitCode"), int) and item.get("exitCode") != 0)
+        )
+        if not is_child_thread and meta.get("is_subagent"):
+            if self._merge_collab_spawn_into_existing(scoped_id, meta, is_completed=True, failed=failed):
+                with self._state_lock:
+                    self._item_msgs.pop(scoped_id, None)
+                    self._child_item_keys.discard(scoped_id)
+                return
+            receivers = meta.get("receiver_thread_ids") or []
+            if receivers:
+                with self._state_lock:
+                    for tid in receivers:
+                        self._subagent_thread_to_call_id.setdefault(tid, scoped_id)
+        final_status = "error" if failed else "done"
+        with self._state_lock:
+            existing = self._item_msgs.pop(scoped_id, None)
+            self._child_item_keys.discard(scoped_id)
+        if existing is not None:
+            merged_meta = {**existing["metadata"], **meta}
+            existing_out = existing["metadata"].get("output")
+            if meta.get("output") == "" and isinstance(existing_out, str) and existing_out:
+                merged_meta["output"] = existing_out
+            elif meta.get("output") and not meta.get("output_truncated"):
+                merged_meta.pop("output_truncated", None)
+            prev_role = str(existing["metadata"].get("subagent_role") or "")
+            if prev_role and prev_role not in ("Spawn", "Subagent") and merged_meta.get("subagent_role") in ("Spawn", "Subagent"):
+                merged_meta["subagent_role"] = prev_role
+            if not failed and merged_meta.get("is_subagent") and not self._is_subagent_spawn_settled(merged_meta):
+                final_status = "running"
+            self._session.update_message(
+                existing["msg_id"],
+                content=content or existing["content"],
+                metadata=merged_meta,
+                status=final_status,
+            )
+            if merged_meta.get("is_subagent"):
+                with self._state_lock:
+                    self._subagent_call_msg_ids[scoped_id] = existing["msg_id"]
+        else:
+            if not failed and meta.get("is_subagent") and not self._is_subagent_spawn_settled(meta):
+                final_status = "running"
+            msg = self._session.append_message(
+                role="assistant", kind=kind, content=content, metadata=meta, status=final_status
+            )
+            if meta.get("is_subagent"):
+                with self._state_lock:
+                    self._subagent_call_msg_ids[scoped_id] = msg.id
+
+    def _handle_turn_completed(self, params: Dict[str, Any]) -> None:
+        with self._state_lock:
+            parent_keys = [k for k in self._item_msgs if k not in self._child_item_keys]
+            open_items = [self._item_msgs.pop(k) for k in parent_keys]
+            self._turn_id = None
+            self._active_user_msg_id = None
+            started_at = self._turn_started_at
+            self._turn_started_at = None
+            last_usage = dict(self._last_token_usage)
+            self._last_token_usage = {}
+        for entry in open_items:
+            self._session.update_message(
+                entry["msg_id"], content=entry["content"], metadata=entry["metadata"], status="done"
+            )
+        duration_ms = int(round((time.monotonic() - started_at) * 1000)) if started_at is not None else None
+        turn = params.get("turn") if isinstance(params.get("turn"), dict) else params
+        t_status = str(turn.get("status") or "completed")
+        is_interrupted = t_status == "interrupted"
+        is_error = t_status in ("failed", "error")
+        if is_interrupted or is_error:
+            self._finalize_running_subagent_cards()
+        err_obj = turn.get("error")
+        if is_error and err_obj:
+            err_msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj).strip()
+            last_msg = self._session.store.get_last_chat_message(self._session.record.id)
+            if err_msg and (last_msg is None or last_msg.content.strip() != err_msg):
+                self._session.append_message(role="assistant", kind="error", content=err_msg, status="error")
+        usage = turn.get("usage") if isinstance(turn.get("usage"), dict) else {}
+        if not usage and last_usage:
+            usage = last_usage
+        if is_interrupted:
+            summary_content = "Turn interrupted"
+        elif is_error:
+            summary_content = "Turn failed"
+        elif isinstance(duration_ms, int):
+            summary_content = f"{duration_ms / 1000.0:.2f}s"
+        else:
+            summary_content = "Turn completed"
+        summary_meta: Dict[str, Any] = {
+            "status": t_status,
+            "usage": usage,
+            "thread_id": self._thread_id,
+            "is_error": is_error,
+            "is_interrupted": is_interrupted,
+        }
+        if duration_ms is not None:
+            summary_meta["duration_ms"] = duration_ms
+        self._session.append_message(
+            role="system",
+            kind="turn_summary",
+            content=summary_content,
+            metadata=summary_meta,
+            status="error" if is_error else "done",
+        )
+        self._session.clear_pending_approvals()
+        self._session.set_status(SessionStatus.IDLE)
+
     def _handle_notification(self, method: str, params: Dict[str, Any]) -> None:
         if method == "thread/started":
             thread = params.get("thread") if isinstance(params.get("thread"), dict) else {}
@@ -872,47 +1102,14 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         notif_tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
         is_child_thread = bool(notif_tid and self._thread_id and notif_tid != self._thread_id)
 
-        if method == "thread/closed":
-            if is_child_thread:
-                self._finalize_child_items(notif_tid)
-                with self._state_lock:
-                    call_id = self._subagent_thread_to_call_id.get(notif_tid, "")
-                    msg_id = self._subagent_call_msg_ids.get(call_id) if call_id else None
-                if msg_id:
-                    existing = self._session.store.get_chat_message(msg_id)
-                    if existing is not None:
-                        meta = dict(existing.metadata)
-                        meta["subagent_current_op"] = ""
-                        next_status = "done" if existing.status == "running" else None
-                        with self._state_lock:
-                            live_entry = self._item_msgs.get(call_id) if call_id else None
-                            if live_entry is not None:
-                                live_entry["metadata"] = dict(meta)
-                        self._session.update_message(msg_id, metadata=meta, status=next_status)
-            return
-
         child_parent_call_id = ""
         if is_child_thread:
-            if method == "turn/completed":
-                self._finalize_child_items(notif_tid)
-                with self._state_lock:
-                    parent_cid = self._subagent_thread_to_call_id.get(notif_tid, "")
-                if parent_cid:
-                    self._update_parent_subagent_card(parent_cid, current_op="")
+            resolved_parent = self._handle_child_notification(method, notif_tid)
+            if not resolved_parent:
                 return
-            with self._state_lock:
-                child_parent_call_id = self._subagent_thread_to_call_id.get(notif_tid, "")
-            if method in (
-                "turn/started",
-                "thread/name/updated",
-                "thread/tokenUsage/updated",
-                "turn/plan/updated",
-                "thread/compacted",
-                "error",
-            ):
-                return
-            if not child_parent_call_id:
-                return
+            child_parent_call_id = resolved_parent
+        elif method == "thread/closed":
+            return
 
         if method == "turn/started":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
@@ -953,16 +1150,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 with self._state_lock:
                     self._last_token_usage = usage_summary
             if isinstance(ctx_window, (int, float)) and ctx_window > 0:
-                used_int = int(used_tokens or 0)
-                cw_int = int(ctx_window)
-                pct = min(100.0, round((used_int / cw_int) * 100.0, 1))
-                self._session.set_context_usage(
-                    {
-                        "used_tokens": used_int,
-                        "context_window": cw_int,
-                        "percent": pct,
-                    }
-                )
+                self._session.set_context_usage(_build_context_usage(int(used_tokens or 0), int(ctx_window)))
             return
 
         if method == "thread/compacted":
@@ -976,48 +1164,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             return
 
         if method == "item/started":
-            item = params.get("item") if isinstance(params.get("item"), dict) else {}
-            itype = str(item.get("type") or "")
-            if itype == "userMessage":
-                return
-            if itype == "contextCompaction":
-                if not is_child_thread:
-                    self._session.set_activity("Compacting context...")
-                return
-            if itype == "subAgentActivity":
-                if not is_child_thread:
-                    self._handle_subagent_activity(item)
-                return
-            if not is_child_thread:
-                act_text = self._activity_for_codex_item_started(item)
-                if act_text:
-                    self._session.set_activity(act_text)
-            raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
-            scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
-            kind, content, meta = self._summarize_codex_item(item, item_id=scoped_id, allow_empty_text=False)
-            if is_child_thread:
-                child_op = self._child_op_for_codex_item_started(item, content)
-                if child_op:
-                    self._update_parent_subagent_card(child_parent_call_id, current_op=child_op)
-            if kind == "skip":
-                return
-            if is_child_thread:
-                meta["parent_tool_use_id"] = child_parent_call_id
-            elif meta.get("is_subagent"):
-                if self._merge_collab_spawn_into_existing(scoped_id, meta, is_completed=False, failed=False):
-                    return
-                receivers = meta.get("receiver_thread_ids") or []
-                if not receivers:
-                    return
-                with self._state_lock:
-                    for tid in receivers:
-                        self._subagent_thread_to_call_id.setdefault(tid, scoped_id)
-            entry = self._ensure_item_message(
-                scoped_id, kind, content, meta, status="running" if kind == "tool_use" else "streaming"
-            )
-            if meta.get("is_subagent"):
-                with self._state_lock:
-                    self._subagent_call_msg_ids[scoped_id] = entry["msg_id"]
+            self._handle_item_started(params, notif_tid, is_child_thread, child_parent_call_id)
             return
 
         if method in (
@@ -1026,211 +1173,19 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             "item/reasoning/textDelta",
             "item/plan/delta",
         ):
-            if method == "item/plan/delta":
-                delta_kind, default_id = "plan", "plan_default"
-            elif "reasoning" in method:
-                delta_kind, default_id = "thinking", "reasoning_default"
-            else:
-                delta_kind, default_id = "text", "agent_default"
-            raw_item_id = str(params.get("itemId") or params.get("id") or default_id)
-            scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
-            delta = str(params.get("delta") or params.get("text") or "")
-            if not delta:
-                return
-            with self._state_lock:
-                already_exists = scoped_id in self._item_msgs
-            if not already_exists and not delta.strip():
-                return
-            child_meta = {"parent_tool_use_id": child_parent_call_id} if is_child_thread else None
-            entry = self._ensure_item_message(
-                scoped_id, delta_kind, "", metadata=child_meta, status="streaming"
-            )
-            entry["content"] += delta
-            self._session.emit_message_delta(entry["msg_id"], "content", delta, entry["content"])
-            if not is_child_thread and method == "item/reasoning/summaryTextDelta":
-                headline = _extract_reasoning_headline(entry["content"])
-                if headline:
-                    self._session.set_activity(headline)
+            self._handle_text_delta(method, params, notif_tid, is_child_thread, child_parent_call_id)
             return
 
         if method in ("item/commandExecution/outputDelta", "item/fileChange/outputDelta"):
-            raw_item_id = str(params.get("itemId") or params.get("id") or "")
-            delta = str(params.get("delta") or params.get("output") or "")
-            if not raw_item_id or not delta:
-                return
-            scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
-            is_cmd = "command" in method
-            meta: Dict[str, Any] = {"tool_name": "commandExecution" if is_cmd else "fileChange"}
-            if is_child_thread:
-                meta["parent_tool_use_id"] = child_parent_call_id
-            entry = self._ensure_item_message(
-                scoped_id,
-                "tool_use",
-                "Run command" if is_cmd else "Edit files",
-                metadata=meta,
-                status="running",
-            )
-            raw_output = str(entry["metadata"].get("output") or "") + delta
-            capped_output, truncated = _truncate_tool_output(raw_output)
-            entry["metadata"]["output"] = capped_output
-            if truncated:
-                entry["metadata"]["output_truncated"] = True
-            now = time.monotonic()
-            last_flush = float(entry.get("last_output_flush") or 0.0)
-            should_flush = (now - last_flush) >= 0.25
-            if should_flush:
-                entry["last_output_flush"] = now
-            self._session.emit_message_delta(
-                entry["msg_id"],
-                "output",
-                delta,
-                capped_output,
-                persist_now=should_flush,
-                output_truncated=bool(entry["metadata"].get("output_truncated")),
-            )
+            self._handle_output_delta(method, params, notif_tid, is_child_thread, child_parent_call_id)
             return
 
         if method == "item/completed":
-            item = params.get("item") if isinstance(params.get("item"), dict) else {}
-            itype = str(item.get("type") or "")
-            if itype == "userMessage":
-                return
-            if itype == "contextCompaction":
-                if not is_child_thread:
-                    self._session.append_message(
-                        role="system",
-                        kind="notice",
-                        content="Context compacted",
-                        metadata={"notice_kind": "compaction"},
-                        status="done",
-                    )
-                return
-            if itype == "subAgentActivity":
-                if not is_child_thread:
-                    self._handle_subagent_activity(item)
-                return
-            raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
-            scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
-            with self._state_lock:
-                has_existing = scoped_id in self._item_msgs
-            kind, content, meta = self._summarize_codex_item(
-                item, item_id=scoped_id, allow_empty_text=has_existing, is_completed=True
-            )
-            if kind == "skip":
-                return
-            if is_child_thread:
-                meta["parent_tool_use_id"] = child_parent_call_id
-                if itype == "agentMessage" and content.strip():
-                    self._update_parent_subagent_card(
-                        child_parent_call_id,
-                        last_message=_compact_single_line(content, limit=120),
-                    )
-            failed = (
-                item.get("status") == "failed"
-                or bool(meta.get("is_error"))
-                or (isinstance(item.get("exitCode"), int) and item.get("exitCode") != 0)
-            )
-            if not is_child_thread and meta.get("is_subagent"):
-                if self._merge_collab_spawn_into_existing(scoped_id, meta, is_completed=True, failed=failed):
-                    with self._state_lock:
-                        self._item_msgs.pop(scoped_id, None)
-                    return
-                receivers = meta.get("receiver_thread_ids") or []
-                if receivers:
-                    with self._state_lock:
-                        for tid in receivers:
-                            self._subagent_thread_to_call_id.setdefault(tid, scoped_id)
-            final_status = "error" if failed else "done"
-            with self._state_lock:
-                existing = self._item_msgs.pop(scoped_id, None)
-            if existing is not None:
-                merged_meta = {**existing["metadata"], **meta}
-                prev_role = str(existing["metadata"].get("subagent_role") or "")
-                if prev_role and prev_role not in ("Spawn", "Subagent") and merged_meta.get("subagent_role") in ("Spawn", "Subagent"):
-                    merged_meta["subagent_role"] = prev_role
-                if not failed and merged_meta.get("is_subagent") and not self._is_subagent_spawn_settled(merged_meta):
-                    final_status = "running"
-                self._session.update_message(
-                    existing["msg_id"],
-                    content=content or existing["content"],
-                    metadata=merged_meta,
-                    status=final_status,
-                )
-                if merged_meta.get("is_subagent"):
-                    with self._state_lock:
-                        self._subagent_call_msg_ids[scoped_id] = existing["msg_id"]
-            else:
-                if not failed and meta.get("is_subagent") and not self._is_subagent_spawn_settled(meta):
-                    final_status = "running"
-                msg = self._session.append_message(
-                    role="assistant", kind=kind, content=content, metadata=meta, status=final_status
-                )
-                if meta.get("is_subagent"):
-                    with self._state_lock:
-                        self._subagent_call_msg_ids[scoped_id] = msg.id
+            self._handle_item_completed(params, notif_tid, is_child_thread, child_parent_call_id)
             return
 
         if method == "turn/completed":
-            with self._state_lock:
-                parent_prefix = f"{self._thread_id}:" if self._thread_id else ""
-                parent_keys = [
-                    k
-                    for k in self._item_msgs
-                    if ":" not in k or (parent_prefix and k.startswith(parent_prefix))
-                ]
-                open_items = [self._item_msgs.pop(k) for k in parent_keys]
-                self._turn_id = None
-                self._active_user_msg_id = None
-                started_at = self._turn_started_at
-                self._turn_started_at = None
-                last_usage = dict(self._last_token_usage)
-                self._last_token_usage = {}
-            for entry in open_items:
-                self._session.update_message(
-                    entry["msg_id"], content=entry["content"], metadata=entry["metadata"], status="done"
-                )
-            duration_ms = int(round((time.monotonic() - started_at) * 1000)) if started_at is not None else None
-            turn = params.get("turn") if isinstance(params.get("turn"), dict) else params
-            t_status = str(turn.get("status") or "completed")
-            is_interrupted = t_status == "interrupted"
-            is_error = t_status in ("failed", "error")
-            if is_interrupted or is_error:
-                self._finalize_running_subagent_cards()
-            err_obj = turn.get("error")
-            if is_error and err_obj:
-                err_msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj).strip()
-                last_msg = self._session.store.get_last_chat_message(self._session.record.id)
-                if err_msg and (last_msg is None or last_msg.content.strip() != err_msg):
-                    self._session.append_message(role="assistant", kind="error", content=err_msg, status="error")
-            usage = turn.get("usage") if isinstance(turn.get("usage"), dict) else {}
-            if not usage and last_usage:
-                usage = last_usage
-            if is_interrupted:
-                summary_content = "Turn interrupted"
-            elif is_error:
-                summary_content = "Turn failed"
-            elif isinstance(duration_ms, int):
-                summary_content = f"{duration_ms / 1000.0:.2f}s"
-            else:
-                summary_content = "Turn completed"
-            summary_meta: Dict[str, Any] = {
-                "status": t_status,
-                "usage": usage,
-                "thread_id": self._thread_id,
-                "is_error": is_error,
-                "is_interrupted": is_interrupted,
-            }
-            if duration_ms is not None:
-                summary_meta["duration_ms"] = duration_ms
-            self._session.append_message(
-                role="system",
-                kind="turn_summary",
-                content=summary_content,
-                metadata=summary_meta,
-                status="error" if is_error else "done",
-            )
-            self._session.clear_pending_approvals()
-            self._session.set_status(SessionStatus.IDLE)
+            self._handle_turn_completed(params)
             return
 
         if method == "error":
@@ -1342,6 +1297,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             with self._state_lock:
                 open_items = list(self._item_msgs.values())
                 self._item_msgs.clear()
+                self._child_item_keys.clear()
             for entry in open_items:
                 try:
                     self._session.update_message(
@@ -1353,18 +1309,17 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 except Exception:
                     pass
             self._finalize_running_subagent_cards()
-            exit_code = (
-                _kill_process_group(proc, timeout=0.5)
-                if self._stop_event.is_set()
-                else _wait_or_kill_process(proc, timeout=1.5)
+            exit_code, err_text = _finalize_pipe_process(
+                proc,
+                self._write_lock,
+                self._stop_event,
+                self._stderr_thread,
+                self._state_lock,
+                self._stderr_tail,
+                should_notify=self._handshake_done,
             )
             if not self._stop_event.is_set() and self._handshake_done:
-                if self._stderr_thread is not None:
-                    self._stderr_thread.join(timeout=1.0)
-                _close_proc_pipes(proc)
-                with self._state_lock:
-                    err_lines = list(self._stderr_tail[-5:])
-                self._session.on_adapter_exit(self, exit_code, "\n".join(err_lines))
+                self._session.on_adapter_exit(self, exit_code, err_text)
 
 
 class CodexExecAdapter(_BaseChatAdapter):
@@ -1375,6 +1330,7 @@ class CodexExecAdapter(_BaseChatAdapter):
         self._proc: Optional[subprocess.Popen[str]] = None
         self._worker: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._interrupted = threading.Event()
 
     def is_alive(self) -> bool:
         return not self._stop_event.is_set()
@@ -1430,6 +1386,7 @@ class CodexExecAdapter(_BaseChatAdapter):
             ):
                 raise ConflictError("Turn already running")
             argv = self._build_argv(attachments=attachments)
+            self._interrupted.clear()
             worker = threading.Thread(
                 target=self._run_turn,
                 args=(argv, text),
@@ -1439,7 +1396,12 @@ class CodexExecAdapter(_BaseChatAdapter):
             self._worker = worker
             worker.start()
 
-    def _handle_exec_event(self, obj: Dict[str, Any], item_msgs: Dict[str, str]) -> bool:
+    def _handle_exec_event(
+        self,
+        obj: Dict[str, Any],
+        item_msgs: Dict[str, str],
+        open_item_ids: Set[str],
+    ) -> bool:
         etype = str(obj.get("type") or "")
         if etype == "thread.started":
             tid = obj.get("thread_id") or obj.get("threadId")
@@ -1463,10 +1425,13 @@ class CodexExecAdapter(_BaseChatAdapter):
                 cwd = self._session.record.cwd
                 content = _summarize_tool_call(raw_type or "tool", item, cwd=cwd)
                 extra: Dict[str, Any] = {}
+                raw_out = None
                 if isinstance(item.get("aggregated_output"), str):
-                    extra["output"] = item["aggregated_output"]
+                    raw_out = item["aggregated_output"]
                 elif isinstance(item.get("output"), str):
-                    extra["output"] = item["output"]
+                    raw_out = item["output"]
+                if raw_out is not None:
+                    _attach_truncated_output(extra, raw_out)
                 meta = _build_tool_metadata(raw_type or "tool", item, cwd, summary=content, extra=extra)
             status = "done" if etype == "item.completed" else ("running" if kind == "tool_use" else "streaming")
             existing_id = item_msgs.get(item_id)
@@ -1474,6 +1439,7 @@ class CodexExecAdapter(_BaseChatAdapter):
                 self._session.update_message(
                     existing_id, content=content, metadata=meta or None, status=status
                 )
+                msg_id = existing_id
             elif kind in ("text", "thinking") and not content.strip():
                 return False
             else:
@@ -1481,6 +1447,11 @@ class CodexExecAdapter(_BaseChatAdapter):
                     role="assistant", kind=kind, content=content, metadata=meta, status=status
                 )
                 item_msgs[item_id] = msg.id
+                msg_id = msg.id
+            if status == "done":
+                open_item_ids.discard(msg_id)
+            else:
+                open_item_ids.add(msg_id)
             return False
         if etype == "turn.completed":
             usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
@@ -1510,7 +1481,18 @@ class CodexExecAdapter(_BaseChatAdapter):
             return
 
         with self._lock:
-            self._proc = proc
+            if self._interrupted.is_set() or self._stop_event.is_set():
+                self._interrupted.clear()
+                aborted = True
+            else:
+                self._proc = proc
+                aborted = False
+        if aborted:
+            _kill_process_group(proc, timeout=0.5)
+            _close_proc_pipes(proc)
+            if not self._stop_event.is_set():
+                self._session.set_status(SessionStatus.IDLE)
+            return
         stderr_tail: List[str] = []
         stderr_lock = threading.Lock()
         stderr_thread = threading.Thread(
@@ -1522,17 +1504,23 @@ class CodexExecAdapter(_BaseChatAdapter):
         stderr_thread.start()
 
         item_msgs: Dict[str, str] = {}
+        open_item_ids: Set[str] = set()
         turn_completed = False
         try:
             if proc.stdin is not None:
                 proc.stdin.write(text or " ")
                 proc.stdin.close()
             for obj in _iter_json_stream(proc.stdout, self._stop_event):
-                if self._handle_exec_event(obj, item_msgs):
+                if self._handle_exec_event(obj, item_msgs, open_item_ids):
                     turn_completed = True
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
+            for msg_id in list(open_item_ids):
+                try:
+                    self._session.update_message(msg_id, status="done")
+                except Exception:
+                    pass
             code = (
                 _kill_process_group(proc, timeout=0.5)
                 if self._stop_event.is_set()
@@ -1545,8 +1533,10 @@ class CodexExecAdapter(_BaseChatAdapter):
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
+                was_interrupted = self._interrupted.is_set()
+                self._interrupted.clear()
             if not self._stop_event.is_set():
-                if not turn_completed and code != 0:
+                if not turn_completed and not was_interrupted and code != 0:
                     self._session.append_message(
                         role="assistant",
                         kind="error",
@@ -1557,6 +1547,7 @@ class CodexExecAdapter(_BaseChatAdapter):
 
     def interrupt(self) -> None:
         with self._lock:
+            self._interrupted.set()
             proc = self._proc
         if proc is not None and proc.poll() is None:
             _kill_process_group(proc, timeout=0.5)
@@ -1583,12 +1574,7 @@ def fork_codex_thread(
     codex_bin = resolve_binary("codex")
     if not codex_bin:
         raise ValidationError("Executable not found on PATH: codex")
-    if permission_mode == PermissionMode.FULL.value:
-        approval_policy, sandbox = "never", "danger-full-access"
-    elif permission_mode == PermissionMode.PLAN.value:
-        approval_policy, sandbox = "on-request", "read-only"
-    else:
-        approval_policy, sandbox = "on-request", "workspace-write"
+    approval_policy, sandbox = _codex_permission_policy(permission_mode)
 
     fork_params: Dict[str, Any] = {
         "threadId": source_thread_id,

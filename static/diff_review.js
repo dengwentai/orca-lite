@@ -1,8 +1,6 @@
 import { escapeHtml } from "./markdown.js";
 import { renderFileExplorer } from "./file_viewer.js";
 
-export { escapeHtml };
-
 function linePrefix(type) {
   if (type === "add") {
     return "+";

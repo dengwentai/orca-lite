@@ -322,9 +322,12 @@ def read_file(worktree_path: str, rel_path: str) -> Dict[str, Any]:
     if not candidate.is_file():
         raise ValidationError(f"Path is not a regular file: {rel_path}")
 
-    size = candidate.stat().st_size
-    with open(candidate, "rb") as fh:
-        raw = fh.read(_MAX_READ_BYTES + 1)
+    try:
+        size = candidate.stat().st_size
+        with open(candidate, "rb") as fh:
+            raw = fh.read(_MAX_READ_BYTES + 1)
+    except OSError as exc:
+        raise ValidationError(f"Unable to read file: {exc}") from exc
 
     if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
         return {
@@ -364,8 +367,11 @@ def write_file(worktree_path: str, rel_path: str, content: str) -> Dict[str, Any
 
     parent = candidate.parent
     if not parent.exists():
-        parent.mkdir(parents=True, exist_ok=True)
-        resolved_parent = parent.resolve()
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            resolved_parent = parent.resolve()
+        except OSError as exc:
+            raise ValidationError(f"Unable to create parent directory: {exc}") from exc
         if resolved_parent != root and root not in resolved_parent.parents:
             raise ValidationError("Parent directory escapes worktree root", status_code=403)
 
@@ -395,6 +401,8 @@ def write_file(worktree_path: str, rel_path: str, content: str) -> Dict[str, Any
                 pass
         os.replace(tmp_path, candidate)
         tmp_path = None
+    except OSError as exc:
+        raise ValidationError(f"Unable to write file: {exc}") from exc
     finally:
         if tmp_path is not None:
             try:

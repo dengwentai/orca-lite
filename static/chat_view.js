@@ -1,11 +1,10 @@
 import { api, buildWsUrl } from "./api.js";
+import { ChatAutocompleteController } from "./chat_autocomplete.js";
 import {
   CHEVRON_SVG,
-  FILE_ICON_SVG,
   FORK_ICON_SVG,
   SPINNER_SVG,
   buildQuestionAnswers,
-  compactModelLabel,
   renderGroupedIntermediateItemsHtml,
   renderMessageItemHtml,
   renderPendingCardHtml,
@@ -14,9 +13,21 @@ import {
   renderUserMessageHtml,
   summarizeTurn,
 } from "./chat_cards.js";
+import {
+  ChatMediaController,
+  closeActiveImageLightbox,
+  openImageLightbox,
+} from "./chat_media.js";
+import { ChatModelPickerController } from "./chat_model_picker.js";
 import { TurnRailController } from "./chat_rail.js";
 import { groupMessagesIntoTurns, isSteeredUserMessage, summarizeFoldItems } from "./chat_turns.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
+import {
+  checkWsFailureRecovery,
+  computeWsBackoffMs,
+  copyTextToClipboard,
+  getDocumentTheme,
+} from "./ui_utils.js";
 
 const MAX_CONSECUTIVE_FAILED_OPENS = 3;
 
@@ -26,37 +37,6 @@ const PERMISSION_OPTIONS = [
   { value: "plan", label: "Plan" },
   { value: "full", label: "Full Access" },
 ];
-const CUSTOM_MODELS_STORAGE_KEY = "orca_web_custom_models";
-
-function loadSavedCustomModels(agentType) {
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_MODELS_STORAGE_KEY);
-    if (!raw) {
-      return [];
-    }
-    const parsed = JSON.parse(raw);
-    const list = parsed && Array.isArray(parsed[agentType]) ? parsed[agentType] : [];
-    return list.filter((m) => typeof m === "string" && m.trim());
-  } catch {
-    return [];
-  }
-}
-
-function saveCustomModel(agentType, model) {
-  const clean = String(model || "").trim();
-  if (!clean) {
-    return;
-  }
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_MODELS_STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) : {};
-    const store = parsed && typeof parsed === "object" ? parsed : {};
-    const prev = Array.isArray(store[agentType]) ? store[agentType] : [];
-    const next = [clean, ...prev.filter((m) => m !== clean)].slice(0, 12);
-    store[agentType] = next;
-    window.localStorage.setItem(CUSTOM_MODELS_STORAGE_KEY, JSON.stringify(store));
-  } catch {}
-}
 
 const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
 const STOP_SQUARE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"></rect></svg>`;
@@ -77,13 +57,6 @@ const COMPOSER_IDLE_PLACEHOLDER = "Ask anything, @ to mention files, / for comma
 const COMPOSER_STEER_PLACEHOLDER = "Steer agent mid-turn (Enter to steer)...";
 const COMPOSER_APPROVAL_PLACEHOLDER = "Resolve the pending approval or click Stop first...";
 const APPROVAL_BLOCKED_TOAST = "Resolve the pending approval or click Stop first";
-
-const MERMAID_SVG_CACHE = new Map();
-const MERMAID_CACHE_MAX = 120;
-let mermaidRenderSeq = 0;
-let mermaidInitTheme = null;
-let mermaidRenderChain = Promise.resolve();
-let activeLightboxCleanup = null;
 
 function normalizeImageType(rawType) {
   const clean = String(rawType || "").trim().toLowerCase();
@@ -133,114 +106,6 @@ function formatTokenCount(n) {
   return Math.round(num).toLocaleString("en-US");
 }
 
-function closeImageLightbox() {
-  if (activeLightboxCleanup) {
-    activeLightboxCleanup();
-    activeLightboxCleanup = null;
-  }
-}
-
-function openImageLightbox(src, filename = "Image") {
-  if (!src || typeof document === "undefined") {
-    return;
-  }
-  closeImageLightbox();
-
-  const overlay = document.createElement("div");
-  overlay.className = "image-lightbox-overlay";
-  overlay.dataset.testid = "image-lightbox";
-  overlay.setAttribute("role", "dialog");
-  overlay.setAttribute("aria-modal", "true");
-  overlay.setAttribute("aria-label", filename || "Image preview");
-  overlay.innerHTML = `
-    <div class="image-lightbox-card">
-      <div class="image-lightbox-header">
-        <span class="image-lightbox-filename mono">${escapeHtml(filename || "Image")}</span>
-        <button
-          type="button"
-          class="image-lightbox-close"
-          data-action="close-lightbox"
-          data-testid="image-lightbox-close"
-          title="Close (Esc)"
-          aria-label="Close preview"
-        >&times;</button>
-      </div>
-      <div class="image-lightbox-body">
-        <img src="${escapeHtml(src)}" alt="${escapeHtml(filename || "Image")}" class="image-lightbox-img">
-      </div>
-    </div>
-  `;
-
-  const onKeyDown = (event) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      closeImageLightbox();
-    }
-  };
-  const onClick = (event) => {
-    if (event.target === overlay || event.target.closest('[data-action="close-lightbox"]')) {
-      closeImageLightbox();
-    }
-  };
-
-  overlay.addEventListener("click", onClick);
-  document.addEventListener("keydown", onKeyDown, true);
-  document.body.appendChild(overlay);
-
-  activeLightboxCleanup = () => {
-    overlay.removeEventListener("click", onClick);
-    document.removeEventListener("keydown", onKeyDown, true);
-    overlay.remove();
-  };
-}
-
-function getDocumentTheme() {
-  return typeof document !== "undefined" && document.documentElement.dataset.theme === "light"
-    ? "light"
-    : "dark";
-}
-
-function setCachedMermaidSvg(key, svg) {
-  if (MERMAID_SVG_CACHE.has(key)) {
-    MERMAID_SVG_CACHE.delete(key);
-  }
-  MERMAID_SVG_CACHE.set(key, svg);
-  while (MERMAID_SVG_CACHE.size > MERMAID_CACHE_MAX) {
-    const oldestKey = MERMAID_SVG_CACHE.keys().next().value;
-    MERMAID_SVG_CACHE.delete(oldestKey);
-  }
-}
-
-function cleanupMermaidArtifacts(renderId) {
-  if (typeof document === "undefined") {
-    return;
-  }
-  for (const strayId of [renderId, `d${renderId}`]) {
-    const stray = document.getElementById(strayId);
-    if (stray && stray.parentElement === document.body) {
-      stray.remove();
-    }
-  }
-}
-
-function copyTextToClipboard(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    return navigator.clipboard.writeText(text).catch(() => {});
-  }
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
-  try {
-    document.execCommand("copy");
-  } catch {}
-  ta.remove();
-  return Promise.resolve();
-}
-
 export class ChatPane {
   constructor(session, callbacks = {}) {
     this.sessionId = session.id;
@@ -279,39 +144,21 @@ export class ChatPane {
     this.ws = null;
     this.pinnedToBottom = true;
 
-    this.mentionState = {
-      open: false,
-      query: "",
-      startIdx: -1,
-      endIdx: -1,
-      items: [],
-      selectedIndex: 0,
-      loading: false,
-      debounceTimer: null,
-      requestSeq: 0,
-    };
-
-    this.slashState = {
-      open: false,
-      trigger: "/",
-      query: "",
-      startIdx: -1,
-      endIdx: -1,
-      items: [],
-      selectedIndex: 0,
-      loading: false,
-      loaded: false,
-      allCommands: [],
-      inFlightPromise: null,
-      emptyRetryAfter: 0,
-    };
-
     this.hostEl = document.createElement("div");
     this.hostEl.className = "chat-pane-root";
     this.hostEl.dataset.sessionId = this.sessionId;
     this.hostEl.innerHTML = this.buildShellHtml();
 
     this.timelineEl = this.hostEl.querySelector('[data-role="timeline"]');
+    this.media = new ChatMediaController({
+      getTheme: () => this.theme || getDocumentTheme(),
+      isDisposed: () => this.disposed,
+      onRendered: () => {
+        if (this.pinnedToBottom) {
+          this.scrollToBottom();
+        }
+      },
+    });
     this.turnRail = new TurnRailController({
       railEl: this.hostEl.querySelector('[data-role="turn-rail"]'),
       ticksEl: this.hostEl.querySelector('[data-role="turn-ticks"]'),
@@ -336,16 +183,46 @@ export class ChatPane {
     this.modelBtnEl = this.hostEl.querySelector('[data-testid="chat-model-btn"]');
     this.modelLabelEl = this.hostEl.querySelector('[data-role="model-label"]');
     this.modelMenuEl = this.hostEl.querySelector('[data-role="model-menu"]');
-    this.modelMenuOpen = false;
+    this.autocomplete = new ChatAutocompleteController({
+      inputEl: this.composerInput,
+      mentionMenuEl: this.mentionMenuEl,
+      slashMenuEl: this.slashMenuEl,
+      getSession: () => this.session,
+      isDisposed: () => this.disposed,
+      onResizeInput: () => this.autoResizeInput(),
+    });
+    this.modelPicker = new ChatModelPickerController({
+      menuEl: this.modelMenuEl,
+      btnEl: this.modelBtnEl,
+      labelEl: this.modelLabelEl,
+      getSession: () => this.session,
+      isBusy: () => this.isBusy(),
+      isDisposed: () => this.disposed,
+      getAvailableModels: (agentType) =>
+        this.callbacks.getAvailableModels ? this.callbacks.getAvailableModels(agentType) || [] : [],
+      onSessionUpdated: (session) => {
+        if (this.callbacks.onSessionUpdated) {
+          this.callbacks.onSessionUpdated(session);
+        }
+      },
+      onToast: (message, kind) => {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(message, kind);
+        }
+      },
+      onBeforeOpen: () => {
+        this.autocomplete.closeAll();
+      },
+      onSyncControls: () => {
+        this.syncComposerControls();
+      },
+    });
     this.boundOutsideClick = (event) => {
-      if (this.modelMenuOpen && !this.hostEl.contains(event.target)) {
-        this.closeModelMenu();
+      if (this.modelPicker.isOpen() && !this.hostEl.contains(event.target)) {
+        this.modelPicker.close();
       }
-      if (this.slashState.open && !this.hostEl.contains(event.target)) {
-        this.closeSlashMenu();
-      }
-      if (this.mentionState.open && !this.hostEl.contains(event.target)) {
-        this.closeMentionMenu();
+      if (this.autocomplete.isOpen() && !this.hostEl.contains(event.target)) {
+        this.autocomplete.closeAll();
       }
       if (this.armedRewindId && !this.hostEl.contains(event.target)) {
         this.clearArmedRewind({ rerender: true });
@@ -487,6 +364,7 @@ export class ChatPane {
     if (this.hostEl.parentElement !== container) {
       container.replaceChildren(this.hostEl);
     }
+    this.media.renderMermaidBlocks(this.timelineEl);
     if (this.pinnedToBottom) {
       this.scrollToBottom();
     }
@@ -550,7 +428,7 @@ export class ChatPane {
     return {
       isExpanded: (id, defaultOpen = false) => this.isCardExpanded(id, defaultOpen),
       onHiddenMessage: (msg, childrenMap, depth) =>
-        this.collectNestedHiddenIds(msg, childrenMap, depth),
+        this.setNestedHiddenIds(msg, childrenMap, true, depth),
       userCtx: this.getUserCardContext(),
     };
   }
@@ -777,6 +655,9 @@ export class ChatPane {
       this.renderAttachmentStrip();
       this.syncComposerControls();
     } catch (err) {
+      if (this.disposed) {
+        return;
+      }
       this.pendingAttachments = this.pendingAttachments.filter((a) => a.tempId !== entry.tempId);
       this.renderAttachmentStrip();
       this.syncComposerControls();
@@ -810,27 +691,18 @@ export class ChatPane {
         wrap.dataset.perm = mode;
       }
     }
-    const configuredModel = String(this.session.model || "").trim();
-    const resolvedModel = String(this.session.resolved_model || "").trim();
-    if (this.modelLabelEl) {
-      let shortModel = "Default";
-      if (configuredModel) {
-        const modelEntry = this.findModelEntry(configuredModel);
-        shortModel = (modelEntry && modelEntry.display_name) || compactModelLabel(configuredModel) || configuredModel;
-      } else if (resolvedModel) {
-        const resolvedEntry = this.findModelEntry(resolvedModel);
-        const resolvedLabel = (resolvedEntry && resolvedEntry.display_name) || compactModelLabel(resolvedModel);
-        shortModel = resolvedLabel ? `Default (${resolvedLabel})` : "Default";
-      }
-      const effort = String(this.session.reasoning_effort || "").trim();
-      this.modelLabelEl.textContent = effort ? `${shortModel} · ${effort}` : shortModel;
-    }
     const isRunning = this.session.status === "running";
     const isNeedsInput = this.session.status === "needs_input";
     const isTurnActive = this.isTurnActive();
     const isBusy = this.isBusy();
     const isMutating = this.rewinding || this.forking;
     const isUploading = this.hasUploadingAttachments();
+    this.modelPicker.syncButton({
+      isTurnActive,
+      isBusy,
+      rewinding: this.rewinding,
+      forking: this.forking,
+    });
     if (this.composerInput) {
       this.composerInput.disabled = isMutating;
       this.composerInput.placeholder = isRunning
@@ -847,24 +719,6 @@ export class ChatPane {
     }
     if (this.permissionSelect) {
       this.permissionSelect.disabled = isBusy;
-    }
-    if (this.modelBtnEl) {
-      this.modelBtnEl.disabled = isBusy;
-      const effortNote = this.session.reasoning_effort ? ` · effort: ${this.session.reasoning_effort}` : "";
-      this.modelBtnEl.title = this.rewinding
-        ? "Rewinding conversation..."
-        : this.forking
-          ? "Forking conversation..."
-          : isTurnActive
-            ? "Wait for current turn to finish or Stop to switch model"
-            : configuredModel
-              ? `Model: ${configuredModel}${effortNote} (click to configure)`
-              : resolvedModel
-                ? `Using CLI default (${resolvedModel})${effortNote} (click to configure)`
-                : `Using CLI default model${effortNote} (click to configure)`;
-      if (isBusy && this.modelMenuOpen) {
-        this.closeModelMenu();
-      }
     }
     if (this.steerBtn) {
       this.steerBtn.classList.toggle("hidden", !isRunning);
@@ -972,7 +826,8 @@ export class ChatPane {
     return ok;
   }
 
-  async sendText(rawText, { attachmentIds = [] } = {}) {
+  async dispatchMessage(mode, rawText, { attachmentIds = [] } = {}) {
+    const isSteer = mode === "steer";
     if (this.rewinding || this.forking) {
       return false;
     }
@@ -982,7 +837,7 @@ export class ChatPane {
       }
       return false;
     }
-    if (this.session.status === "running") {
+    if (isSteer ? this.session.status !== "running" : this.session.status === "running") {
       return false;
     }
     const text = String(rawText ?? "").trim();
@@ -992,13 +847,14 @@ export class ChatPane {
     if (!text && cleanAttachmentIds.length === 0) {
       return false;
     }
-    this.closeMentionMenu();
-    this.closeSlashMenu();
+    this.autocomplete.closeAll();
     this.pinnedToBottom = true;
     const permission_mode = this.permissionSelect ? this.permissionSelect.value : this.session.permission_mode;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
-        const payload = { type: "send", text, permission_mode };
+        const payload = isSteer
+          ? { type: "steer", text }
+          : { type: "send", text, permission_mode };
         if (cleanAttachmentIds.length > 0) {
           payload.attachment_ids = cleanAttachmentIds;
         }
@@ -1006,17 +862,24 @@ export class ChatPane {
         return true;
       } catch (err) {
         if (this.callbacks.onToast) {
-          this.callbacks.onToast(err.message || "Failed to send message", "error");
+          this.callbacks.onToast(
+            err.message || (isSteer ? "Failed to steer message" : "Failed to send message"),
+            "error"
+          );
         }
         return false;
       }
     }
     try {
-      const body = { text, permission_mode };
+      const body = isSteer ? { text } : { text, permission_mode };
       if (cleanAttachmentIds.length > 0) {
         body.attachment_ids = cleanAttachmentIds;
       }
-      await api.sendChatMessage(this.sessionId, body);
+      if (isSteer) {
+        await api.steerChatMessage(this.sessionId, body);
+      } else {
+        await api.sendChatMessage(this.sessionId, body);
+      }
       return true;
     } catch (err) {
       if (this.callbacks.onToast) {
@@ -1026,57 +889,12 @@ export class ChatPane {
     }
   }
 
-  async steerText(rawText, { attachmentIds = [] } = {}) {
-    if (this.rewinding || this.forking) {
-      return false;
-    }
-    if (this.session.status === "needs_input") {
-      if (this.callbacks.onToast) {
-        this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
-      }
-      return false;
-    }
-    if (this.session.status !== "running") {
-      return false;
-    }
-    const text = String(rawText ?? "").trim();
-    const cleanAttachmentIds = Array.isArray(attachmentIds)
-      ? attachmentIds.filter((id) => typeof id === "string" && id.trim())
-      : [];
-    if (!text && cleanAttachmentIds.length === 0) {
-      return false;
-    }
-    this.closeMentionMenu();
-    this.closeSlashMenu();
-    this.pinnedToBottom = true;
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      try {
-        const payload = { type: "steer", text };
-        if (cleanAttachmentIds.length > 0) {
-          payload.attachment_ids = cleanAttachmentIds;
-        }
-        this.ws.send(JSON.stringify(payload));
-        return true;
-      } catch (err) {
-        if (this.callbacks.onToast) {
-          this.callbacks.onToast(err.message || "Failed to steer message", "error");
-        }
-        return false;
-      }
-    }
-    try {
-      const body = { text };
-      if (cleanAttachmentIds.length > 0) {
-        body.attachment_ids = cleanAttachmentIds;
-      }
-      await api.steerChatMessage(this.sessionId, body);
-      return true;
-    } catch (err) {
-      if (this.callbacks.onToast) {
-        this.callbacks.onToast(err.message, "error");
-      }
-      return false;
-    }
+  sendText(rawText, options = {}) {
+    return this.dispatchMessage("send", rawText, options);
+  }
+
+  steerText(rawText, options = {}) {
+    return this.dispatchMessage("steer", rawText, options);
   }
 
   async rewindToMessage(messageId) {
@@ -1094,6 +912,9 @@ export class ChatPane {
     let rewoundText = null;
     try {
       const res = await api.rewindChatSession(this.sessionId, { message_id: messageId });
+      if (this.disposed) {
+        return;
+      }
       if (res.session) {
         this.session = { ...this.session, ...res.session };
         if (this.callbacks.onSessionUpdated) {
@@ -1119,15 +940,20 @@ export class ChatPane {
         this.callbacks.onToast("Rewound conversation — edit and resend", "info");
       }
     } catch (err) {
+      if (this.disposed) {
+        return;
+      }
       if (this.callbacks.onToast) {
         this.callbacks.onToast(err.message, "error");
       }
     } finally {
       this.rewinding = false;
-      this.syncComposerControls();
-      this.renderTimeline();
+      if (!this.disposed) {
+        this.syncComposerControls();
+        this.renderTimeline();
+      }
     }
-    if (rewoundText !== null && this.composerInput) {
+    if (!this.disposed && rewoundText !== null && this.composerInput) {
       this.composerInput.value = rewoundText;
       this.autoResizeInput();
       this.composerInput.focus();
@@ -1147,10 +973,16 @@ export class ChatPane {
     this.renderTimeline({ preserveScroll: true });
     try {
       const res = await api.forkChatSession(this.sessionId, { turn_message_id: turnMessageId });
+      if (this.disposed) {
+        return;
+      }
       if (res && res.session && this.callbacks.onSessionForked) {
         await this.callbacks.onSessionForked(res.session);
       }
     } catch (err) {
+      if (this.disposed) {
+        return;
+      }
       if (this.callbacks.onToast) {
         this.callbacks.onToast(err.message || "Failed to fork conversation", "error");
       }
@@ -1185,16 +1017,24 @@ export class ChatPane {
     this.renderTimeline({ preserveScroll: true });
     try {
       await api.resolveApproval(this.sessionId, requestId, decision, { message, answers });
+      if (this.disposed) {
+        return;
+      }
       this.pendingApprovals.delete(requestId);
       this.questionDrafts.delete(requestId);
       this.approvalFeedbackDrafts.delete(requestId);
     } catch (err) {
+      if (this.disposed) {
+        return;
+      }
       if (this.callbacks.onToast) {
         this.callbacks.onToast(err.message, "error");
       }
     } finally {
       this.submittingApprovals.delete(requestId);
-      this.renderTimeline({ preserveScroll: true });
+      if (!this.disposed) {
+        this.renderTimeline({ preserveScroll: true });
+      }
     }
   }
 
@@ -1328,7 +1168,7 @@ export class ChatPane {
       if (bodyEl) {
         bodyEl.classList.toggle("hidden", !nextOpen);
         if (nextOpen) {
-          this.renderMermaidBlocks(bodyEl);
+          this.media.renderMermaidBlocks(bodyEl);
         }
       }
       return;
@@ -1358,7 +1198,7 @@ export class ChatPane {
       const children = key ? this.lastSubagentChildrenByParentId.get(String(key)) || [] : [];
       if (nextOpen && msg) {
         for (const child of children) {
-          this.unmarkNestedHiddenIds(child, this.lastSubagentChildrenByParentId, depth + 1);
+          this.setNestedHiddenIds(child, this.lastSubagentChildrenByParentId, false, depth + 1);
         }
         const bodyHtml = renderSubagentBodyHtml(
           msg,
@@ -1369,11 +1209,11 @@ export class ChatPane {
         );
         if (bodyHtml) {
           cardEl.insertAdjacentHTML("beforeend", bodyHtml);
-          this.renderMermaidBlocks(cardEl);
+          this.media.renderMermaidBlocks(cardEl);
         }
       } else {
         for (const child of children) {
-          this.collectNestedHiddenIds(child, this.lastSubagentChildrenByParentId, depth + 1);
+          this.setNestedHiddenIds(child, this.lastSubagentChildrenByParentId, true, depth + 1);
         }
       }
       return;
@@ -1390,7 +1230,7 @@ export class ChatPane {
     toggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
     bodyEl.classList.toggle("hidden", !nextOpen);
     if (nextOpen) {
-      this.renderMermaidBlocks(bodyEl);
+      this.media.renderMermaidBlocks(bodyEl);
       if (cardEl.classList.contains("chat-tool-card")) {
         const msg = this.messages.find((m) => m.id === id);
         if (msg && msg.kind === "tool_use" && msg.metadata && msg.metadata.output !== undefined) {
@@ -1435,7 +1275,7 @@ export class ChatPane {
 
     if (nextOpen) {
       for (const item of matchedSeg.intermediateItems) {
-        this.unmarkNestedHiddenIds(item, this.lastSubagentChildrenByParentId, 0);
+        this.setNestedHiddenIds(item, this.lastSubagentChildrenByParentId, false, 0);
       }
       const foldInfo = summarizeFoldItems(
         matchedSeg.intermediateItems,
@@ -1445,10 +1285,10 @@ export class ChatPane {
       );
       const bodyHtml = this.renderFoldBodyHtml(matchedSeg, foldInfo);
       foldEl.insertAdjacentHTML("beforeend", bodyHtml);
-      this.renderMermaidBlocks(foldEl);
+      this.media.renderMermaidBlocks(foldEl);
     } else {
       for (const item of matchedSeg.intermediateItems) {
-        this.collectNestedHiddenIds(item, this.lastSubagentChildrenByParentId, 0);
+        this.setNestedHiddenIds(item, this.lastSubagentChildrenByParentId, true, 0);
       }
     }
     this.turnRail.render(this.lastTurns);
@@ -1463,32 +1303,23 @@ export class ChatPane {
       this.turnRail.scheduleScrollSpy();
     });
 
-    const syncComposerTriggers = () => {
-      this.detectMentionTrigger();
-      if (this.mentionState.open) {
-        this.closeSlashMenu();
-      } else {
-        this.detectSlashTrigger();
-      }
-    };
-
     this.composerInput.addEventListener("input", () => {
       this.autoResizeInput();
-      syncComposerTriggers();
+      this.autocomplete.syncTriggers();
     });
 
     this.composerInput.addEventListener("click", () => {
-      if (this.mentionState.open || this.slashState.open) {
-        syncComposerTriggers();
+      if (this.autocomplete.isOpen()) {
+        this.autocomplete.syncTriggers();
       }
     });
 
     this.composerInput.addEventListener("keyup", (event) => {
       if (
-        (this.mentionState.open || this.slashState.open) &&
+        this.autocomplete.isOpen() &&
         (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End")
       ) {
-        syncComposerTriggers();
+        this.autocomplete.syncTriggers();
       }
     });
 
@@ -1582,101 +1413,14 @@ export class ChatPane {
     }
 
     this.composerInput.addEventListener("keydown", (event) => {
-      if (this.mentionState.open && !event.isComposing) {
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          const count = this.mentionState.items.length;
-          if (count > 0) {
-            this.mentionState.selectedIndex = (this.mentionState.selectedIndex + 1) % count;
-            this.renderMentionMenu();
-          }
-          return;
-        }
-        if (event.key === "ArrowUp") {
-          event.preventDefault();
-          const count = this.mentionState.items.length;
-          if (count > 0) {
-            this.mentionState.selectedIndex = (this.mentionState.selectedIndex - 1 + count) % count;
-            this.renderMentionMenu();
-          }
-          return;
-        }
-        if (event.key === "Enter" || event.key === "Tab") {
-          const picked = this.mentionState.items[this.mentionState.selectedIndex];
-          if (picked) {
-            event.preventDefault();
-            this.applyMentionSelection(picked.path);
-            return;
-          }
-        }
-        if (event.key === "Escape") {
-          event.preventDefault();
-          this.closeMentionMenu();
-          return;
-        }
+      if (this.autocomplete.handleKeydown(event)) {
+        return;
       }
-
-      if (this.slashState.open && !event.isComposing) {
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          const count = this.slashState.items.length;
-          if (count > 0) {
-            this.slashState.selectedIndex = (this.slashState.selectedIndex + 1) % count;
-            this.renderSlashMenu();
-          }
-          return;
-        }
-        if (event.key === "ArrowUp") {
-          event.preventDefault();
-          const count = this.slashState.items.length;
-          if (count > 0) {
-            this.slashState.selectedIndex = (this.slashState.selectedIndex - 1 + count) % count;
-            this.renderSlashMenu();
-          }
-          return;
-        }
-        if (event.key === "Enter" || event.key === "Tab") {
-          const picked = this.slashState.items[this.slashState.selectedIndex];
-          if (picked) {
-            event.preventDefault();
-            this.applySlashSelection(picked);
-            return;
-          }
-        }
-        if (event.key === "Escape") {
-          event.preventDefault();
-          this.closeSlashMenu();
-          return;
-        }
-      }
-
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         this.submitFromComposer(this.session.status === "running" ? "steer" : "send");
       }
     });
-
-    this.mentionMenuEl.addEventListener("mousedown", (event) => {
-      const item = event.target.closest('[data-action="pick-mention"]');
-      if (item) {
-        event.preventDefault();
-        this.applyMentionSelection(item.dataset.path);
-      }
-    });
-
-    if (this.slashMenuEl) {
-      this.slashMenuEl.addEventListener("mousedown", (event) => {
-        const item = event.target.closest('[data-action="pick-slash"]');
-        if (item) {
-          event.preventDefault();
-          const idx = Number(item.dataset.index);
-          const picked = this.slashState.items[idx];
-          if (picked) {
-            this.applySlashSelection(picked);
-          }
-        }
-      });
-    }
 
     this.hostEl.addEventListener("change", (event) => {
       const optionInput = event.target.closest('input[data-action="question-option"]');
@@ -1701,30 +1445,17 @@ export class ChatPane {
       const shouldDisarmRewind = Boolean(
         this.armedRewindId && !event.target.closest('[data-action="rewind-message"]')
       );
-      if (this.modelMenuOpen && !event.target.closest(".chat-model-picker")) {
-        this.closeModelMenu();
+      if (this.modelPicker.isOpen() && !event.target.closest(".chat-model-picker")) {
+        this.modelPicker.close();
       }
-      if (this.slashState.open && !event.target.closest(".chat-composer-dock")) {
-        this.closeSlashMenu();
-      }
-      if (this.mentionState.open && !event.target.closest(".chat-composer-dock")) {
-        this.closeMentionMenu();
+      if (this.autocomplete.isOpen() && !event.target.closest(".chat-composer-dock")) {
+        this.autocomplete.closeAll();
       }
       let rewindDisarmed = false;
       try {
         const mermaidToggle = event.target.closest('[data-action="toggle-mermaid-source"]');
         if (mermaidToggle) {
-          const block = mermaidToggle.closest(".md-mermaid-block");
-          if (block) {
-            const canvas = block.querySelector('[data-role="mermaid-canvas"]');
-            const sourceEl = block.querySelector('[data-role="mermaid-source"]');
-            if (canvas && sourceEl) {
-              const showingSource = !sourceEl.classList.contains("hidden");
-              sourceEl.classList.toggle("hidden", showingSource);
-              canvas.classList.toggle("hidden", !showingSource);
-              mermaidToggle.textContent = showingSource ? "Source" : "Diagram";
-            }
-          }
+          this.media.toggleMermaidSource(mermaidToggle);
           return;
         }
 
@@ -1876,7 +1607,7 @@ export class ChatPane {
           const src = previewImg.dataset.src || previewImg.getAttribute("src") || "";
           const filename = previewImg.dataset.filename || previewImg.getAttribute("alt") || "Image";
           if (src) {
-            openImageLightbox(src, filename);
+            openImageLightbox(src, filename, this.sessionId);
           }
           return;
         }
@@ -1904,29 +1635,7 @@ export class ChatPane {
           if (this.rewinding || this.forking) {
             return;
           }
-          this.closeMentionMenu();
-          this.composerInput.focus();
-          const current = this.composerInput.value;
-          const triggerChar = this.session.agent_type === "codex" && current.trim() ? "$" : "/";
-          if (triggerChar === "/") {
-            if (!/^\s*\//.test(current)) {
-              this.composerInput.value = `/${current.replace(/^\s+/, "")}`;
-            }
-            const slashPos = this.composerInput.value.indexOf("/") + 1;
-            this.composerInput.selectionStart = slashPos;
-            this.composerInput.selectionEnd = slashPos;
-          } else {
-            const start = this.composerInput.selectionStart ?? current.length;
-            const before = current.slice(0, start);
-            const after = current.slice(start);
-            const prefix = before && !/\s$/.test(before) ? " $" : "$";
-            this.composerInput.value = `${before}${prefix}${after}`;
-            const caret = before.length + prefix.length;
-            this.composerInput.selectionStart = caret;
-            this.composerInput.selectionEnd = caret;
-          }
-          this.autoResizeInput();
-          this.detectSlashTrigger();
+          this.autocomplete.triggerSlash();
           return;
         }
 
@@ -1935,57 +1644,35 @@ export class ChatPane {
           if (this.rewinding || this.forking) {
             return;
           }
-          this.closeSlashMenu();
-          this.composerInput.focus();
-          const start = this.composerInput.selectionStart ?? this.composerInput.value.length;
-          const before = this.composerInput.value.slice(0, start);
-          const after = this.composerInput.value.slice(start);
-          const prefix = before && !/\s$/.test(before) ? " @" : "@";
-          this.composerInput.value = `${before}${prefix}${after}`;
-          const caret = before.length + prefix.length;
-          this.composerInput.selectionStart = caret;
-          this.composerInput.selectionEnd = caret;
-          this.autoResizeInput();
-          this.detectMentionTrigger();
+          this.autocomplete.triggerMention();
           return;
         }
 
         const modelToggle = event.target.closest('[data-action="toggle-model-menu"]');
         if (modelToggle) {
           event.stopPropagation();
-          if (this.modelMenuOpen) {
-            this.closeModelMenu();
-          } else {
-            this.openModelMenu();
-          }
+          this.modelPicker.toggle();
           return;
         }
 
         const pickModelBtn = event.target.closest('[data-action="pick-model"]');
         if (pickModelBtn) {
           event.stopPropagation();
-          const chosen = pickModelBtn.dataset.model ?? "";
-          await this.selectModel(chosen);
+          await this.modelPicker.selectModel(pickModelBtn.dataset.model ?? "");
           return;
         }
 
         const pickEffortBtn = event.target.closest('[data-action="pick-effort"]');
         if (pickEffortBtn) {
           event.stopPropagation();
-          const chosenEffort = pickEffortBtn.dataset.effort ?? "";
-          await this.selectReasoningEffort(chosenEffort);
+          await this.modelPicker.selectReasoningEffort(pickEffortBtn.dataset.effort ?? "");
           return;
         }
 
         const applyCustomModelBtn = event.target.closest('[data-action="apply-custom-model"]');
         if (applyCustomModelBtn) {
           event.stopPropagation();
-          const customInput = this.modelMenuEl.querySelector('[data-testid="chat-model-custom-input"]');
-          const chosen = customInput ? customInput.value.trim() : "";
-          if (chosen) {
-            saveCustomModel(this.session.agent_type, chosen);
-            await this.selectModel(chosen);
-          }
+          await this.modelPicker.applyCustomModelFromInput();
           return;
         }
 
@@ -2016,22 +1703,6 @@ export class ChatPane {
       }
     });
 
-    this.modelMenuEl.addEventListener("keydown", async (event) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        this.closeModelMenu();
-        return;
-      }
-      if (event.key === "Enter" && event.target.matches('[data-testid="chat-model-custom-input"]')) {
-        event.preventDefault();
-        const chosen = event.target.value.trim();
-        if (chosen) {
-          saveCustomModel(this.session.agent_type, chosen);
-          await this.selectModel(chosen);
-        }
-      }
-    });
-
     this.permissionSelect.addEventListener("change", async () => {
       const nextMode = this.permissionSelect.value;
       const prevMode = this.session.permission_mode || "default";
@@ -2039,10 +1710,16 @@ export class ChatPane {
       this.syncComposerControls();
       try {
         const res = await api.updateSession(this.sessionId, { permission_mode: nextMode });
+        if (this.disposed) {
+          return;
+        }
         if (res.session && this.callbacks.onSessionUpdated) {
           this.callbacks.onSessionUpdated(res.session);
         }
       } catch (err) {
+        if (this.disposed) {
+          return;
+        }
         this.session.permission_mode = prevMode;
         this.syncComposerControls();
         if (this.callbacks.onToast) {
@@ -2050,336 +1727,6 @@ export class ChatPane {
         }
       }
     });
-  }
-
-  detectMentionTrigger() {
-    const val = this.composerInput.value;
-    const caret = this.composerInput.selectionStart ?? val.length;
-    const beforeCaret = val.slice(0, caret);
-    const match = beforeCaret.match(/(?:^|\s)@([^\s@]*)$/);
-    if (!match) {
-      this.closeMentionMenu();
-      return;
-    }
-    const query = match[1];
-    const startIdx = caret - query.length - 1;
-    this.mentionState.open = true;
-    this.mentionState.query = query;
-    this.mentionState.startIdx = startIdx;
-    this.mentionState.endIdx = caret;
-    this.mentionState.selectedIndex = 0;
-    this.scheduleMentionQuery(query);
-  }
-
-  scheduleMentionQuery(query) {
-    if (this.mentionState.debounceTimer) {
-      window.clearTimeout(this.mentionState.debounceTimer);
-    }
-    this.mentionState.loading = true;
-    this.renderMentionMenu();
-    this.mentionState.debounceTimer = window.setTimeout(async () => {
-      this.mentionState.debounceTimer = null;
-      const reqId = ++this.mentionState.requestSeq;
-      try {
-        const res = await api.listWorktreeFiles(this.session.worktree_id, { q: query || "" });
-        if (this.disposed || reqId !== this.mentionState.requestSeq || !this.mentionState.open) {
-          return;
-        }
-        const entries = (res.entries || []).filter((e) => e.type !== "dir").slice(0, 12);
-        this.mentionState.items = entries;
-        this.mentionState.selectedIndex = 0;
-      } catch {
-        if (reqId === this.mentionState.requestSeq) {
-          this.mentionState.items = [];
-        }
-      } finally {
-        if (reqId === this.mentionState.requestSeq) {
-          this.mentionState.loading = false;
-          this.renderMentionMenu();
-        }
-      }
-    }, 90);
-  }
-
-  renderMentionMenu() {
-    if (!this.mentionState.open) {
-      this.mentionMenuEl.classList.add("hidden");
-      this.mentionMenuEl.innerHTML = "";
-      return;
-    }
-    this.mentionMenuEl.classList.remove("hidden");
-    if (this.mentionState.loading && this.mentionState.items.length === 0) {
-      this.mentionMenuEl.innerHTML = `<div class="chat-mention-empty">Searching worktree files...</div>`;
-      return;
-    }
-    if (this.mentionState.items.length === 0) {
-      this.mentionMenuEl.innerHTML = `<div class="chat-mention-empty">No matching files</div>`;
-      return;
-    }
-    this.mentionMenuEl.innerHTML = this.mentionState.items
-      .map((entry, idx) => {
-        const active = idx === this.mentionState.selectedIndex ? " active" : "";
-        return `
-          <button
-            type="button"
-            class="chat-mention-item${active}"
-            data-action="pick-mention"
-            data-path="${escapeHtml(entry.path)}"
-          >
-            ${FILE_ICON_SVG}
-            <span class="chat-mention-path">${escapeHtml(entry.path)}</span>
-          </button>
-        `;
-      })
-      .join("");
-  }
-
-  applyMentionSelection(filePath) {
-    const val = this.composerInput.value;
-    const before = val.slice(0, this.mentionState.startIdx);
-    const after = val.slice(this.mentionState.endIdx);
-    const inserted = `@${filePath} `;
-    this.composerInput.value = `${before}${inserted}${after}`;
-    const nextCaret = before.length + inserted.length;
-    this.composerInput.focus();
-    this.composerInput.selectionStart = nextCaret;
-    this.composerInput.selectionEnd = nextCaret;
-    this.autoResizeInput();
-    this.closeMentionMenu();
-  }
-
-  closeMentionMenu() {
-    this.mentionState.open = false;
-    this.mentionState.items = [];
-    if (this.mentionState.debounceTimer) {
-      window.clearTimeout(this.mentionState.debounceTimer);
-      this.mentionState.debounceTimer = null;
-    }
-    if (this.mentionMenuEl) {
-      this.mentionMenuEl.classList.add("hidden");
-      this.mentionMenuEl.innerHTML = "";
-    }
-  }
-
-  detectSlashTrigger() {
-    if (!this.composerInput || !this.slashMenuEl) {
-      return;
-    }
-    const val = this.composerInput.value;
-    const caret = this.composerInput.selectionStart ?? val.length;
-    const beforeCaret = val.slice(0, caret);
-    const slashMatch = beforeCaret.match(/^\s*\/([^\s/]*)$/);
-    const dollarMatch =
-      !slashMatch && this.session.agent_type === "codex"
-        ? beforeCaret.match(/(?:^|\s)\$([^\s$]*)$/)
-        : null;
-
-    let trigger = "/";
-    let query = "";
-    if (slashMatch) {
-      trigger = "/";
-      query = slashMatch[1];
-    } else if (dollarMatch) {
-      trigger = "$";
-      query = dollarMatch[1];
-    } else {
-      this.closeSlashMenu();
-      return;
-    }
-
-    const startIdx = caret - query.length - 1;
-    this.slashState.open = true;
-    this.slashState.trigger = trigger;
-    this.slashState.query = query;
-    this.slashState.startIdx = startIdx;
-    this.slashState.endIdx = caret;
-    this.slashState.selectedIndex = 0;
-    this.ensureSlashCommandsLoaded();
-    this.updateSlashMatches();
-  }
-
-  ensureSlashCommandsLoaded() {
-    const now = Date.now();
-    if (
-      this.slashState.loaded &&
-      (this.slashState.allCommands.length > 0 || now < this.slashState.emptyRetryAfter)
-    ) {
-      return;
-    }
-    if (this.slashState.inFlightPromise) {
-      return;
-    }
-    this.slashState.loading = true;
-    const req = api
-      .listSessionCommands(this.sessionId)
-      .then((res) => {
-        if (this.disposed) {
-          return;
-        }
-        const list = res && Array.isArray(res.commands) ? res.commands : [];
-        this.slashState.allCommands = list;
-        this.slashState.loaded = true;
-        this.slashState.emptyRetryAfter = list.length > 0 ? 0 : Date.now() + 15000;
-      })
-      .catch(() => {
-        if (this.disposed) {
-          return;
-        }
-        this.slashState.allCommands = [];
-        this.slashState.loaded = true;
-        this.slashState.emptyRetryAfter = Date.now() + 15000;
-      })
-      .finally(() => {
-        this.slashState.inFlightPromise = null;
-        this.slashState.loading = false;
-        if (!this.disposed && this.slashState.open) {
-          this.updateSlashMatches();
-        }
-      });
-    this.slashState.inFlightPromise = req;
-  }
-
-  updateSlashMatches() {
-    const needle = String(this.slashState.query || "").trim().toLowerCase();
-    const all = this.slashState.allCommands || [];
-    let matched = [];
-    if (!needle) {
-      matched = all.slice(0, 48);
-    } else {
-      const scored = [];
-      for (const cmd of all) {
-        const name = String(cmd.name || "").toLowerCase();
-        const aliases = Array.isArray(cmd.aliases)
-          ? cmd.aliases.map((a) => String(a || "").toLowerCase())
-          : [];
-        const desc = String(cmd.description || "").toLowerCase();
-        let rank = -1;
-        if (name.startsWith(needle) || aliases.some((a) => a.startsWith(needle))) {
-          rank = 0;
-        } else if (name.includes(needle) || aliases.some((a) => a.includes(needle))) {
-          rank = 1;
-        } else if (desc.includes(needle)) {
-          rank = 2;
-        }
-        if (rank >= 0) {
-          scored.push({ rank, cmd });
-        }
-      }
-      scored.sort((a, b) => a.rank - b.rank || String(a.cmd.name).localeCompare(String(b.cmd.name)));
-      matched = scored.slice(0, 24).map((s) => s.cmd);
-    }
-    this.slashState.items = matched;
-    if (this.slashState.selectedIndex >= matched.length) {
-      this.slashState.selectedIndex = 0;
-    }
-    this.renderSlashMenu();
-  }
-
-  renderSlashMenu() {
-    if (!this.slashMenuEl) {
-      return;
-    }
-    if (!this.slashState.open) {
-      this.slashMenuEl.classList.add("hidden");
-      this.slashMenuEl.innerHTML = "";
-      return;
-    }
-    this.slashMenuEl.classList.remove("hidden");
-    const agentLabel =
-      this.session.agent_type === "claude"
-        ? "Claude"
-        : this.session.agent_type === "codex"
-          ? "Codex"
-          : this.session.agent_type || "Agent";
-
-    if (this.slashState.loading && this.slashState.allCommands.length === 0) {
-      this.slashMenuEl.innerHTML = `<div class="chat-mention-empty">Loading available ${escapeHtml(agentLabel)} commands...</div>`;
-      return;
-    }
-    if (this.slashState.items.length === 0) {
-      const typed = `${this.slashState.trigger}${this.slashState.query || ""}`;
-      const noun = this.session.agent_type === "codex" ? "skill" : "command";
-      this.slashMenuEl.innerHTML = `<div class="chat-mention-empty" data-testid="chat-slash-empty">No matching ${escapeHtml(noun)} for "${escapeHtml(typed)}" in this ${escapeHtml(agentLabel)} environment</div>`;
-      return;
-    }
-
-    const heading =
-      this.session.agent_type === "codex"
-        ? `Codex Skills (${this.slashState.items.length})`
-        : `Claude Commands (${this.slashState.items.length})`;
-    const itemsHtml = this.slashState.items
-      .map((cmd, idx) => {
-        const active = idx === this.slashState.selectedIndex ? " active" : "";
-        const token = cmd.insert_text || `${cmd.prefix || "/"}${cmd.name}`;
-        const hintHtml = cmd.argument_hint
-          ? `<span class="chat-slash-hint">${escapeHtml(cmd.argument_hint)}</span>`
-          : "";
-        const scopeHtml =
-          cmd.scope && cmd.scope !== "builtin"
-            ? `<span class="chat-slash-scope">${escapeHtml(cmd.scope)}</span>`
-            : "";
-        const descHtml = cmd.description
-          ? `<div class="chat-slash-desc">${escapeHtml(cmd.description)}</div>`
-          : "";
-        return `
-          <button
-            type="button"
-            class="chat-slash-item${active}"
-            data-action="pick-slash"
-            data-index="${idx}"
-            data-command="${escapeHtml(cmd.name)}"
-            data-testid="chat-slash-item"
-          >
-            <div class="chat-slash-item-top">
-              <span class="chat-slash-cmd">${escapeHtml(token)}</span>
-              ${hintHtml}
-              ${scopeHtml}
-            </div>
-            ${descHtml}
-          </button>
-        `;
-      })
-      .join("");
-
-    this.slashMenuEl.innerHTML = `
-      <div class="chat-slash-header">
-        <span>${escapeHtml(heading)}</span>
-        <span class="mono">Tab / Enter</span>
-      </div>
-      ${itemsHtml}
-    `;
-
-    const activeEl = this.slashMenuEl.querySelector(".chat-slash-item.active");
-    if (activeEl && typeof activeEl.scrollIntoView === "function") {
-      activeEl.scrollIntoView({ block: "nearest" });
-    }
-  }
-
-  applySlashSelection(cmd) {
-    if (!cmd || !this.composerInput) {
-      return;
-    }
-    const val = this.composerInput.value;
-    const before = val.slice(0, this.slashState.startIdx);
-    const after = val.slice(this.slashState.endIdx);
-    const token = cmd.insert_text || `${cmd.prefix || "/"}${cmd.name}`;
-    const inserted = `${token} `;
-    this.composerInput.value = `${before}${inserted}${after}`;
-    const nextCaret = before.length + inserted.length;
-    this.composerInput.focus();
-    this.composerInput.selectionStart = nextCaret;
-    this.composerInput.selectionEnd = nextCaret;
-    this.autoResizeInput();
-    this.closeSlashMenu();
-  }
-
-  closeSlashMenu() {
-    this.slashState.open = false;
-    this.slashState.items = [];
-    if (this.slashMenuEl) {
-      this.slashMenuEl.classList.add("hidden");
-      this.slashMenuEl.innerHTML = "";
-    }
   }
 
   setConnectionState(nextState) {
@@ -2449,12 +1796,22 @@ export class ChatPane {
       if (!didOpen && event.code === 1006) {
         this.consecutiveFailedOpens += 1;
         if (this.consecutiveFailedOpens >= MAX_CONSECUTIVE_FAILED_OPENS) {
-          this.handleFailedOpensCap();
+          this.setConnectionState("closed");
+          checkWsFailureRecovery(
+            this.consecutiveFailedOpens,
+            MAX_CONSECUTIVE_FAILED_OPENS,
+            this.callbacks.onAuthExpired,
+            {
+              isAborted: () => this.disposed,
+              sessionId: this.sessionId,
+              onSessionMissing: this.callbacks.onSessionMissing,
+            }
+          );
           return;
         }
       }
 
-      const delay = Math.min(500 * 2 ** this.reconnectAttempt, 5000);
+      const delay = computeWsBackoffMs(this.reconnectAttempt);
       this.reconnectAttempt += 1;
       this.setConnectionState("reconnecting");
       this.reconnectTimer = window.setTimeout(() => {
@@ -2463,35 +1820,38 @@ export class ChatPane {
     };
   }
 
-  async handleFailedOpensCap() {
-    this.setConnectionState("closed");
-    if (this.disposed) {
+  upsertMessage(incoming) {
+    const next = { ...incoming };
+    const existingIdx = this.messages.findIndex((m) => m.id === next.id);
+    const nextSeq = Number(next.seq);
+    const hasNextSeq = next.seq !== undefined && next.seq !== null && Number.isFinite(nextSeq);
+    if (existingIdx >= 0) {
+      const prev = this.messages[existingIdx];
+      const prevSeq = Number(prev.seq);
+      const sameOrder =
+        !hasNextSeq ||
+        (prev.seq !== undefined && prev.seq !== null && Number.isFinite(prevSeq) && prevSeq === nextSeq);
+      if (sameOrder) {
+        this.messages[existingIdx] = next;
+        return;
+      }
+      this.messages.splice(existingIdx, 1);
+    }
+    if (!hasNextSeq || this.messages.length === 0) {
+      this.messages.push(next);
       return;
     }
-    try {
-      const authStatus = await api.getAuthStatus();
-      if (this.disposed) {
-        return;
+    let insertAt = this.messages.length;
+    while (insertAt > 0) {
+      const prev = this.messages[insertAt - 1];
+      const prevSeq = Number(prev.seq);
+      if (prev.seq !== undefined && prev.seq !== null && Number.isFinite(prevSeq) && prevSeq > nextSeq) {
+        insertAt -= 1;
+      } else {
+        break;
       }
-      if (authStatus.auth_required && !authStatus.authenticated) {
-        if (this.callbacks.onAuthExpired) {
-          this.callbacks.onAuthExpired();
-        }
-        return;
-      }
-    } catch {
-      return;
     }
-    try {
-      const sessionsRes = await api.listSessions();
-      if (this.disposed) {
-        return;
-      }
-      const exists = (sessionsRes.sessions || []).some((s) => s.id === this.sessionId);
-      if (!exists && this.callbacks.onSessionMissing) {
-        this.callbacks.onSessionMissing(this.sessionId);
-      }
-    } catch {}
+    this.messages.splice(insertAt, 0, next);
   }
 
   handleWsEvent(event) {
@@ -2499,10 +1859,6 @@ export class ChatPane {
       this.clearArmedRewind();
       if (event.session) {
         this.session = { ...this.session, ...event.session };
-        this.syncComposerControls();
-        if (this.callbacks.onSessionUpdated) {
-          this.callbacks.onSessionUpdated(this.session);
-        }
       }
       this.messages = Array.isArray(event.messages) ? event.messages.map((m) => ({ ...m })) : [];
       this.pendingApprovals.clear();
@@ -2532,9 +1888,13 @@ export class ChatPane {
             : "";
       this.todos = Array.isArray(event.todos) ? event.todos : [];
       this.todosExplanation = typeof event.todos_explanation === "string" ? event.todos_explanation : "";
+      this.syncComposerControls();
       this.renderContextUsage();
       this.renderTodoDock();
       this.renderTimeline();
+      if (event.session && this.callbacks.onSessionUpdated) {
+        this.callbacks.onSessionUpdated(this.session);
+      }
       return;
     }
 
@@ -2557,14 +1917,8 @@ export class ChatPane {
       return;
     }
 
-    if (event.type === "message_added" && event.message) {
-      const incoming = { ...event.message };
-      const idx = this.messages.findIndex((m) => m.id === incoming.id);
-      if (idx >= 0) {
-        this.messages[idx] = incoming;
-      } else {
-        this.messages.push(incoming);
-      }
+    if ((event.type === "message_added" || event.type === "message_updated") && event.message) {
+      this.upsertMessage(event.message);
       this.renderTimeline();
       return;
     }
@@ -2598,18 +1952,6 @@ export class ChatPane {
       } else if (this.pinnedToBottom) {
         this.scrollToBottom();
       }
-      return;
-    }
-
-    if (event.type === "message_updated" && event.message) {
-      const incoming = { ...event.message };
-      const idx = this.messages.findIndex((m) => m.id === incoming.id);
-      if (idx >= 0) {
-        this.messages[idx] = incoming;
-      } else {
-        this.messages.push(incoming);
-      }
-      this.renderTimeline();
       return;
     }
 
@@ -2680,6 +2022,14 @@ export class ChatPane {
     const outputText = String((msg.metadata && msg.metadata.output) || "");
     let outputEl = cardEl.querySelector('[data-role="tool-output"]');
     if (!outputEl) {
+      if (cardEl.classList.contains("chat-subagent-card")) {
+        const resultEl = cardEl.querySelector(":scope > .chat-subagent-body .chat-subagent-result");
+        if (resultEl) {
+          resultEl.innerHTML = renderMarkdown(outputText);
+          this.media.renderMermaidBlocks(resultEl);
+        }
+        return;
+      }
       const detailEl = cardEl.querySelector(":scope > .chat-tool-detail");
       if (!detailEl) {
         return;
@@ -2693,6 +2043,16 @@ export class ChatPane {
     }
     if (outputEl) {
       outputEl.textContent = outputText;
+      if (msg.metadata && msg.metadata.output_truncated) {
+        const sectionEl = outputEl.closest('[data-role="tool-output-section"]') || outputEl.parentElement;
+        if (sectionEl && !sectionEl.querySelector(".chat-tool-truncated")) {
+          const note = document.createElement("div");
+          note.className = "chat-tool-truncated";
+          note.dataset.testid = "chat-output-truncated";
+          note.textContent = "Output truncated (showing tail)";
+          sectionEl.appendChild(note);
+        }
+      }
     }
   }
 
@@ -2712,7 +2072,7 @@ export class ChatPane {
       const prose = el.querySelector('[data-role="prose"]');
       if (prose) {
         prose.innerHTML = renderMarkdown(msg.content || "");
-        this.renderMermaidBlocks(prose);
+        this.media.renderMermaidBlocks(prose);
         return true;
       }
     }
@@ -2720,7 +2080,7 @@ export class ChatPane {
       const body = el.querySelector('[data-role="thinking-body"]');
       if (body) {
         body.innerHTML = renderMarkdown(msg.content || "");
-        this.renderMermaidBlocks(body);
+        this.media.renderMermaidBlocks(body);
         return true;
       }
     }
@@ -2728,7 +2088,7 @@ export class ChatPane {
       const body = el.querySelector('[data-role="plan-body"]');
       if (body) {
         body.innerHTML = renderMarkdown(msg.content || "");
-        this.renderMermaidBlocks(body);
+        this.media.renderMermaidBlocks(body);
         return true;
       }
     }
@@ -2751,11 +2111,15 @@ export class ChatPane {
     this.renderTimeline({ preserveScroll: true });
   }
 
-  collectNestedHiddenIds(msg, subagentChildrenByParentId, depth = 0) {
+  setNestedHiddenIds(msg, subagentChildrenByParentId, hidden, depth = 0) {
     if (!msg) {
       return;
     }
-    this.hiddenMessageIds.add(msg.id);
+    if (hidden) {
+      this.hiddenMessageIds.add(msg.id);
+    } else {
+      this.hiddenMessageIds.delete(msg.id);
+    }
     if (!subagentChildrenByParentId || depth >= 4) {
       return;
     }
@@ -2769,29 +2133,7 @@ export class ChatPane {
       return;
     }
     for (const child of children) {
-      this.collectNestedHiddenIds(child, subagentChildrenByParentId, depth + 1);
-    }
-  }
-
-  unmarkNestedHiddenIds(msg, subagentChildrenByParentId, depth = 0) {
-    if (!msg) {
-      return;
-    }
-    this.hiddenMessageIds.delete(msg.id);
-    if (!subagentChildrenByParentId || depth >= 4) {
-      return;
-    }
-    const meta = msg.metadata || {};
-    const key = meta.tool_use_id || meta.item_id;
-    if (!key) {
-      return;
-    }
-    const children = subagentChildrenByParentId.get(String(key));
-    if (!Array.isArray(children)) {
-      return;
-    }
-    for (const child of children) {
-      this.unmarkNestedHiddenIds(child, subagentChildrenByParentId, depth + 1);
+      this.setNestedHiddenIds(child, subagentChildrenByParentId, hidden, depth + 1);
     }
   }
 
@@ -2920,7 +2262,7 @@ export class ChatPane {
           );
           if (!isOpen) {
             for (const item of seg.intermediateItems) {
-              this.collectNestedHiddenIds(item, subagentChildrenByParentId, 0);
+              this.setNestedHiddenIds(item, subagentChildrenByParentId, true, 0);
             }
           }
           const bodyHtml = isOpen ? this.renderFoldBodyHtml(seg, foldInfo) : "";
@@ -3013,7 +2355,7 @@ export class ChatPane {
 
     this.timelineEl.innerHTML = `<div class="chat-timeline-inner">${parts.join("")}</div>`;
     this.turnRail.render(turns);
-    this.renderMermaidBlocks();
+    this.media.renderMermaidBlocks(this.timelineEl);
 
     if (preserveScroll) {
       this.timelineEl.scrollTop = prevScrollTop;
@@ -3026,380 +2368,19 @@ export class ChatPane {
 
   setTheme(themeName) {
     this.theme = themeName === "light" ? "light" : "dark";
-    this.renderMermaidBlocks();
-  }
-
-  renderMermaidBlocks(rootEl = this.timelineEl) {
-    if (!rootEl || this.disposed) {
-      return;
-    }
-    const currentTheme = this.theme || getDocumentTheme();
-    const mermaidApi =
-      typeof window !== "undefined" &&
-      window.mermaid &&
-      typeof window.mermaid.render === "function"
-        ? window.mermaid
-        : null;
-    const blocks = rootEl.querySelectorAll(".md-mermaid-block");
-    if (blocks.length === 0) {
-      return;
-    }
-
-    const pending = [];
-    for (const block of blocks) {
-      if (block.dataset.mermaidIncomplete === "1") {
-        continue;
-      }
-      if (block.dataset.mermaidTheme === currentTheme && block.dataset.mermaidRendered === "1") {
-        continue;
-      }
-      const source = block.dataset.mermaidSource || "";
-      const canvas = block.querySelector('[data-role="mermaid-canvas"]');
-      if (!canvas) {
-        continue;
-      }
-      if (!source.trim()) {
-        canvas.innerHTML = `<pre class="md-pre md-mermaid-fallback"><code></code></pre>`;
-        block.dataset.mermaidTheme = currentTheme;
-        block.dataset.mermaidRendered = "1";
-        continue;
-      }
-      const cacheKey = `${currentTheme}\0${source}`;
-      const cachedSvg = MERMAID_SVG_CACHE.get(cacheKey);
-      if (cachedSvg) {
-        canvas.innerHTML = cachedSvg;
-        block.dataset.mermaidTheme = currentTheme;
-        block.dataset.mermaidRendered = "1";
-        continue;
-      }
-      if (!mermaidApi) {
-        canvas.innerHTML = `<pre class="md-pre md-mermaid-fallback"><code>${escapeHtml(source)}</code></pre>`;
-        block.dataset.mermaidTheme = currentTheme;
-        block.dataset.mermaidRendered = "1";
-        continue;
-      }
-      pending.push({ block, canvas, source, cacheKey, currentTheme });
-    }
-
-    if (pending.length > 0) {
-      this.renderMermaidPending(mermaidApi, pending);
-    }
-  }
-
-  renderMermaidPending(mermaidApi, pending) {
-    mermaidRenderChain = mermaidRenderChain
-      .then(async () => {
-        for (const item of pending) {
-          if (this.disposed || !item.block.isConnected) {
-            continue;
-          }
-          const activeTheme = this.theme || getDocumentTheme();
-          if (activeTheme !== item.currentTheme) {
-            continue;
-          }
-          const cachedSvg = MERMAID_SVG_CACHE.get(item.cacheKey);
-          if (cachedSvg) {
-            item.canvas.innerHTML = cachedSvg;
-            item.block.dataset.mermaidTheme = item.currentTheme;
-            item.block.dataset.mermaidRendered = "1";
-            continue;
-          }
-          const mermaidTheme = item.currentTheme === "light" ? "default" : "dark";
-          if (mermaidInitTheme !== mermaidTheme && typeof mermaidApi.initialize === "function") {
-            mermaidApi.initialize({
-              startOnLoad: false,
-              securityLevel: "strict",
-              theme: mermaidTheme,
-            });
-            mermaidInitTheme = mermaidTheme;
-          }
-          const renderId = `orca-mmd-${++mermaidRenderSeq}`;
-          try {
-            const result = await mermaidApi.render(renderId, item.source);
-            const svg = typeof result === "string" ? result : result && result.svg;
-            if (!svg) {
-              throw new Error("Empty mermaid SVG");
-            }
-            setCachedMermaidSvg(item.cacheKey, svg);
-            if (!this.disposed && item.block.isConnected && (this.theme || getDocumentTheme()) === item.currentTheme) {
-              item.canvas.innerHTML = svg;
-              item.block.dataset.mermaidTheme = item.currentTheme;
-              item.block.dataset.mermaidRendered = "1";
-              if (this.pinnedToBottom) {
-                this.scrollToBottom();
-              }
-            }
-          } catch {
-            cleanupMermaidArtifacts(renderId);
-            if (!this.disposed && item.block.isConnected) {
-              item.canvas.innerHTML = `<pre class="md-pre md-mermaid-fallback"><code>${escapeHtml(item.source)}</code></pre>`;
-            }
-          }
-        }
-      })
-      .catch(() => {});
-  }
-
-  getModelEntries() {
-    const agentType = this.session.agent_type;
-    const rawServer =
-      this.callbacks.getAvailableModels ? this.callbacks.getAvailableModels(agentType) || [] : [];
-    const savedCustom = loadSavedCustomModels(agentType);
-    const seenKeys = new Set();
-    const merged = [];
-    const pushEntry = (raw) => {
-      const entry =
-        typeof raw === "string"
-          ? {
-              id: raw.trim(),
-              display_name: raw.trim(),
-              resolved_model: "",
-              description: "",
-              supported_efforts: [],
-              default_effort: "",
-              is_default: false,
-            }
-          : raw && typeof raw === "object"
-            ? {
-                id: String(raw.id || "").trim(),
-                display_name: String(raw.display_name || raw.id || "").trim(),
-                resolved_model: String(raw.resolved_model || "").trim(),
-                description: String(raw.description || "").trim(),
-                supported_efforts: Array.isArray(raw.supported_efforts) ? raw.supported_efforts : [],
-                default_effort: String(raw.default_effort || "").trim(),
-                is_default: Boolean(raw.is_default),
-              }
-            : null;
-      if (!entry || !entry.id) {
-        return;
-      }
-      if (seenKeys.has(entry.id) || (entry.resolved_model && seenKeys.has(entry.resolved_model))) {
-        return;
-      }
-      seenKeys.add(entry.id);
-      if (entry.resolved_model) {
-        seenKeys.add(entry.resolved_model);
-      }
-      merged.push(entry);
-    };
-    for (const m of rawServer) {
-      pushEntry(m);
-    }
-    for (const m of savedCustom) {
-      pushEntry(m);
-    }
-    if (this.session.model) {
-      pushEntry(this.session.model);
-    }
-    return merged;
-  }
-
-  findModelEntry(modelId) {
-    const target = String(modelId || "").trim();
-    if (!target) {
-      return null;
-    }
-    const entries = this.getModelEntries();
-    return entries.find((m) => m.id === target) || entries.find((m) => m.resolved_model === target) || null;
-  }
-
-  getSupportedEfforts(entries) {
-    const currentEntry =
-      this.findModelEntry(this.session.model) || this.findModelEntry(this.session.resolved_model);
-    if (currentEntry && currentEntry.supported_efforts.length > 0) {
-      return currentEntry.supported_efforts;
-    }
-    const defaultEntry = entries.find((m) => m.is_default && m.supported_efforts.length > 0);
-    if (defaultEntry) {
-      return defaultEntry.supported_efforts;
-    }
-    const union = [];
-    const seen = new Set();
-    for (const entry of entries) {
-      for (const eff of entry.supported_efforts || []) {
-        if (eff && !seen.has(eff)) {
-          seen.add(eff);
-          union.push(eff);
-        }
-      }
-    }
-    return union;
-  }
-
-  renderModelMenu() {
-    if (!this.modelMenuEl) {
-      return;
-    }
-    const current = String(this.session.model || "").trim();
-    const resolvedModel = String(this.session.resolved_model || "").trim();
-    const currentEffort = String(this.session.reasoning_effort || "").trim();
-    const entries = this.getModelEntries();
-    const supportedEfforts = this.getSupportedEfforts(entries);
-
-    let activeEntryIdx = -1;
-    if (current) {
-      activeEntryIdx = entries.findIndex((entry) => entry.id === current);
-      if (activeEntryIdx === -1) {
-        activeEntryIdx = entries.findIndex((entry) => entry.resolved_model === current);
-      }
-    }
-
-    const itemsHtml = [
-      `<button type="button" class="chat-model-option ${!current ? "active" : ""}" data-action="pick-model" data-model="" data-testid="model-option-default">
-        <span class="chat-model-opt-label">
-          <span class="chat-model-opt-name">Default (CLI config)</span>
-          ${!current && resolvedModel ? `<span class="chat-model-opt-raw mono">${escapeHtml(resolvedModel)}</span>` : ""}
-        </span>
-        <span class="chat-model-opt-check">${!current ? "✓" : ""}</span>
-      </button>`,
-      ...entries.map((entry, idx) => {
-        const isCurrent = Boolean(current) && idx === activeEntryIdx;
-        const subParts = [];
-        if (entry.resolved_model && entry.resolved_model !== entry.display_name) {
-          subParts.push(entry.resolved_model);
-        } else if (entry.id !== entry.display_name) {
-          subParts.push(entry.id);
-        }
-        if (entry.is_default) {
-          subParts.push("default");
-        }
-        const subText = subParts.join(" · ");
-        return `<button type="button" class="chat-model-option ${isCurrent ? "active" : ""}" data-action="pick-model" data-model="${escapeHtml(entry.id)}" title="${escapeHtml(entry.description || entry.id)}">
-          <span class="chat-model-opt-label">
-            <span class="chat-model-opt-name">${escapeHtml(entry.display_name)}</span>
-            ${subText ? `<span class="chat-model-opt-raw mono">${escapeHtml(subText)}</span>` : ""}
-          </span>
-          <span class="chat-model-opt-check">${isCurrent ? "✓" : ""}</span>
-        </button>`;
-      }),
-    ].join("");
-
-    let effortSectionHtml = "";
-    if (supportedEfforts.length > 0) {
-      const effortButtons = [
-        `<button type="button" class="chat-effort-pill ${!currentEffort ? "active" : ""}" data-action="pick-effort" data-effort="" data-testid="effort-option-default">Default</button>`,
-        ...supportedEfforts.map(
-          (level) =>
-            `<button type="button" class="chat-effort-pill ${currentEffort === level ? "active" : ""}" data-action="pick-effort" data-effort="${escapeHtml(level)}" data-testid="effort-option-${escapeHtml(level)}">${escapeHtml(level)}</button>`
-        ),
-      ].join("");
-      effortSectionHtml = `
-        <div class="chat-effort-section">
-          <div class="chat-model-menu-header">Reasoning Effort</div>
-          <div class="chat-effort-pills">${effortButtons}</div>
-        </div>
-      `;
-    }
-
-    this.modelMenuEl.innerHTML = `
-      <div class="chat-model-menu-header">Model (${escapeHtml(this.session.agent_type)})</div>
-      <div class="chat-model-list">${itemsHtml}</div>
-      ${effortSectionHtml}
-      <div class="chat-model-custom-row">
-        <input type="text" class="chat-model-custom-input mono" data-testid="chat-model-custom-input" placeholder="Custom model ID..." />
-        <button type="button" class="btn btn-sm" data-action="apply-custom-model" data-testid="chat-model-custom-apply">Use</button>
-      </div>
-    `;
-  }
-
-  openModelMenu() {
-    if (!this.modelMenuEl || this.isBusy()) {
-      return;
-    }
-    this.closeMentionMenu();
-    this.closeSlashMenu();
-    this.modelMenuOpen = true;
-    this.renderModelMenu();
-    this.modelMenuEl.classList.remove("hidden");
-  }
-
-  closeModelMenu() {
-    this.modelMenuOpen = false;
-    if (this.modelMenuEl) {
-      this.modelMenuEl.classList.add("hidden");
-    }
-  }
-
-  async selectModel(nextModel) {
-    if (this.isBusy()) {
-      this.closeModelMenu();
-      return;
-    }
-    const clean = String(nextModel || "").trim();
-    const prevModel = this.session.model || "";
-    if (clean === prevModel) {
-      this.closeModelMenu();
-      return;
-    }
-    this.session.model = clean;
-    this.syncComposerControls();
-    if (this.modelMenuOpen) {
-      this.renderModelMenu();
-    }
-    try {
-      const res = await api.updateSession(this.sessionId, { model: clean });
-      if (res.session && this.callbacks.onSessionUpdated) {
-        this.callbacks.onSessionUpdated(res.session);
-      }
-      if (this.callbacks.onToast) {
-        const entry = this.findModelEntry(clean);
-        const label = clean ? (entry && entry.display_name) || clean : "CLI default";
-        this.callbacks.onToast(`Model switched to ${label}`, "success");
-      }
-      this.closeModelMenu();
-    } catch (err) {
-      this.session.model = prevModel;
-      this.syncComposerControls();
-      if (this.callbacks.onToast) {
-        this.callbacks.onToast(err.message, "error");
-      }
-    }
-  }
-
-  async selectReasoningEffort(nextEffort) {
-    if (this.isBusy()) {
-      this.closeModelMenu();
-      return;
-    }
-    const clean = String(nextEffort || "").trim();
-    const prevEffort = this.session.reasoning_effort || "";
-    if (clean === prevEffort) {
-      return;
-    }
-    this.session.reasoning_effort = clean;
-    this.syncComposerControls();
-    if (this.modelMenuOpen) {
-      this.renderModelMenu();
-    }
-    try {
-      const res = await api.updateSession(this.sessionId, { reasoning_effort: clean });
-      if (res.session && this.callbacks.onSessionUpdated) {
-        this.callbacks.onSessionUpdated(res.session);
-      }
-      if (this.callbacks.onToast) {
-        this.callbacks.onToast(
-          clean ? `Reasoning effort set to ${clean}` : "Reasoning effort reset to CLI default",
-          "success"
-        );
-      }
-    } catch (err) {
-      this.session.reasoning_effort = prevEffort;
-      this.syncComposerControls();
-      if (this.modelMenuOpen) {
-        this.renderModelMenu();
-      }
-      if (this.callbacks.onToast) {
-        this.callbacks.onToast(err.message, "error");
-      }
-    }
+    this.media.renderMermaidBlocks(this.timelineEl);
   }
 
   dispose() {
     this.disposed = true;
+    closeActiveImageLightbox(this.sessionId);
     this.clearArmedRewind();
-    this.closeMentionMenu();
-    this.closeSlashMenu();
-    this.closeModelMenu();
+    if (this.autocomplete) {
+      this.autocomplete.dispose();
+    }
+    if (this.modelPicker) {
+      this.modelPicker.dispose();
+    }
     if (this.turnRail) {
       this.turnRail.dispose();
     }
@@ -3514,6 +2495,7 @@ export class ChatManager {
   }
 
   disposeAll() {
+    closeActiveImageLightbox();
     for (const pane of this.panes.values()) {
       pane.dispose();
     }

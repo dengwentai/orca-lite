@@ -110,7 +110,8 @@ const KEYWORDS = {
 };
 
 const LINE_SLASH_COMMENT = new RegExp("^/\\/.*");
-const BLOCK_COMMENT_OPEN = new RegExp("^/\\*");
+const BLOCK_COMMENT_PREFIX = new RegExp("^/\\*");
+const BLOCK_COMMENT_OPEN = new RegExp("/\\*");
 const BLOCK_COMMENT_CLOSE = new RegExp("\\*/");
 const NUMBER_RE = /^(?:0x[0-9a-fA-F]+|0b[01]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/;
 const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$-]*/;
@@ -250,6 +251,9 @@ function highlightHtmlLine(line) {
 }
 
 function highlightCssLine(line, state) {
+  if (!line) {
+    return "";
+  }
   if (state.inBlockComment) {
     const closeMatch = line.match(BLOCK_COMMENT_CLOSE);
     if (!closeMatch) {
@@ -257,22 +261,25 @@ function highlightCssLine(line, state) {
     }
     const endIdx = closeMatch.index + 2;
     state.inBlockComment = false;
-    return span("com", line.slice(0, endIdx)) + highlightCssLine(line.slice(endIdx), state);
+    const after = line.slice(endIdx);
+    return span("com", line.slice(0, endIdx)) + (after ? highlightCssLine(after, state) : "");
   }
   const openIdx = line.search(BLOCK_COMMENT_OPEN);
   if (openIdx !== -1) {
     const before = line.slice(0, openIdx);
     const rest = line.slice(openIdx);
+    const beforeHtml = before ? highlightCssLine(before, state) : "";
     const closeMatch = rest.slice(2).match(BLOCK_COMMENT_CLOSE);
     if (!closeMatch) {
       state.inBlockComment = true;
-      return highlightCssLine(before, state) + span("com", rest);
+      return beforeHtml + span("com", rest);
     }
     const endIdx = 2 + closeMatch.index + 2;
+    const after = rest.slice(endIdx);
     return (
-      highlightCssLine(before, state) +
+      beforeHtml +
       span("com", rest.slice(0, endIdx)) +
-      highlightCssLine(rest.slice(endIdx), state)
+      (after ? highlightCssLine(after, state) : "")
     );
   }
   const propMatch = line.match(/^(\s*)([A-Za-z-]+)(\s*:\s*)(.+)$/);
@@ -345,7 +352,7 @@ function highlightCodeLine(line, lang, state) {
       out += span("com", rest);
       break;
     }
-    if (usesSlashComment && BLOCK_COMMENT_OPEN.test(rest)) {
+    if (usesSlashComment && BLOCK_COMMENT_PREFIX.test(rest)) {
       const closeMatch = rest.slice(2).match(BLOCK_COMMENT_CLOSE);
       if (!closeMatch) {
         state.inBlockComment = true;
@@ -424,7 +431,7 @@ export function highlightCodeLines(code, language = "text") {
   return rawLines.map((line) => highlightCodeLine(line, lang, state));
 }
 
-export function highlightCode(code, language = "text") {
+function highlightCode(code, language = "text") {
   return highlightCodeLines(code, language).join("\n");
 }
 
@@ -636,7 +643,7 @@ function renderInline(text) {
   let html = escapeHtml(withMathPlaceholders);
 
   html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
-    const unescapedHref = href.replace(/&amp;/g, "&");
+    const unescapedHref = href.replace(/&(?:amp|#39);/g, (m) => (m === "&amp;" ? "&" : "'"));
     if (unescapedHref.includes("\u0000")) {
       return label;
     }
@@ -726,6 +733,25 @@ function isTableSeparator(line) {
   return /^\|?[\s:-]+(?:\|[\s:-]+)+\|?$/.test(trimmed);
 }
 
+function startsPipeTable(lines, idx) {
+  return (
+    idx + 1 < lines.length &&
+    lines[idx].trim().includes("|") &&
+    isTableSeparator(lines[idx + 1])
+  );
+}
+
+function endsWithUnescaped(text, suffix) {
+  if (!text.endsWith(suffix)) {
+    return false;
+  }
+  let backslashes = 0;
+  for (let k = text.length - suffix.length - 1; k >= 0 && text[k] === "\\"; k -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 0;
+}
+
 function matchDisplayMathBlock(lines, startIdx) {
   const trimmed = lines[startIdx].trim();
 
@@ -739,7 +765,7 @@ function matchDisplayMathBlock(lines, startIdx) {
     if (trimmed === "$$" || findUnescapedDelimiter(trimmed, "$$", 2) === -1) {
       for (let j = startIdx + 1; j < lines.length; j += 1) {
         const endTrim = lines[j].trim();
-        if (endTrim.endsWith("$$") && !endTrim.endsWith("\\$$")) {
+        if (endsWithUnescaped(endTrim, "$$")) {
           const parts = [];
           const first = trimmed.slice(2);
           if (first) {
@@ -864,11 +890,7 @@ export function renderMarkdown(markdownText) {
       continue;
     }
 
-    if (
-      trimmed.includes("|") &&
-      i + 1 < lines.length &&
-      isTableSeparator(lines[i + 1])
-    ) {
+    if (startsPipeTable(lines, i)) {
       const headers = parseTableRow(line);
       i += 2;
       const bodyRows = [];
@@ -917,6 +939,7 @@ export function renderMarkdown(markdownText) {
       !matchDisplayMathBlock(lines, i) &&
       !/^#{1,6}\s+/.test(lines[i]) &&
       !lines[i].trim().startsWith(">") &&
+      !startsPipeTable(lines, i) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
       !/^(?:-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim())

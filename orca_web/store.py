@@ -7,7 +7,6 @@ import sqlite3
 import tempfile
 import threading
 from typing import Any, Dict, List, Optional
-import uuid
 
 from .models import (
     Attachment,
@@ -17,6 +16,7 @@ from .models import (
     SessionMode,
     SessionRecord,
     Worktree,
+    new_id as _new_id,
     utc_now_iso,
 )
 
@@ -126,10 +126,6 @@ _UPDATABLE_SESSION_FIELDS = frozenset(
         "archived",
     }
 )
-
-
-def _new_id() -> str:
-    return uuid.uuid4().hex[:12]
 
 
 def _row_to_repo(row: sqlite3.Row) -> Repo:

@@ -894,12 +894,6 @@ body {
   line-height: 1.3;
 }
 
-.nested-session-status {
-  font-size: 10px;
-  color: var(--text-faint);
-  flex-shrink: 0;
-}
-
 .sidebar-footer {
   padding: 8px 10px;
   border-top: 1px solid var(--border);
@@ -4827,7 +4821,7 @@ body.is-resizing-inspector * {
 }
 
 .chat-model-custom-input:focus {
-  border-color: var(--ring);
+  border-color: var(--text-muted);
 }
 
 .chat-steer-btn {

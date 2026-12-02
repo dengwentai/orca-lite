@@ -6,8 +6,10 @@ from enum import Enum
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 from typing import Any, Dict, List, Optional
+import uuid
 
 
 _SENSITIVE_ENV_MARKERS = (
@@ -19,6 +21,11 @@ _SENSITIVE_ENV_MARKERS = (
     "COOKIE",
     "CREDENTIAL",
 )
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex[:12]
 
 
 def utc_now_iso() -> str:
@@ -88,6 +95,9 @@ class PermissionMode(str, Enum):
     FULL = "full"
 
 
+VALID_PERMISSION_MODES = frozenset(m.value for m in PermissionMode)
+
+
 class AgentType(str, Enum):
     CLAUDE = "claude"
     CODEX = "codex"
@@ -118,6 +128,18 @@ class ConflictError(OrcaError):
 
 class GitCommandError(OrcaError):
     status_code = 400
+
+
+def validate_env_overrides(env_overrides: Optional[Dict[str, str]]) -> Dict[str, str]:
+    clean: Dict[str, str] = {}
+    if not env_overrides:
+        return clean
+    for key, val in env_overrides.items():
+        key_str = str(key)
+        if not ENV_KEY_RE.match(key_str):
+            raise ValidationError(f"Invalid environment variable name: {key_str}")
+        clean[key_str] = str(val)
+    return clean
 
 
 @dataclass(frozen=True)

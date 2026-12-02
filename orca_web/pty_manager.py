@@ -15,8 +15,7 @@ import subprocess
 import termios
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
-import uuid
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .models import (
     AgentType,
@@ -25,9 +24,11 @@ from .models import (
     SessionRecord,
     SessionStatus,
     ValidationError,
+    new_id,
     redact_env_overrides,
     resolve_binary,
     utc_now_iso,
+    validate_env_overrides,
 )
 from .websocket import WebSocketConnection
 
@@ -50,7 +51,6 @@ _PROMPT_CUE_RE = re.compile(
     r"|(?i:\b(?:password|passphrase)\s*:\s*$)"
     r")"
 )
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
 
@@ -135,6 +135,47 @@ def _setup_controlling_tty() -> None:
 
 def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(high, value))
+
+
+def _kill_tmux_session(tmux_name: Optional[str], tmux_available: bool) -> bool:
+    if not tmux_name or not tmux_available:
+        return False
+    proc = subprocess.run(
+        ["tmux", "kill-session", "-t", tmux_name],
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _spawn_pty_process(
+    argv: List[str],
+    cwd: Optional[str],
+    env: Dict[str, str],
+    cols: int,
+    rows: int,
+) -> Tuple[int, subprocess.Popen]:
+    clamped_cols = _clamp(int(cols), 10, 500)
+    clamped_rows = _clamp(int(rows), 4, 200)
+    master_fd, slave_fd = pty.openpty()
+    try:
+        _set_winsize(slave_fd, clamped_rows, clamped_cols)
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            preexec_fn=_setup_controlling_tty,
+        )
+    except Exception:
+        os.close(master_fd)
+        os.close(slave_fd)
+        raise
+    os.close(slave_fd)
+    return master_fd, proc
 
 
 def _trim_utf8_buffer(buf: bytearray, limit: int) -> None:
@@ -454,12 +495,8 @@ class PtySession:
 
     def terminate(self, kill_tmux: bool = True, tmux_available: bool = False) -> None:
         self._stop_event.set()
-        if kill_tmux and tmux_available and self.tmux_session_name:
-            subprocess.run(
-                ["tmux", "kill-session", "-t", self.tmux_session_name],
-                capture_output=True,
-                check=False,
-            )
+        if kill_tmux:
+            _kill_tmux_session(self.tmux_session_name, tmux_available)
         if self.proc.poll() is None:
             self._signal_process_group(signal.SIGTERM)
             try:
@@ -519,15 +556,9 @@ class PtyManager:
         if not os.path.isdir(cwd):
             raise ValidationError(f"Worktree directory does not exist: {cwd}")
         argv = resolve_command(agent_type, command_override)
-        clean_env: Dict[str, str] = {}
-        if env_overrides:
-            for key, val in env_overrides.items():
-                key_str = str(key)
-                if not _ENV_KEY_RE.match(key_str):
-                    raise ValidationError(f"Invalid environment variable name: {key_str}")
-                clean_env[key_str] = str(val)
+        clean_env = validate_env_overrides(env_overrides)
 
-        session_id = uuid.uuid4().hex[:12]
+        session_id = new_id()
         tmux_name = f"orca-{session_id}" if self.use_tmux else None
         if tmux_name is not None:
             exec_argv = ["tmux", "new-session", "-A", "-s", tmux_name, "-c", cwd, "--", *argv]
@@ -542,26 +573,10 @@ class PtyManager:
             child_env.pop("TMUX", None)
             child_env.pop("TMUX_PANE", None)
 
-        clamped_cols = _clamp(int(cols), 10, 500)
-        clamped_rows = _clamp(int(rows), 4, 200)
-        master_fd, slave_fd = pty.openpty()
         try:
-            _set_winsize(slave_fd, clamped_rows, clamped_cols)
-            proc = subprocess.Popen(
-                exec_argv,
-                cwd=cwd,
-                env=child_env,
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                close_fds=True,
-                preexec_fn=_setup_controlling_tty,
-            )
+            master_fd, proc = _spawn_pty_process(exec_argv, cwd, child_env, cols, rows)
         except Exception as exc:
-            os.close(master_fd)
-            os.close(slave_fd)
             raise ValidationError(f"Failed to start PTY session: {exc}") from exc
-        os.close(slave_fd)
 
         display_title = (title or "").strip() or f"{agent_type}:{os.path.basename(argv[0])}"
         now = utc_now_iso()
@@ -593,14 +608,7 @@ class PtyManager:
         return proc.returncode == 0
 
     def kill_tmux_session(self, tmux_name: Optional[str]) -> bool:
-        if not tmux_name or not self.tmux_available:
-            return False
-        proc = subprocess.run(
-            ["tmux", "kill-session", "-t", tmux_name],
-            capture_output=True,
-            check=False,
-        )
-        return proc.returncode == 0
+        return _kill_tmux_session(tmux_name, self.tmux_available)
 
     def reattach_session(
         self,
@@ -620,27 +628,17 @@ class PtyManager:
         child_env.pop("TMUX", None)
         child_env.pop("TMUX_PANE", None)
 
-        clamped_cols = _clamp(int(cols), 10, 500)
-        clamped_rows = _clamp(int(rows), 4, 200)
-        master_fd, slave_fd = pty.openpty()
         spawn_cwd = record.cwd if os.path.isdir(record.cwd) else None
         try:
-            _set_winsize(slave_fd, clamped_rows, clamped_cols)
-            proc = subprocess.Popen(
+            master_fd, proc = _spawn_pty_process(
                 ["tmux", "attach-session", "-t", record.tmux_session],
-                cwd=spawn_cwd,
-                env=child_env,
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                close_fds=True,
-                preexec_fn=_setup_controlling_tty,
+                spawn_cwd,
+                child_env,
+                cols,
+                rows,
             )
         except Exception:
-            os.close(master_fd)
-            os.close(slave_fd)
             return None
-        os.close(slave_fd)
 
         live = PtySession(record, master_fd, proc, self._on_status_change)
         with self._lock:
@@ -677,9 +675,6 @@ class PtyManager:
 
     def write_input(self, session_id: str, text: str) -> None:
         self.require(session_id).write_input(text)
-
-    def resize(self, session_id: str, cols: int, rows: int) -> None:
-        self.require(session_id).resize(cols, rows)
 
     def terminate_session(
         self,

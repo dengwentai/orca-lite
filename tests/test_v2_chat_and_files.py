@@ -16,6 +16,7 @@ import time
 import unittest
 from typing import Any, Dict, List, Optional, Tuple
 
+from orca_web import __version__
 from orca_web.chat import (
     ClaudeStreamAdapter,
     CodexAppServerAdapter,
@@ -33,7 +34,9 @@ from orca_web.chat.discovery import (
     _probe_claude_models,
     _probe_codex_models,
     discover_available_models,
+    discover_native_sessions,
     discover_slash_commands,
+    load_native_transcript,
 )
 from orca_web.models import ConflictError, PermissionMode, SessionStatus
 from orca_web.server import OrcaApp, OrcaHTTPServer
@@ -565,7 +568,7 @@ class TestV2ClaudeChat(V2BackendTestBase):
 
         status, _, health = self.request("GET", "/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["version"], "0.3.2")
+        self.assertEqual(health["version"], __version__)
         self.assertTrue(health["cli_capabilities"]["claude"]["available"])
         self.assertTrue(health["cli_capabilities"]["claude"]["stream_json"])
         self.assertIn("2.1.302", health["cli_capabilities"]["claude"]["version"])
@@ -5364,6 +5367,232 @@ for raw in sys.stdin:
         finally:
             ws_cl.close()
             self.request("DELETE", f"/api/sessions/{cl_sid}")
+
+    def test_claude_native_discovery_and_import_skip_subagents_and_sidechain(self) -> None:
+        proj_dir = self.fake_home / ".claude" / "projects" / "orca-subagent-proj"
+        sub_dir = proj_dir / "sess-main-1" / "subagents"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        cwd_str = str(self.repo_dir.resolve())
+
+        main_file = proj_dir / "sess-main-1.jsonl"
+        main_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "sessionId": "sess-main-1",
+                            "cwd": cwd_str,
+                            "timestamp": "2026-11-01T10:00:00Z",
+                            "message": {"role": "user", "content": "Main root prompt"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "sessionId": "sess-main-1",
+                            "cwd": cwd_str,
+                            "timestamp": "2026-11-01T10:00:05Z",
+                            "message": {"role": "assistant", "content": [{"type": "text", "text": "Main reply"}]},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sub_file = sub_dir / "agent-xyz.jsonl"
+        sub_file.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "sessionId": "sess-main-1",
+                    "cwd": cwd_str,
+                    "isSidechain": True,
+                    "timestamp": "2026-11-01T10:05:00Z",
+                    "message": {"role": "user", "content": "Subagent internal prompt"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sidechain_top = proj_dir / "sidechain-orphan.jsonl"
+        sidechain_top.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "sessionId": "sess-sidechain-only",
+                    "cwd": cwd_str,
+                    "isSidechain": True,
+                    "timestamp": "2026-11-01T10:06:00Z",
+                    "message": {"role": "user", "content": "Orphan sidechain"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        old_ts = time.time() - 120
+        new_ts = time.time()
+        os.utime(main_file, (old_ts, old_ts))
+        os.utime(sub_file, (new_ts, new_ts))
+        os.utime(sidechain_top, (new_ts, new_ts))
+
+        discovered = discover_native_sessions(cwd_str)
+        claude_found = [s for s in discovered if s["agent_type"] == "claude"]
+        self.assertEqual([s["provider_session_id"] for s in claude_found], ["sess-main-1"])
+        self.assertEqual(claude_found[0]["title"], "Main root prompt")
+
+        title, msgs = load_native_transcript("claude", "sess-main-1", cwd_str)
+        self.assertEqual(title, "Main root prompt")
+        self.assertEqual([m["content"] for m in msgs], ["Main root prompt", "Main reply"])
+
+    def test_send_ordering_colon_parent_item_finalization_and_output_guard(self) -> None:
+        _write_executable(
+            self.fake_bin / "codex",
+            """#!/usr/bin/python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.175.0", flush=True)
+    sys.exit(0)
+if args == ["app-server", "--help"]:
+    print("Usage: codex app-server", flush=True)
+    sys.exit(0)
+if args != ["app-server"]:
+    sys.exit(1)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"serverInfo": {"name": "codex"}}})
+    elif method == "initialized":
+        continue
+    elif method == "thread/start":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": "thr_order_1", "model": "gpt-5.4"}}})
+    elif method == "turn/start":
+        emit({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr_order_1", "turn": {"id": "turn_ord_1"}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_order_1", "item": {"id": "ns:parent_stream_1", "type": "agentMessage"}}})
+        emit({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": "thr_order_1", "itemId": "ns:parent_stream_1", "delta": "Fast assistant reply"}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_order_1", "item": {"id": "cmd_keep_out", "type": "commandExecution", "command": "echo hi"}}})
+        emit({"jsonrpc": "2.0", "method": "item/commandExecution/outputDelta", "params": {"threadId": "thr_order_1", "itemId": "cmd_keep_out", "delta": "streamed line"}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_order_1", "item": {"id": "cmd_keep_out", "type": "commandExecution", "command": "echo hi", "aggregatedOutput": "", "exitCode": 0}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_order_1", "item": {"id": "cmd_clear_trunc", "type": "commandExecution", "command": "seq 10"}}})
+        emit({"jsonrpc": "2.0", "method": "item/commandExecution/outputDelta", "params": {"threadId": "thr_order_1", "itemId": "cmd_clear_trunc", "delta": "x" * 150000}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_order_1", "item": {"id": "cmd_clear_trunc", "type": "commandExecution", "command": "seq 10", "aggregatedOutput": "short final", "exitCode": 0}}})
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"turn": {"id": "turn_ord_1"}}})
+        emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr_order_1", "turn": {"id": "turn_ord_1", "status": "completed"}}})
+""",
+        )
+        st, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(st, 201)
+        sid = created["session"]["id"]
+        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws.recv_json(timeout=3.0)
+            st_send, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "First user msg"})
+            self.assertEqual(st_send, 202)
+            evs = self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            added = [e["message"] for e in evs if e.get("type") == "message_added"]
+            first_user_idx = next(i for i, m in enumerate(added) if m["role"] == "user")
+            first_asst_idx = next(i for i, m in enumerate(added) if m["role"] == "assistant")
+            self.assertLess(first_user_idx, first_asst_idx)
+
+            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
+            asst_text = next(m for m in state["messages"] if m["role"] == "assistant" and m["kind"] == "text")
+            self.assertEqual(asst_text["status"], "done")
+            self.assertEqual(asst_text["content"], "Fast assistant reply")
+
+            tools = [m for m in state["messages"] if m["kind"] == "tool_use"]
+            keep_tool = next(m for m in tools if "echo hi" in m["content"])
+            self.assertEqual(keep_tool["metadata"]["output"], "streamed line")
+            clear_tool = next(m for m in tools if "seq 10" in m["content"])
+            self.assertEqual(clear_tool["metadata"]["output"], "short final")
+            self.assertNotIn("output_truncated", clear_tool["metadata"])
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_codex_exec_truncation_finalization_and_clean_interrupt(self) -> None:
+        _write_executable(
+            self.fake_bin / "codex",
+            """#!/usr/bin/python3
+import json, sys, time
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.175.0", flush=True)
+    sys.exit(0)
+if args == ["app-server", "--help"] or args == ["app-server"]:
+    sys.exit(1)
+
+prompt = sys.stdin.read().strip()
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+emit({"type": "thread.started", "thread_id": "thr_exec_hard"})
+if "HANG_INTERRUPT" in prompt:
+    emit({"type": "item.started", "item": {"id": "it_hang", "type": "agent_message", "text": "Working..."}})
+    time.sleep(30)
+else:
+    emit({"type": "item.started", "item": {"id": "it_big", "type": "command_execution", "command": "cat huge", "aggregated_output": "Z" * 160000}})
+    emit({"type": "item.started", "item": {"id": "it_open", "type": "agent_message", "text": "Partial stream"}})
+    emit({"type": "turn.completed", "usage": {}})
+""",
+        )
+        st, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(st, 201)
+        sid = created["session"]["id"]
+        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws.recv_json(timeout=3.0)
+            st_send, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Run huge"})
+            self.assertEqual(st_send, 202)
+            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, state1 = self.request("GET", f"/api/sessions/{sid}/messages")
+            tool_msg = next(m for m in state1["messages"] if m["kind"] == "tool_use")
+            self.assertTrue(tool_msg["metadata"].get("output_truncated"))
+            self.assertLessEqual(len(tool_msg["metadata"]["output"].encode("utf-8")), 131072)
+            self.assertEqual(tool_msg["status"], "done")
+            open_msg = next(m for m in state1["messages"] if m["role"] == "assistant" and m["kind"] == "text")
+            self.assertEqual(open_msg["status"], "done")
+
+            st_send2, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "HANG_INTERRUPT"})
+            self.assertEqual(st_send2, 202)
+            self.drain_until(
+                ws,
+                lambda m, _: m.get("type") == "message_added" and m["message"].get("content") == "Working...",
+                timeout=5.0,
+            )
+            st_intr, _, _ = self.request("POST", f"/api/sessions/{sid}/interrupt", body={})
+            self.assertEqual(st_intr, 200)
+            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, state2 = self.request("GET", f"/api/sessions/{sid}/messages")
+            self.assertFalse(any(m["kind"] == "error" for m in state2["messages"]))
+            hang_msg = next(m for m in state2["messages"] if m["content"] == "Working...")
+            self.assertEqual(hang_msg["status"], "done")
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
 
 
 if __name__ == "__main__":

@@ -173,6 +173,8 @@ def create_worktree(
 ) -> Dict[str, Any]:
     clean_branch = validate_branch_name(branch)
     clean_base = _validate_ref(base_ref)
+    if name is not None and "\x00" in name:
+        raise ValidationError(f"Invalid worktree name: {name}")
     if name is not None and name.strip():
         slug = name.strip()
         if "/" in slug or "\\" in slug or ".." in slug or slug.startswith(".") or slug.startswith("-"):
@@ -346,43 +348,31 @@ def _parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
         if current_file is None:
             continue
 
-        if current_hunk is None:
-            if line.startswith("new file mode "):
-                current_file["status"] = "added"
-                continue
-            if line.startswith("deleted file mode "):
-                current_file["status"] = "deleted"
-                continue
-            if line.startswith("rename to "):
-                current_file["status"] = "renamed"
-                current_file["path"] = line[len("rename to "):]
-                continue
-            if line.startswith("+++ b/"):
-                current_file["path"] = line[len("+++ b/"):]
-                continue
-            if line.startswith("--- a/") and current_file["status"] == "deleted":
-                current_file["path"] = line[len("--- a/"):]
-                continue
-            if line.startswith("Binary files ") and line.endswith(" differ"):
-                if " and b/" in line:
-                    current_file["path"] = line.rsplit(" and b/", 1)[1][: -len(" differ")]
-                elif line.startswith("Binary files a/") and line.endswith(" and /dev/null differ"):
-                    current_file["path"] = line[len("Binary files a/") : -len(" and /dev/null differ")]
-                continue
-            hunk_match = _HUNK_HEADER_RE.match(line)
-            if hunk_match:
-                old_line = int(hunk_match.group(1))
-                new_line = int(hunk_match.group(3))
-                current_hunk = {"header": line, "lines": []}
-                current_file["hunks"].append(current_hunk)
-            continue
-
         hunk_match = _HUNK_HEADER_RE.match(line)
         if hunk_match:
             old_line = int(hunk_match.group(1))
             new_line = int(hunk_match.group(3))
             current_hunk = {"header": line, "lines": []}
             current_file["hunks"].append(current_hunk)
+            continue
+
+        if current_hunk is None:
+            if line.startswith("new file mode "):
+                current_file["status"] = "added"
+            elif line.startswith("deleted file mode "):
+                current_file["status"] = "deleted"
+            elif line.startswith("rename to "):
+                current_file["status"] = "renamed"
+                current_file["path"] = line[len("rename to "):]
+            elif line.startswith("+++ b/"):
+                current_file["path"] = line[len("+++ b/"):]
+            elif line.startswith("--- a/") and current_file["status"] == "deleted":
+                current_file["path"] = line[len("--- a/"):]
+            elif line.startswith("Binary files ") and line.endswith(" differ"):
+                if " and b/" in line:
+                    current_file["path"] = line.rsplit(" and b/", 1)[1][: -len(" differ")]
+                elif line.startswith("Binary files a/") and line.endswith(" and /dev/null differ"):
+                    current_file["path"] = line[len("Binary files a/") : -len(" and /dev/null differ")]
             continue
 
         if line.startswith("\\ No newline at end of file"):
@@ -415,7 +405,8 @@ def _build_untracked_diff_entry(wt_path: str, rel_path: str) -> Optional[Dict[st
     if not full_path.is_file() or full_path.is_symlink():
         return None
     try:
-        raw = full_path.read_bytes()[: _MAX_UNTRACKED_BYTES + 1]
+        with full_path.open("rb") as fh:
+            raw = fh.read(_MAX_UNTRACKED_BYTES + 1)
     except OSError:
         return None
     if b"\x00" in raw[:8192]:

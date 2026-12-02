@@ -477,6 +477,7 @@ class ChatSession:
             if was_archived:
                 self.update_record_fields(archived=False)
             self.set_status(SessionStatus.RUNNING)
+            self._broadcast({"type": "message_added", "message": user_msg.to_dict()})
             try:
                 adapter = self._ensure_adapter_unlocked()
                 adapter.send_user_message(
@@ -489,6 +490,7 @@ class ChatSession:
                 if was_archived:
                     self.update_record_fields(archived=True)
                 self.set_status(SessionStatus.IDLE)
+                self._broadcast(self.snapshot_payload())
                 raise
 
             refreshed = self.store.get_session(self.record.id)
@@ -497,9 +499,7 @@ class ChatSession:
                     self.record = refreshed
             if needs_auto_title:
                 self.update_title(derive_session_title(cleaned, resolved_attachments), source="auto")
-            final_msg = self.store.get_chat_message(user_msg.id) or user_msg
-            self._broadcast({"type": "message_added", "message": final_msg.to_dict()})
-            return final_msg
+            return self.store.get_chat_message(user_msg.id) or user_msg
 
     def steer_message(
         self,
@@ -717,8 +717,13 @@ class ChatSession:
     def interrupt(self) -> None:
         with self._lock:
             adapter = self._adapter
-            pending_ids = list(self._pending_approvals.keys())
-            self._pending_approvals.clear()
+            pending_ids = [
+                req_id
+                for req_id in list(self._pending_approvals.keys())
+                if req_id not in self._resolving_approvals
+            ]
+            for req_id in pending_ids:
+                self._pending_approvals.pop(req_id, None)
             was_needs_input = self.status == SessionStatus.NEEDS_INPUT
         for req_id in pending_ids:
             if adapter is not None:
@@ -732,12 +737,13 @@ class ChatSession:
         if was_needs_input:
             with self._lock:
                 still_needs_input = self.status == SessionStatus.NEEDS_INPUT
+                has_pending = bool(self._pending_approvals)
             if still_needs_input:
-                self.set_status(
-                    SessionStatus.RUNNING
-                    if adapter is not None and adapter.is_alive()
-                    else SessionStatus.IDLE
-                )
+                if adapter is None or not adapter.is_alive():
+                    self.clear_pending_approvals()
+                    self.set_status(SessionStatus.IDLE)
+                elif not has_pending:
+                    self.set_status(SessionStatus.RUNNING)
 
     def pause_adapter(self) -> None:
         with self._adapter_lifecycle_lock:
@@ -1158,8 +1164,10 @@ class ChatManager:
             check_binary=False,
             title_source="user" if explicit_title else "auto",
         )
+        created_in_db = False
         try:
             self._store.create_session(session.record)
+            created_in_db = True
             for item in transcript:
                 self._store.append_chat_message(
                     session_id=session.record.id,
@@ -1172,6 +1180,8 @@ class ChatManager:
                 )
         except Exception:
             self.terminate_session(session.record.id)
+            if created_in_db:
+                self._store.delete_session(session.record.id)
             raise
         return session
 

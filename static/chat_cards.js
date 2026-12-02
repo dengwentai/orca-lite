@@ -1,20 +1,21 @@
 import { isSteeredUserMessage, isSubagentToolMessage } from "./chat_turns.js";
 import { escapeHtml, renderMarkdown, renderUserPrompt } from "./markdown.js";
+import { compactModelLabel } from "./ui_utils.js";
 
-export const SUBAGENT_ICON_SVG = `<svg class="tool-svg subagent-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><path d="M4.5 6.2v2.2c0 1.9 1.5 3.4 3.4 3.4h1.6M6.5 4.2h3"></path></svg>`;
+const SUBAGENT_ICON_SVG = `<svg class="tool-svg subagent-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><path d="M4.5 6.2v2.2c0 1.9 1.5 3.4 3.4 3.4h1.6M6.5 4.2h3"></path></svg>`;
 export const CHEVRON_SVG = `<svg class="chat-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
 export const FILE_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
-export const EDIT_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
-export const BASH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
-export const SEARCH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"></circle><path d="M10.2 10.2L13.5 13.5"></path></svg>`;
-export const PLAN_ICON_SVG = `<svg class="tool-svg plan-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2.2" width="10" height="11.6" rx="1.6"></rect><path d="M5.6 5.6h4.8M5.6 8.2h4.8M5.6 10.8h3"></path></svg>`;
-export const MCP_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2.4a3.5 3.5 0 0 1-7 0V5.5zM8 11.4V14"></path></svg>`;
+const EDIT_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
+const BASH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
+const SEARCH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"></circle><path d="M10.2 10.2L13.5 13.5"></path></svg>`;
+const PLAN_ICON_SVG = `<svg class="tool-svg plan-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2.2" width="10" height="11.6" rx="1.6"></rect><path d="M5.6 5.6h4.8M5.6 8.2h4.8M5.6 10.8h3"></path></svg>`;
+const MCP_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2.4a3.5 3.5 0 0 1-7 0V5.5zM8 11.4V14"></path></svg>`;
 export const SPINNER_SVG = `<svg class="chat-spinner-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg>`;
 export const FORK_ICON_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6"></circle><circle cx="11.5" cy="3.5" r="1.6"></circle><circle cx="8" cy="12.5" r="1.6"></circle><path d="M4.5 5.1V7a2 2 0 0 0 2 2H8v1.9M11.5 5.1V7a2 2 0 0 1-2 2H8"></path></svg>`;
 const CHECK_CIRCLE_SVG = `<svg class="chat-todo-check-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"></circle><path d="M5.5 8.1l1.7 1.7 3.4-3.6"></path></svg>`;
 const PENDING_CIRCLE_SVG = `<svg class="chat-todo-pending-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5.5"></circle></svg>`;
 
-export function formatDurationSeconds(ms) {
+function formatDurationSeconds(ms) {
   const totalSec = Math.max(0, Math.round(Number(ms || 0) / 1000));
   if (totalSec < 60) {
     return `${totalSec}s`;
@@ -24,21 +25,7 @@ export function formatDurationSeconds(ms) {
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
-export function compactModelLabel(model) {
-  const raw = String(model || "").trim();
-  if (!raw) {
-    return "";
-  }
-  const claudeMatch = raw.match(/claude-([a-z]+)-(\d+)(?:-(\d+))?/i);
-  if (claudeMatch) {
-    const family = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
-    const ver = claudeMatch[3] ? `${claudeMatch[2]}.${claudeMatch[3]}` : claudeMatch[2];
-    return `${family} ${ver}`;
-  }
-  return raw.length > 22 ? `${raw.slice(0, 20)}..` : raw;
-}
-
-export function safeJsonPretty(value) {
+function safeJsonPretty(value) {
   if (value === null || value === undefined) {
     return "";
   }
@@ -54,7 +41,7 @@ export function safeJsonPretty(value) {
 
 const SAFE_HTTP_URL_RE = new RegExp("^https?:" + String.fromCharCode(47, 47) + "[^\\s<>\"']+$", "i");
 
-export function isSafeHttpUrl(raw) {
+function isSafeHttpUrl(raw) {
   if (typeof raw !== "string") {
     return false;
   }
@@ -86,7 +73,7 @@ function countDiffStats(diffText) {
   return { additions, deletions };
 }
 
-export function renderUnifiedDiffHtml(diffText) {
+function renderUnifiedDiffHtml(diffText) {
   const raw = String(diffText || "");
   if (!raw) {
     return "";
@@ -163,7 +150,7 @@ function extractFilePathFromTool(toolName, input, meta) {
   return "";
 }
 
-export function summarizeToolCall(msg) {
+function summarizeToolCall(msg) {
   const meta = msg.metadata || {};
   const input = meta.input && typeof meta.input === "object" ? meta.input : {};
   const toolName = String(meta.tool_name || meta.name || "Tool");
@@ -358,7 +345,7 @@ export function renderUserMessageHtml(
           .map((att) => {
             const url = escapeHtml(att.url || "");
             const filename = escapeHtml(att.filename || "image");
-            return `<button type="button" class="chat-msg-thumb-btn" data-action="preview-image" data-src="${url}" data-filename="${filename}" title="${filename}"><img src="${url}" alt="${filename}" class="chat-msg-thumb" data-action="preview-image" data-src="${url}" data-filename="${filename}" loading="lazy"></button>`;
+            return `<button type="button" class="chat-msg-thumb-btn" data-action="preview-image" data-src="${url}" data-filename="${filename}" title="${filename}"><img src="${url}" alt="${filename}" class="chat-msg-thumb" loading="lazy"></button>`;
           })
           .join("")}</div>`
       : "";
@@ -464,7 +451,7 @@ export function renderSubagentBodyHtml(
   return `<div class="chat-subagent-body" data-testid="chat-subagent-body">${sections.join("")}</div>`;
 }
 
-export function renderSubagentCardHtml(
+function renderSubagentCardHtml(
   msg,
   resultByToolUseId,
   subagentChildrenByParentId,
@@ -591,7 +578,7 @@ export function renderSubagentCardHtml(
   `;
 }
 
-export function renderSubagentGroupHtml(
+function renderSubagentGroupHtml(
   items,
   groupId,
   resultByToolUseId,
@@ -991,7 +978,7 @@ export function renderMessageItemHtml(
   return "";
 }
 
-export function renderApprovalCardHtml(ap, { busy = false, feedbackText = "" } = {}) {
+function renderApprovalCardHtml(ap, { busy = false, feedbackText = "" } = {}) {
   const reqId = ap.request_id;
   const disabledAttr = busy ? " disabled" : "";
   const input = ap.input && typeof ap.input === "object" ? ap.input : {};
@@ -1074,7 +1061,7 @@ export function renderApprovalCardHtml(ap, { busy = false, feedbackText = "" } =
   `;
 }
 
-export function getQuestionKey(q, idx) {
+function getQuestionKey(q, idx) {
   if (q && typeof q.id === "string" && q.id.trim()) {
     return q.id.trim();
   }
@@ -1084,7 +1071,7 @@ export function getQuestionKey(q, idx) {
   return String(idx);
 }
 
-export function getQuestionsFromApproval(ap) {
+function getQuestionsFromApproval(ap) {
   if (ap && Array.isArray(ap.questions)) {
     return ap.questions;
   }
@@ -1132,7 +1119,7 @@ export function buildQuestionAnswers(ap, draft = {}) {
   return { answers, hasAnyAnswer };
 }
 
-export function renderQuestionCardHtml(ap, draftState = {}, { busy = false } = {}) {
+function renderQuestionCardHtml(ap, draftState = {}, { busy = false } = {}) {
   const reqId = ap.request_id;
   const disabledAttr = busy ? " disabled" : "";
   const questions = getQuestionsFromApproval(ap);
@@ -1279,7 +1266,7 @@ export function renderQuestionCardHtml(ap, draftState = {}, { busy = false } = {
   `;
 }
 
-export function renderPlanApprovalCardHtml(ap, { busy = false, feedbackText = "" } = {}) {
+function renderPlanApprovalCardHtml(ap, { busy = false, feedbackText = "" } = {}) {
   const reqId = ap.request_id;
   const disabledAttr = busy ? " disabled" : "";
   const input = ap.input && typeof ap.input === "object" ? ap.input : {};
