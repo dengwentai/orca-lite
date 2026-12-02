@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ..models import (
     Attachment,
+    NotFoundError,
     PendingApproval,
     PermissionMode,
     SessionStatus,
@@ -21,15 +22,19 @@ from .common import (
     _BaseChatAdapter,
     _build_tool_metadata,
     _close_proc_pipes,
+    _compact_single_line,
     _drain_stderr_stream,
     _extract_subagent_tool_meta,
     _extract_text_blocks,
     _iter_json_stream,
     _kill_process_group,
     _new_id,
+    _normalize_questions,
+    _normalize_todos,
     _spawn_pipe_process,
     _stop_pipe_process,
     _summarize_tool_call,
+    _truncate_tool_output,
     _wait_or_kill_process,
 )
 
@@ -196,13 +201,78 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         self._session.set_resume_at_uuid(anchor)
         return True
 
-    def resolve_approval(self, request_id: str, decision: str, message: str = "") -> None:
+    def resolve_approval(
+        self,
+        request_id: str,
+        decision: str,
+        message: str = "",
+        answers: Optional[Dict[str, Any]] = None,
+    ) -> None:
         with self._state_lock:
-            orig_input = self._approval_inputs.pop(request_id, {})
+            entry = self._approval_inputs.get(request_id)
+        if entry is None:
+            raise NotFoundError(f"Approval request not found: {request_id}")
+        orig_input = entry.get("input") if isinstance(entry.get("input"), dict) else {}
+        suggestions = entry.get("suggestions") if isinstance(entry.get("suggestions"), list) else []
+        kind = str(entry.get("kind") or "approval")
+        questions = entry.get("questions") if isinstance(entry.get("questions"), list) else []
+
         if decision in ("allow", "allow_session"):
-            resp_payload: Dict[str, Any] = {"behavior": "allow", "updatedInput": orig_input}
+            if kind == "question":
+                raw_answers = answers if isinstance(answers, dict) else {}
+                normalized_answers: Dict[str, str] = {}
+                for q in questions:
+                    if not isinstance(q, dict):
+                        continue
+                    qid = str(q.get("id") or "")
+                    qtext = str(q.get("question") or qid)
+                    val: Any = None
+                    if qid and qid in raw_answers:
+                        val = raw_answers[qid]
+                    elif qtext and qtext in raw_answers:
+                        val = raw_answers[qtext]
+                    if val is not None:
+                        if isinstance(val, list):
+                            normalized_answers[qtext] = ", ".join(
+                                str(x).strip() for x in val if x is not None and str(x).strip()
+                            )
+                        else:
+                            normalized_answers[qtext] = str(val)
+                known_keys = {
+                    str(q.get("id") or "") for q in questions if isinstance(q, dict)
+                } | {
+                    str(q.get("question") or "") for q in questions if isinstance(q, dict)
+                }
+                for key, val in raw_answers.items():
+                    if val is None:
+                        continue
+                    key_str = str(key)
+                    if key_str not in normalized_answers and key_str not in known_keys:
+                        if isinstance(val, list):
+                            normalized_answers[key_str] = ", ".join(
+                                str(x).strip() for x in val if x is not None and str(x).strip()
+                            )
+                        else:
+                            normalized_answers[key_str] = str(val)
+                resp_payload: Dict[str, Any] = {
+                    "behavior": "allow",
+                    "updatedInput": {**orig_input, "answers": normalized_answers},
+                }
+            else:
+                resp_payload = {"behavior": "allow", "updatedInput": orig_input}
+                if decision == "allow_session" and suggestions:
+                    updated_perms: List[Dict[str, Any]] = []
+                    for item in suggestions:
+                        if not isinstance(item, dict):
+                            continue
+                        copied = dict(item)
+                        copied["destination"] = "session"
+                        updated_perms.append(copied)
+                    if updated_perms:
+                        resp_payload["updatedPermissions"] = updated_perms
         else:
             resp_payload = {"behavior": "deny", "message": message or "Denied by user"}
+
         self._write_line(
             {
                 "type": "control_response",
@@ -213,6 +283,27 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 },
             }
         )
+        with self._state_lock:
+            self._approval_inputs.pop(request_id, None)
+        if (
+            kind == "plan"
+            and decision in ("allow", "allow_session")
+            and self._session.record.permission_mode == PermissionMode.PLAN.value
+        ):
+            try:
+                self._write_line(
+                    {
+                        "type": "control_request",
+                        "request_id": _new_id(),
+                        "request": {
+                            "subtype": "set_permission_mode",
+                            "mode": PermissionMode.DEFAULT.value,
+                        },
+                    }
+                )
+            except ValidationError:
+                pass
+            self._session.update_record_fields(permission_mode=PermissionMode.DEFAULT.value)
 
     def interrupt(self) -> None:
         proc = self._proc
@@ -295,6 +386,27 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                     self._stream_blocks[block_key] = {"msg_id": msg.id, "kind": cb_type, "content": initial}
                     bucket = self._turn_streamed.setdefault(parent_id, {"text": [], "thinking": []})
                     bucket[cb_type].append(msg.id)
+            elif cb_type == "tool_use":
+                tool_id = str(cb.get("id") or _new_id())
+                tool_name = str(cb.get("name") or "tool")
+                tool_input = cb.get("input") if isinstance(cb.get("input"), dict) else {}
+                cwd = self._session.record.cwd
+                summary = _summarize_tool_call(tool_name, tool_input, cwd=cwd)
+                extra: Dict[str, Any] = {"tool_use_id": tool_id}
+                if parent_id:
+                    extra["parent_tool_use_id"] = parent_id
+                sub_meta = _extract_subagent_tool_meta(tool_name, tool_input)
+                if sub_meta:
+                    extra.update(sub_meta)
+                meta = _build_tool_metadata(tool_name, tool_input, cwd, summary=summary, extra=extra)
+                with self._state_lock:
+                    existing_msg_id = self._tool_use_map.get(tool_id)
+                if not existing_msg_id:
+                    msg = self._session.append_message(
+                        role="assistant", kind="tool_use", content=summary, metadata=meta, status="running"
+                    )
+                    with self._state_lock:
+                        self._tool_use_map[tool_id] = msg.id
         elif etype == "content_block_delta":
             delta = inner.get("delta")
             if not isinstance(delta, dict):
@@ -411,6 +523,8 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 tool_id = str(block.get("id") or _new_id())
                 tool_name = str(block.get("name") or "tool")
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                if tool_name == "TodoWrite" and not parent_id and isinstance(tool_input.get("todos"), list):
+                    self._session.set_todos(_normalize_todos(tool_input["todos"]))
                 cwd = self._session.record.cwd
                 summary = _summarize_tool_call(tool_name, tool_input, cwd=cwd)
                 extra: Dict[str, Any] = {"tool_use_id": tool_id}
@@ -448,7 +562,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 continue
             tool_use_id = str(block.get("tool_use_id") or "")
             is_error = bool(block.get("is_error", False))
-            output_text = _extract_text_blocks(block.get("content"))
+            output_text, truncated = _truncate_tool_output(_extract_text_blocks(block.get("content")))
             with self._state_lock:
                 target_msg_id = self._tool_use_map.get(tool_use_id)
             if target_msg_id:
@@ -456,11 +570,15 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 meta = dict(existing.metadata) if existing is not None else {"tool_use_id": tool_use_id}
                 meta["output"] = output_text
                 meta["is_error"] = is_error
+                if truncated:
+                    meta["output_truncated"] = True
                 self._session.update_message(
                     target_msg_id, metadata=meta, status="error" if is_error else "done"
                 )
             else:
                 res_meta: Dict[str, Any] = {"tool_use_id": tool_use_id, "is_error": is_error}
+                if truncated:
+                    res_meta["output_truncated"] = True
                 if parent_id:
                     res_meta["parent_tool_use_id"] = parent_id
                 self._session.append_message(
@@ -479,20 +597,99 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         parent_id = self._extract_parent_tool_use_id(obj) or self._extract_parent_tool_use_id(req)
         tool_name = str(req.get("tool_name") or req.get("toolName") or "tool")
         tool_input = req.get("input") if isinstance(req.get("input"), dict) else {}
+        raw_suggestions = req.get("permission_suggestions")
+        if raw_suggestions is None:
+            raw_suggestions = req.get("permissionSuggestions")
+        suggestions = (
+            [dict(s) for s in raw_suggestions if isinstance(s, dict)]
+            if isinstance(raw_suggestions, list)
+            else []
+        )
+
+        kind = "approval"
+        questions: List[Dict[str, Any]] = []
+        plan_text = ""
+        allow_session_supported = len(suggestions) > 0
+
+        if tool_name == "AskUserQuestion":
+            kind = "question"
+            questions = _normalize_questions(tool_input.get("questions"))
+            allow_session_supported = False
+            title = "Question (Subagent)" if parent_id else "Question"
+            summary = questions[0]["question"] if questions else "Waiting for your answer"
+        elif tool_name == "ExitPlanMode":
+            kind = "plan"
+            plan_text = str(tool_input.get("plan") or "")
+            allow_session_supported = False
+            title = "Review Plan (Subagent)" if parent_id else "Review Plan"
+            summary = (
+                _compact_single_line(plan_text, limit=100)
+                if plan_text.strip()
+                else "Approve implementation plan"
+            )
+        else:
+            title = f"Approve {tool_name} (Subagent)" if parent_id else f"Approve {tool_name}"
+            summary = _summarize_tool_call(tool_name, tool_input, cwd=self._session.record.cwd)
+
         with self._state_lock:
-            self._approval_inputs[request_id] = tool_input
-        title = f"Approve {tool_name} (Subagent)" if parent_id else f"Approve {tool_name}"
+            self._approval_inputs[request_id] = {
+                "tool_name": tool_name,
+                "input": tool_input,
+                "suggestions": suggestions,
+                "kind": kind,
+                "questions": questions,
+            }
         approval = PendingApproval(
             request_id=request_id,
             session_id=self._session.record.id,
             tool_name=tool_name,
             title=title,
-            summary=_summarize_tool_call(tool_name, tool_input, cwd=self._session.record.cwd),
+            summary=summary,
             input=tool_input,
             status="pending",
             created_at=utc_now_iso(),
+            kind=kind,
+            questions=questions,
+            plan_text=plan_text,
+            allow_session_supported=allow_session_supported,
         )
         self._session.register_approval(approval)
+
+    def _update_context_usage_from_result(self, obj: Dict[str, Any], usage: Dict[str, Any]) -> None:
+        model_usage = obj.get("modelUsage") if isinstance(obj.get("modelUsage"), dict) else {}
+        ctx_window = 0
+        ctx_used = 0
+        for m_info in model_usage.values():
+            if not isinstance(m_info, dict):
+                continue
+            cw = m_info.get("contextWindow") or m_info.get("context_window") or 0
+            if isinstance(cw, (int, float)) and cw > ctx_window:
+                ctx_window = int(cw)
+            in_t = int(m_info.get("inputTokens") or m_info.get("input_tokens") or 0)
+            cr_t = int(m_info.get("cacheReadInputTokens") or m_info.get("cache_read_input_tokens") or 0)
+            cc_t = int(m_info.get("cacheCreationInputTokens") or m_info.get("cache_creation_input_tokens") or 0)
+            out_t = int(m_info.get("outputTokens") or m_info.get("output_tokens") or 0)
+            ctx_used += in_t + cr_t + cc_t + out_t
+        if ctx_window <= 0:
+            raw_cw = usage.get("context_window") or usage.get("contextWindow") or obj.get("context_window")
+            if isinstance(raw_cw, (int, float)) and raw_cw > 0:
+                ctx_window = int(raw_cw)
+        if ctx_window > 0:
+            if ctx_used <= 0:
+                ctx_used = (
+                    int(usage.get("input_tokens") or 0)
+                    + int(usage.get("cache_read_input_tokens") or 0)
+                    + int(usage.get("cache_creation_input_tokens") or 0)
+                    + int(usage.get("output_tokens") or 0)
+                )
+            pct = min(100.0, round((ctx_used / ctx_window) * 100.0, 1))
+            self._session.set_context_usage(
+                {
+                    "used_tokens": ctx_used,
+                    "context_window": ctx_window,
+                    "percent": pct,
+                }
+            )
 
     def _handle_result(self, obj: Dict[str, Any]) -> None:
         self._finalize_open_streams()
@@ -501,6 +698,8 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         sid = obj.get("session_id")
         if isinstance(sid, str) and sid:
             self._session.update_provider_metadata(provider_session_id=sid)
+        subtype = str(obj.get("subtype") or "")
+        is_interrupted = "interrupt" in subtype.lower()
         is_error = bool(obj.get("is_error", False))
         result_text = obj.get("result")
         if is_error and isinstance(result_text, str) and result_text.strip():
@@ -515,24 +714,41 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if cost_usd is None:
             cost_usd = obj.get("cost_usd")
         usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+        self._update_context_usage_from_result(obj, usage)
         parts: List[str] = []
         if isinstance(duration_ms, (int, float)):
             parts.append(f"{duration_ms / 1000.0:.2f}s")
         if isinstance(cost_usd, (int, float)):
             parts.append(f"${cost_usd:.4f}")
-        summary_text = " · ".join(parts) if parts else ("Turn failed" if is_error else "Turn completed")
+        if is_interrupted:
+            summary_text = "Turn interrupted"
+        elif parts:
+            summary_text = " · ".join(parts)
+        else:
+            summary_text = "Turn failed" if is_error else "Turn completed"
+        summary_meta: Dict[str, Any] = {
+            "duration_ms": duration_ms,
+            "cost_usd": cost_usd,
+            "usage": usage,
+            "session_id": sid or self._session.record.provider_session_id,
+            "subtype": subtype,
+            "is_error": is_error,
+            "is_interrupted": is_interrupted,
+        }
+        num_turns = obj.get("num_turns")
+        if isinstance(num_turns, int):
+            summary_meta["num_turns"] = num_turns
+        cache_read = usage.get("cache_read_input_tokens")
+        if isinstance(cache_read, int):
+            summary_meta["cache_read_input_tokens"] = cache_read
+        cache_creation = usage.get("cache_creation_input_tokens")
+        if isinstance(cache_creation, int):
+            summary_meta["cache_creation_input_tokens"] = cache_creation
         self._session.append_message(
             role="system",
             kind="turn_summary",
             content=summary_text,
-            metadata={
-                "duration_ms": duration_ms,
-                "cost_usd": cost_usd,
-                "usage": usage,
-                "session_id": sid or self._session.record.provider_session_id,
-                "subtype": obj.get("subtype", ""),
-                "is_error": is_error,
-            },
+            metadata=summary_meta,
             status="error" if is_error else "done",
         )
         self._session.clear_pending_approvals()
@@ -541,13 +757,58 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
     def _handle_event(self, obj: Dict[str, Any]) -> None:
         etype = obj.get("type")
         if etype == "system":
-            if obj.get("subtype") == "init":
+            subtype = obj.get("subtype")
+            if subtype == "init":
                 sid = obj.get("session_id")
                 model = obj.get("model")
                 self._session.update_provider_metadata(
                     provider_session_id=sid if isinstance(sid, str) else None,
                     resolved_model=model if isinstance(model, str) else None,
                 )
+            elif subtype == "compact_boundary":
+                self._session.append_message(
+                    role="system",
+                    kind="notice",
+                    content="Context compacted",
+                    metadata={"notice_kind": "compaction"},
+                    status="done",
+                )
+            elif subtype == "api_retry":
+                err_detail = str(obj.get("error") or obj.get("message") or "").strip()
+                attempt = obj.get("attempt")
+                max_retries = obj.get("max_retries")
+                if isinstance(attempt, int) and isinstance(max_retries, int):
+                    prefix = f"API retry ({attempt}/{max_retries})"
+                elif isinstance(attempt, int):
+                    prefix = f"API retry #{attempt}"
+                else:
+                    prefix = "Retrying API request"
+                retry_msg = f"{prefix}: {err_detail}" if err_detail else prefix
+                self._session.append_message(
+                    role="system",
+                    kind="notice",
+                    content=retry_msg,
+                    metadata={"notice_kind": "retry"},
+                    status="done",
+                )
+        elif etype == "rate_limit_event":
+            info = obj.get("rate_limit_info") if isinstance(obj.get("rate_limit_info"), dict) else {}
+            rl_status = str(info.get("status") or obj.get("status") or "").strip()
+            rl_msg = str(obj.get("message") or info.get("message") or "").strip()
+            if rl_status == "allowed" and not rl_msg:
+                return
+            if not rl_msg:
+                rl_msg = f"Rate limit: {rl_status}" if rl_status else "Rate limit notice"
+            rl_meta: Dict[str, Any] = {"notice_kind": "rate_limit"}
+            if info:
+                rl_meta["rate_limit_info"] = info
+            self._session.append_message(
+                role="system",
+                kind="notice",
+                content=rl_msg,
+                metadata=rl_meta,
+                status="done",
+            )
         elif etype == "stream_event":
             self._handle_stream_event(obj)
         elif etype == "assistant":

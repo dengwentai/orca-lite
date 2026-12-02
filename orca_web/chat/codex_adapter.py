@@ -24,7 +24,6 @@ from .common import (
     _AppServerRpcError,
     _AppServerUnavailableError,
     _BaseChatAdapter,
-    _build_agent_env,
     _build_tool_metadata,
     _close_proc_pipes,
     _compact_single_line,
@@ -33,12 +32,15 @@ from .common import (
     _iter_json_stream,
     _kill_process_group,
     _new_id,
+    _normalize_questions,
+    _normalize_todos,
+    _run_codex_app_server_rpc,
     _spawn_pipe_process,
     _stop_pipe_process,
     _summarize_tool_call,
+    _truncate_tool_output,
     _wait_or_kill_process,
 )
-from .discovery import _read_matching_json
 
 if TYPE_CHECKING:
     from .session import ChatSession
@@ -84,7 +86,9 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self._item_msgs: Dict[str, Dict[str, Any]] = {}
         self._subagent_thread_to_call_id: Dict[str, str] = {}
         self._subagent_call_msg_ids: Dict[str, str] = {}
-        self._approval_rpc_ids: Dict[str, Any] = {}
+        self._approval_rpc_ids: Dict[str, Dict[str, Any]] = {}
+        self._turn_started_at: Optional[float] = None
+        self._last_token_usage: Dict[str, Any] = {}
         self._reader_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
         self._stderr_tail: List[str] = []
@@ -306,16 +310,69 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             self._active_user_msg_id = None
         return True
 
-    def resolve_approval(self, request_id: str, decision: str, message: str = "") -> None:
+    def resolve_approval(
+        self,
+        request_id: str,
+        decision: str,
+        message: str = "",
+        answers: Optional[Dict[str, Any]] = None,
+    ) -> None:
         with self._state_lock:
-            rpc_id = self._approval_rpc_ids.pop(request_id, None)
-        if rpc_id is None:
+            entry = self._approval_rpc_ids.get(request_id)
+        if entry is None:
             raise NotFoundError(f"Approval request not found: {request_id}")
-        mapped = _DECISION_MAP.get(decision, "decline")
+        rpc_id = entry["rpc_id"]
+        kind = str(entry.get("kind") or "approval")
+        if kind == "question":
+            if decision in ("deny", "cancel"):
+                result_obj: Dict[str, Any] = {"answers": {}}
+            else:
+                questions = entry.get("questions") if isinstance(entry.get("questions"), list) else []
+                raw_answers = answers if isinstance(answers, dict) else {}
+                formatted: Dict[str, Dict[str, List[str]]] = {}
+                for q in questions:
+                    if not isinstance(q, dict):
+                        continue
+                    qid = str(q.get("id") or "")
+                    qtext = str(q.get("question") or "")
+                    val: Any = None
+                    if qid and qid in raw_answers:
+                        val = raw_answers[qid]
+                    elif qtext and qtext in raw_answers:
+                        val = raw_answers[qtext]
+                    if val is not None and qid:
+                        if isinstance(val, list):
+                            vals = [str(x) for x in val if x is not None and str(x)]
+                        else:
+                            s = str(val)
+                            vals = [s] if s else []
+                        formatted[qid] = {"answers": vals}
+                known_keys = {
+                    str(q.get("id") or "") for q in questions if isinstance(q, dict)
+                } | {
+                    str(q.get("question") or "") for q in questions if isinstance(q, dict)
+                }
+                for key, val in raw_answers.items():
+                    if val is None:
+                        continue
+                    key_str = str(key)
+                    if key_str not in formatted and key_str not in known_keys:
+                        if isinstance(val, list):
+                            vals = [str(x) for x in val if x is not None and str(x)]
+                        else:
+                            s = str(val)
+                            vals = [s] if s else []
+                        formatted[key_str] = {"answers": vals}
+                result_obj = {"answers": formatted}
+        else:
+            mapped = _DECISION_MAP.get(decision, "decline")
+            result_obj = {"decision": mapped}
         try:
-            self._write_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"decision": mapped}})
+            self._write_json({"jsonrpc": "2.0", "id": rpc_id, "result": result_obj})
         except _AppServerUnavailableError as exc:
             raise ValidationError(str(exc)) from exc
+        with self._state_lock:
+            self._approval_rpc_ids.pop(request_id, None)
 
     def interrupt(self) -> None:
         with self._state_lock:
@@ -413,6 +470,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self,
         item: Dict[str, Any],
         item_id: str = "",
+        allow_empty_plan: bool = False,
     ) -> Tuple[str, str, Dict[str, Any]]:
         itype = str(item.get("type") or "")
         cwd = self._session.record.cwd
@@ -420,28 +478,62 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             cmd = item.get("command") or ""
             summary = _summarize_tool_call("commandExecution", {"command": cmd})
             extra: Dict[str, Any] = {}
+            raw_out = None
             if isinstance(item.get("aggregatedOutput"), str):
-                extra["output"] = item["aggregatedOutput"]
+                raw_out = item["aggregatedOutput"]
             elif isinstance(item.get("output"), str):
-                extra["output"] = item["output"]
+                raw_out = item["output"]
+            if raw_out is not None:
+                capped_out, truncated = _truncate_tool_output(raw_out)
+                extra["output"] = capped_out
+                if truncated:
+                    extra["output_truncated"] = True
             if "exitCode" in item:
                 extra["exit_code"] = item["exitCode"]
             return "tool_use", summary, _build_tool_metadata("commandExecution", {"command": cmd}, cwd, summary, extra)
         if itype == "fileChange":
             changes = item.get("changes") if isinstance(item.get("changes"), list) else []
             summary = _summarize_tool_call("fileChange", {"changes": changes}, cwd=cwd)
-            extra = {"output": item["output"]} if isinstance(item.get("output"), str) else None
-            return "tool_use", summary, _build_tool_metadata("fileChange", {"changes": changes}, cwd, summary, extra)
+            extra = {}
+            if isinstance(item.get("output"), str):
+                capped_out, truncated = _truncate_tool_output(item["output"])
+                extra["output"] = capped_out
+                if truncated:
+                    extra["output_truncated"] = True
+            return (
+                "tool_use",
+                summary,
+                _build_tool_metadata("fileChange", {"changes": changes}, cwd, summary, extra or None),
+            )
         if itype in ("mcpToolCall", "dynamicToolCall"):
             tool_name = str(item.get("tool") or item.get("name") or itype)
             args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
             summary = _summarize_tool_call(tool_name, args, cwd=cwd)
             extra = {"server": item.get("server", "")} if itype == "mcpToolCall" else {}
-            if "result" in item:
+            if item.get("error"):
+                err_val = item["error"]
+                err_str = (
+                    err_val.get("message")
+                    if isinstance(err_val, dict) and err_val.get("message")
+                    else (err_val if isinstance(err_val, str) else json.dumps(err_val, separators=(",", ":")))
+                )
+                capped_err, err_trunc = _truncate_tool_output(str(err_str))
+                extra["output"] = capped_err
+                extra["is_error"] = True
+                if err_trunc:
+                    extra["output_truncated"] = True
+            elif "result" in item:
                 res = item["result"]
-                extra["output"] = res if isinstance(res, str) else json.dumps(res, separators=(",", ":"))
+                raw_out = res if isinstance(res, str) else json.dumps(res, separators=(",", ":"))
+                capped_out, truncated = _truncate_tool_output(raw_out)
+                extra["output"] = capped_out
+                if truncated:
+                    extra["output_truncated"] = True
             elif isinstance(item.get("contentItems"), list):
-                extra["output"] = _extract_text_blocks(item.get("contentItems"))
+                capped_out, truncated = _truncate_tool_output(_extract_text_blocks(item.get("contentItems")))
+                extra["output"] = capped_out
+                if truncated:
+                    extra["output_truncated"] = True
             return "tool_use", summary, _build_tool_metadata(tool_name, args, cwd, summary, extra)
         if itype == "collabAgentToolCall":
             tool_raw = str(item.get("tool") or "spawnAgent")
@@ -516,7 +608,29 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         if itype == "webSearch":
             query = str(item.get("query") or "").strip()
             summary = f"Web search: {_compact_single_line(query, limit=80)}" if query else "Web search"
-            return "tool_use", summary, _build_tool_metadata("webSearch", {"query": query}, cwd, summary)
+            extra_ws: Dict[str, Any] = {}
+            action = item.get("action")
+            raw_results = item.get("results")
+            if raw_results is None and isinstance(action, dict):
+                raw_results = action.get("results")
+            search_results: List[Dict[str, str]] = []
+            if isinstance(raw_results, list):
+                for res_item in raw_results:
+                    if not isinstance(res_item, dict):
+                        continue
+                    r_title = str(res_item.get("title") or "").strip()
+                    r_url = str(res_item.get("url") or "").strip()
+                    if r_title or r_url:
+                        search_results.append({"title": r_title or r_url, "url": r_url})
+            if search_results:
+                extra_ws["search_results"] = search_results
+            if action is not None:
+                extra_ws["action"] = action
+            return (
+                "tool_use",
+                summary,
+                _build_tool_metadata("webSearch", {"query": query}, cwd, summary, extra_ws or None),
+            )
         if itype == "imageView":
             path = str(item.get("path") or "").strip()
             summary = _summarize_tool_call("Read", {"path": path}, cwd=cwd)
@@ -525,7 +639,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             return "thinking", _extract_text_blocks(item.get("summary") or item.get("text") or item.get("content")), {}
         if itype == "plan":
             plan_text = _extract_text_blocks(item.get("text") or item.get("content"))
-            return ("thinking", plan_text, {}) if plan_text.strip() else ("skip", "", {})
+            return ("plan", plan_text, {}) if (plan_text.strip() or allow_empty_plan) else ("skip", "", {})
         if itype == "agentMessage":
             return "text", _extract_text_blocks(item.get("text") or item.get("content")), {}
         fallback_text = _extract_text_blocks(item.get("text") or item.get("content"))
@@ -556,7 +670,14 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 return
             with self._state_lock:
                 child_parent_call_id = self._subagent_thread_to_call_id.get(notif_tid, "")
-            if method in ("turn/started", "thread/name/updated", "error"):
+            if method in (
+                "turn/started",
+                "thread/name/updated",
+                "thread/tokenUsage/updated",
+                "turn/plan/updated",
+                "thread/compacted",
+                "error",
+            ):
                 return
             if not child_parent_call_id:
                 return
@@ -564,9 +685,11 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         if method == "turn/started":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             tid = turn.get("id") or params.get("turnId")
-            if isinstance(tid, str) and tid:
-                with self._state_lock:
+            with self._state_lock:
+                self._turn_started_at = time.monotonic()
+                if isinstance(tid, str) and tid:
                     self._turn_id = tid
+            if isinstance(tid, str) and tid:
                 self._record_user_turn_id(tid)
             self._session.set_status(SessionStatus.RUNNING)
             return
@@ -577,13 +700,56 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 self._session.update_title(name.strip(), source="auto")
             return
 
+        if method == "turn/plan/updated":
+            todos = _normalize_todos(params.get("plan"))
+            explanation = params.get("explanation")
+            self._session.set_todos(todos, explanation=explanation if isinstance(explanation, str) else None)
+            return
+
+        if method == "thread/tokenUsage/updated":
+            tu = params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else params
+            last_u = tu.get("last") if isinstance(tu.get("last"), dict) else {}
+            total_u = tu.get("total") if isinstance(tu.get("total"), dict) else {}
+            ctx_window = tu.get("modelContextWindow") or tu.get("contextWindow") or 0
+            used_tokens = last_u.get("totalTokens")
+            if used_tokens is None:
+                used_tokens = total_u.get("totalTokens")
+            if used_tokens is None:
+                used_tokens = int(last_u.get("inputTokens") or 0) + int(last_u.get("outputTokens") or 0)
+            usage_summary = dict(last_u) if last_u else (dict(total_u) if total_u else {})
+            if usage_summary:
+                with self._state_lock:
+                    self._last_token_usage = usage_summary
+            if isinstance(ctx_window, (int, float)) and ctx_window > 0:
+                used_int = int(used_tokens or 0)
+                cw_int = int(ctx_window)
+                pct = min(100.0, round((used_int / cw_int) * 100.0, 1))
+                self._session.set_context_usage(
+                    {
+                        "used_tokens": used_int,
+                        "context_window": cw_int,
+                        "percent": pct,
+                    }
+                )
+            return
+
+        if method == "thread/compacted":
+            self._session.append_message(
+                role="system",
+                kind="notice",
+                content="Context compacted",
+                metadata={"notice_kind": "compaction"},
+                status="done",
+            )
+            return
+
         if method == "item/started":
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
-            if item.get("type") == "userMessage":
+            if item.get("type") in ("userMessage", "contextCompaction"):
                 return
             raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
             scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
-            kind, content, meta = self._summarize_codex_item(item, item_id=scoped_id)
+            kind, content, meta = self._summarize_codex_item(item, item_id=scoped_id, allow_empty_plan=True)
             if kind == "skip":
                 return
             if is_child_thread:
@@ -596,9 +762,18 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                     self._subagent_call_msg_ids[scoped_id] = entry["msg_id"]
             return
 
-        if method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
-            is_reasoning = "reasoning" in method
-            default_id = "reasoning_default" if is_reasoning else "agent_default"
+        if method in (
+            "item/agentMessage/delta",
+            "item/reasoning/summaryTextDelta",
+            "item/reasoning/textDelta",
+            "item/plan/delta",
+        ):
+            if method == "item/plan/delta":
+                delta_kind, default_id = "plan", "plan_default"
+            elif "reasoning" in method:
+                delta_kind, default_id = "thinking", "reasoning_default"
+            else:
+                delta_kind, default_id = "text", "agent_default"
             raw_item_id = str(params.get("itemId") or params.get("id") or default_id)
             scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
             delta = str(params.get("delta") or params.get("text") or "")
@@ -606,7 +781,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 return
             child_meta = {"parent_tool_use_id": child_parent_call_id} if is_child_thread else None
             entry = self._ensure_item_message(
-                scoped_id, "thinking" if is_reasoning else "text", "", metadata=child_meta, status="streaming"
+                scoped_id, delta_kind, "", metadata=child_meta, status="streaming"
             )
             entry["content"] += delta
             self._session.emit_message_delta(entry["msg_id"], "content", delta, entry["content"])
@@ -629,23 +804,55 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 metadata=meta,
                 status="running",
             )
-            entry["metadata"]["output"] = str(entry["metadata"].get("output") or "") + delta
-            self._session.update_message(entry["msg_id"], metadata=entry["metadata"], status="running")
+            raw_output = str(entry["metadata"].get("output") or "") + delta
+            capped_output, truncated = _truncate_tool_output(raw_output)
+            entry["metadata"]["output"] = capped_output
+            if truncated:
+                entry["metadata"]["output_truncated"] = True
+            now = time.monotonic()
+            last_flush = float(entry.get("last_output_flush") or 0.0)
+            should_flush = (now - last_flush) >= 0.25
+            if should_flush:
+                entry["last_output_flush"] = now
+            self._session.emit_message_delta(
+                entry["msg_id"],
+                "output",
+                delta,
+                capped_output,
+                persist_now=should_flush,
+                output_truncated=bool(entry["metadata"].get("output_truncated")),
+            )
             return
 
         if method == "item/completed":
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
             if item.get("type") == "userMessage":
                 return
+            if item.get("type") == "contextCompaction":
+                if not is_child_thread:
+                    self._session.append_message(
+                        role="system",
+                        kind="notice",
+                        content="Context compacted",
+                        metadata={"notice_kind": "compaction"},
+                        status="done",
+                    )
+                return
             raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
             scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
-            kind, content, meta = self._summarize_codex_item(item, item_id=scoped_id)
+            with self._state_lock:
+                has_existing = scoped_id in self._item_msgs
+            kind, content, meta = self._summarize_codex_item(
+                item, item_id=scoped_id, allow_empty_plan=has_existing
+            )
             if kind == "skip":
                 return
             if is_child_thread:
                 meta["parent_tool_use_id"] = child_parent_call_id
-            failed = item.get("status") == "failed" or (
-                isinstance(item.get("exitCode"), int) and item.get("exitCode") != 0
+            failed = (
+                item.get("status") == "failed"
+                or bool(meta.get("is_error"))
+                or (isinstance(item.get("exitCode"), int) and item.get("exitCode") != 0)
             )
             final_status = "error" if failed else "done"
             with self._state_lock:
@@ -676,12 +883,18 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 self._item_msgs.clear()
                 self._turn_id = None
                 self._active_user_msg_id = None
+                started_at = self._turn_started_at
+                self._turn_started_at = None
+                last_usage = dict(self._last_token_usage)
+                self._last_token_usage = {}
             for entry in open_items:
                 self._session.update_message(
                     entry["msg_id"], content=entry["content"], metadata=entry["metadata"], status="done"
                 )
+            duration_ms = int(round((time.monotonic() - started_at) * 1000)) if started_at is not None else None
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else params
             t_status = str(turn.get("status") or "completed")
+            is_interrupted = t_status == "interrupted"
             is_error = t_status in ("failed", "error")
             err_obj = turn.get("error")
             if is_error and err_obj:
@@ -690,39 +903,101 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 if err_msg and (last_msg is None or last_msg.content.strip() != err_msg):
                     self._session.append_message(role="assistant", kind="error", content=err_msg, status="error")
             usage = turn.get("usage") if isinstance(turn.get("usage"), dict) else {}
+            if not usage and last_usage:
+                usage = last_usage
+            if is_interrupted:
+                summary_content = "Turn interrupted"
+            elif is_error:
+                summary_content = "Turn failed"
+            elif isinstance(duration_ms, int):
+                summary_content = f"{duration_ms / 1000.0:.2f}s"
+            else:
+                summary_content = "Turn completed"
+            summary_meta: Dict[str, Any] = {
+                "status": t_status,
+                "usage": usage,
+                "thread_id": self._thread_id,
+                "is_error": is_error,
+                "is_interrupted": is_interrupted,
+            }
+            if duration_ms is not None:
+                summary_meta["duration_ms"] = duration_ms
             self._session.append_message(
                 role="system",
                 kind="turn_summary",
-                content="Turn failed" if is_error else "Turn completed",
-                metadata={"status": t_status, "usage": usage, "thread_id": self._thread_id, "is_error": is_error},
+                content=summary_content,
+                metadata=summary_meta,
                 status="error" if is_error else "done",
             )
             self._session.clear_pending_approvals()
             self._session.set_status(SessionStatus.IDLE)
             return
 
-        if method == "error" and not params.get("willRetry"):
+        if method == "error":
             err_msg = (
                 params.get("message")
                 or (params.get("error", {}).get("message") if isinstance(params.get("error"), dict) else None)
                 or json.dumps(params, separators=(",", ":"))
             )
-            self._session.append_message(role="assistant", kind="error", content=str(err_msg), status="error")
+            if params.get("willRetry"):
+                self._session.append_message(
+                    role="system",
+                    kind="notice",
+                    content=f"Retrying: {err_msg}",
+                    metadata={"notice_kind": "retry"},
+                    status="done",
+                )
+            else:
+                self._session.append_message(
+                    role="assistant", kind="error", content=str(err_msg), status="error"
+                )
 
     def _handle_server_request(self, rpc_id: Any, method: str, params: Dict[str, Any]) -> None:
         req_id = f"rpc-{rpc_id}"
-        with self._state_lock:
-            self._approval_rpc_ids[req_id] = rpc_id
         cwd = self._session.record.cwd
+        if method == "item/tool/requestUserInput" or "requestUserInput" in method:
+            questions = _normalize_questions(params.get("questions"))
+            with self._state_lock:
+                self._approval_rpc_ids[req_id] = {
+                    "rpc_id": rpc_id,
+                    "kind": "question",
+                    "questions": questions,
+                }
+            summary = questions[0]["question"] if questions else "Waiting for your input"
+            self._session.register_approval(
+                PendingApproval(
+                    request_id=req_id,
+                    session_id=self._session.record.id,
+                    tool_name="requestUserInput",
+                    title="Question",
+                    summary=summary,
+                    input=params,
+                    status="pending",
+                    created_at=utc_now_iso(),
+                    kind="question",
+                    questions=questions,
+                    allow_session_supported=False,
+                )
+            )
+            return
+
+        with self._state_lock:
+            self._approval_rpc_ids[req_id] = {"rpc_id": rpc_id, "kind": "approval", "method": method}
+        allow_session_supported = True
         if "commandExecution" in method:
             tool_name, title = "commandExecution", "Approve Command"
             summary = _summarize_tool_call("commandExecution", params, cwd=cwd)
         elif "fileChange" in method:
             tool_name, title = "fileChange", "Approve File Change"
             summary = _summarize_tool_call("fileChange", params, cwd=cwd)
+        elif "permissions" in method:
+            tool_name, title = "permissions", "Approve Permissions"
+            summary = str(params.get("reason") or _summarize_tool_call("permissions", params, cwd=cwd))
+            allow_session_supported = False
         else:
             tool_name, title = method, f"Approve {method}"
             summary = str(params.get("reason") or _summarize_tool_call(method, params, cwd=cwd))
+            allow_session_supported = False
         self._session.register_approval(
             PendingApproval(
                 request_id=req_id,
@@ -733,6 +1008,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 input=params,
                 status="pending",
                 created_at=utc_now_iso(),
+                kind="approval",
+                allow_session_supported=allow_session_supported,
             )
         )
 
@@ -762,6 +1039,19 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                     self._handle_notification(obj["method"], params)
         finally:
             self._wake_pending_rpcs()
+            with self._state_lock:
+                open_items = list(self._item_msgs.values())
+                self._item_msgs.clear()
+            for entry in open_items:
+                try:
+                    self._session.update_message(
+                        entry["msg_id"],
+                        content=entry["content"],
+                        metadata=entry["metadata"],
+                        status="done",
+                    )
+                except Exception:
+                    pass
             exit_code = (
                 _kill_process_group(proc, timeout=0.5)
                 if self._stop_event.is_set()
@@ -997,87 +1287,33 @@ def fork_codex_thread(
     else:
         approval_policy, sandbox = "on-request", "workspace-write"
 
-    proc: Optional[subprocess.Popen[bytes]] = None
-    try:
-        proc = subprocess.Popen(
-            [codex_bin, "app-server"],
-            cwd=cwd,
-            env=_build_agent_env(env_overrides),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=False,
-            bufsize=0,
-            start_new_session=True,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
-                "capabilities": {"experimentalApi": True},
-            },
-        }
-        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        deadline = time.monotonic() + 8.0
-        stdout_buf = bytearray()
-        init_resp = _read_matching_json(
-            proc.stdout,
-            deadline,
-            lambda o: o.get("id") == 1,
-            buf=stdout_buf,
-        )
-        if init_resp is None or "result" not in init_resp:
-            raise ValidationError("Codex app-server is required to fork sessions")
+    fork_params: Dict[str, Any] = {
+        "threadId": source_thread_id,
+        "cwd": cwd,
+        "approvalPolicy": approval_policy,
+        "sandbox": sandbox,
+    }
+    if model:
+        fork_params["model"] = model
+    if last_turn_id:
+        fork_params["lastTurnId"] = last_turn_id
 
-        proc.stdin.write(
-            (json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8")
+    try:
+        res = _run_codex_app_server_rpc(
+            codex_bin,
+            "thread/fork",
+            fork_params,
+            cwd=cwd,
+            env_overrides=env_overrides,
+            timeout=8.0,
         )
-        fork_params: Dict[str, Any] = {
-            "threadId": source_thread_id,
-            "cwd": cwd,
-            "approvalPolicy": approval_policy,
-            "sandbox": sandbox,
-        }
-        if model:
-            fork_params["model"] = model
-        if last_turn_id:
-            fork_params["lastTurnId"] = last_turn_id
-        proc.stdin.write(
-            (
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "thread/fork", "params": fork_params})
-                + "\n"
-            ).encode("utf-8")
-        )
-        proc.stdin.flush()
-        fork_resp = _read_matching_json(
-            proc.stdout,
-            deadline,
-            lambda o: o.get("id") == 2,
-            buf=stdout_buf,
-        )
-        if fork_resp is None:
-            raise ValidationError("Codex app-server timed out while forking thread")
-        if "error" in fork_resp:
-            err = fork_resp["error"]
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            raise ValidationError(f"Codex fork failed: {msg}")
-        res = fork_resp.get("result")
-        if not isinstance(res, dict):
-            raise ValidationError("Codex fork returned an unexpected response")
-        thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
-        new_thread_id = str(thread_obj.get("id") or res.get("threadId") or res.get("id") or "").strip()
-        if not new_thread_id:
-            raise ValidationError("Codex fork did not return a new thread ID")
-        return new_thread_id
-    except ValidationError:
-        raise
-    except OSError as exc:
-        raise ValidationError(f"Failed launching codex app-server for fork: {exc}") from exc
-    finally:
-        if proc is not None:
-            _kill_process_group(proc, timeout=0.5)
-            _close_proc_pipes(proc)
+    except _AppServerRpcError as exc:
+        raise ValidationError(f"Codex fork failed: {exc}") from exc
+    except _AppServerUnavailableError as exc:
+        raise ValidationError(str(exc)) from exc
+
+    thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+    new_thread_id = str(thread_obj.get("id") or res.get("threadId") or res.get("id") or "").strip()
+    if not new_thread_id:
+        raise ValidationError("Codex fork did not return a new thread ID")
+    return new_thread_id

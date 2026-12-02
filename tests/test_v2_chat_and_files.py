@@ -23,8 +23,13 @@ from orca_web.chat import (
     derive_session_title,
     probe_cli_capabilities,
 )
-from orca_web.chat.common import _BaseChatAdapter
-from orca_web.chat.discovery import _probe_claude_models, _probe_codex_models
+from orca_web.chat.common import _BaseChatAdapter, _truncate_tool_output
+from orca_web.chat.discovery import (
+    _probe_claude_models,
+    _probe_codex_models,
+    discover_available_models,
+    discover_slash_commands,
+)
 from orca_web.models import ConflictError, PermissionMode, SessionStatus
 from orca_web.server import OrcaApp, OrcaHTTPServer
 from orca_web.store import Store
@@ -3484,6 +3489,943 @@ for line in sys.stdin:
         finally:
             ws_cx.close()
             self.request("DELETE", f"/api/sessions/{cx_sid}")
+
+
+class TestV5ProtocolOverhaul(V2BackendTestBase):
+    def test_claude_ask_user_question_exit_plan_mode_and_allow_session_permissions(self) -> None:
+        log_file = self.tmp_dir / "claude_v5_log.jsonl"
+        script = f"""#!/usr/bin/python3
+import json, sys
+
+LOG = {str(log_file)!r}
+
+def record(entry):
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.400 (Claude Code)", flush=True)
+    sys.exit(0)
+
+emit({{"type": "system", "subtype": "init", "session_id": "cl_v5_sid", "model": "claude-sonnet-4-6"}})
+
+turn = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    record({{"kind": "stdin", "msg": msg}})
+    if msg.get("type") == "control_request":
+        continue
+    if msg.get("type") != "user":
+        continue
+    turn += 1
+    if turn == 2:
+        emit({{
+            "type": "result",
+            "subtype": "interrupted",
+            "is_error": False,
+            "duration_ms": 95,
+            "session_id": "cl_v5_sid",
+        }})
+        continue
+
+    emit({{
+        "type": "stream_event",
+        "event": {{
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {{"type": "tool_use", "id": "toolu_edit_1", "name": "Edit", "input": {{}}}},
+        }},
+    }})
+    emit({{
+        "type": "assistant",
+        "uuid": "uuid_v5_1",
+        "message": {{
+            "role": "assistant",
+            "content": [
+                {{
+                    "type": "tool_use",
+                    "id": "toolu_edit_1",
+                    "name": "Edit",
+                    "input": {{"file_path": "app.py", "old_string": "a\\nb\\n", "new_string": "a\\nc\\nd\\n"}},
+                }},
+                {{
+                    "type": "tool_use",
+                    "id": "toolu_todo_1",
+                    "name": "TodoWrite",
+                    "input": {{
+                        "todos": [
+                            {{"content": "Step 1", "status": "in_progress", "activeForm": "Doing step 1"}},
+                            {{"content": "Step 2", "status": "completed"}},
+                        ]
+                    }},
+                }},
+                {{
+                    "type": "tool_use",
+                    "id": "toolu_mcp_1",
+                    "name": "mcp__github__list_issues",
+                    "input": {{"repo": "orca-web"}},
+                }},
+            ],
+        }},
+    }})
+
+    emit({{
+        "type": "control_request",
+        "request_id": "req_q_1",
+        "request": {{
+            "subtype": "can_use_tool",
+            "tool_name": "AskUserQuestion",
+            "input": {{
+                "questions": [
+                    {{
+                        "header": "Database",
+                        "question": "Which DB?",
+                        "multiSelect": False,
+                        "options": [
+                            {{"label": "SQLite", "description": "Local file"}},
+                            {{"label": "Postgres", "description": "Server"}},
+                        ],
+                    }},
+                    {{
+                        "header": "Features",
+                        "question": "Pick features",
+                        "multiSelect": True,
+                        "options": [
+                            {{"label": "Auth", "description": "Token auth"}},
+                            {{"label": "Diff", "description": "Diff view"}},
+                        ],
+                    }},
+                ]
+            }},
+        }},
+    }})
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        record({{"kind": "reply", "msg": obj}})
+        if obj.get("type") == "control_response" and (obj.get("response") or {{}}).get("request_id") == "req_q_1":
+            break
+
+    emit({{
+        "type": "control_request",
+        "request_id": "req_bash_1",
+        "request": {{
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {{"command": "pytest -q"}},
+            "permission_suggestions": [
+                {{"type": "addRules", "destination": "userSettings", "rules": [{{"toolName": "Bash", "ruleContent": "pytest:*"}}]}}
+            ],
+        }},
+    }})
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        record({{"kind": "reply", "msg": obj}})
+        if obj.get("type") == "control_response" and (obj.get("response") or {{}}).get("request_id") == "req_bash_1":
+            break
+
+    emit({{
+        "type": "control_request",
+        "request_id": "req_plan_1",
+        "request": {{
+            "subtype": "can_use_tool",
+            "tool_name": "ExitPlanMode",
+            "input": {{"plan": "1. Refactor\\n2. Test"}},
+        }},
+    }})
+    saw_plan_resp = False
+    saw_mode_req = False
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        record({{"kind": "reply", "msg": obj}})
+        if obj.get("type") == "control_response" and (obj.get("response") or {{}}).get("request_id") == "req_plan_1":
+            saw_plan_resp = True
+        if obj.get("type") == "control_request" and (obj.get("request") or {{}}).get("subtype") == "set_permission_mode":
+            saw_mode_req = True
+        if saw_plan_resp and saw_mode_req:
+            break
+
+    emit({{"type": "system", "subtype": "compact_boundary"}})
+    emit({{"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 3, "error": "overloaded"}})
+    emit({{"type": "rate_limit_event", "rate_limit_info": {{"status": "allowed_warning"}}}})
+    big_output = "Z" * 150000
+    emit({{
+        "type": "user",
+        "message": {{
+            "role": "user",
+            "content": [
+                {{"type": "tool_result", "tool_use_id": "toolu_edit_1", "content": big_output, "is_error": False}}
+            ],
+        }},
+    }})
+    emit({{
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "duration_ms": 420,
+        "total_cost_usd": 0.0123,
+        "num_turns": 2,
+        "usage": {{
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "cache_read_input_tokens": 4000,
+            "cache_creation_input_tokens": 500,
+        }},
+        "modelUsage": {{
+            "claude-sonnet-4-6": {{
+                "inputTokens": 1200,
+                "outputTokens": 300,
+                "cacheReadInputTokens": 4000,
+                "cacheCreationInputTokens": 500,
+                "contextWindow": 200000,
+            }}
+        }},
+        "session_id": "cl_v5_sid",
+    }})
+"""
+        _write_executable(self.fake_bin / "claude", script)
+
+        st, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "permission_mode": "plan"},
+        )
+        self.assertEqual(st, 201)
+        sid = created["session"]["id"]
+
+        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            snap = ws.recv_json(timeout=3.0)
+            self.assertEqual(snap["type"], "snapshot")
+            self.assertIsNone(snap["context_usage"])
+            self.assertEqual(snap["todos"], [])
+
+            st, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Start plan"})
+            self.assertEqual(st, 202)
+
+            evs_q = self.drain_until(
+                ws,
+                lambda m, _: m.get("type") == "approval_request" and m["approval"]["request_id"] == "req_q_1",
+                timeout=6.0,
+            )
+            self.assertTrue(
+                any(
+                    e.get("type") == "todos_updated" and len(e.get("todos") or []) == 2
+                    for e in evs_q
+                )
+            )
+            q_appr = next(
+                e["approval"] for e in evs_q if e.get("type") == "approval_request" and e["approval"]["request_id"] == "req_q_1"
+            )
+            self.assertEqual(q_appr["kind"], "question")
+            self.assertFalse(q_appr["allow_session_supported"])
+            self.assertEqual(len(q_appr["questions"]), 2)
+            self.assertEqual(q_appr["questions"][0]["question"], "Which DB?")
+            self.assertTrue(q_appr["questions"][1]["multi_select"])
+
+            bad_st, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/approvals/req_q_1",
+                body={"decision": "allow", "answers": "not-a-dict"},
+            )
+            self.assertEqual(bad_st, 400)
+
+            ok_st, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/approvals/req_q_1",
+                body={"decision": "allow", "answers": {"Which DB?": "SQLite", "Pick features": ["Auth", "Diff"]}},
+            )
+            self.assertEqual(ok_st, 200)
+
+            evs_bash = self.drain_until(
+                ws,
+                lambda m, _: m.get("type") == "approval_request" and m["approval"]["request_id"] == "req_bash_1",
+                timeout=6.0,
+            )
+            bash_appr = next(
+                e["approval"] for e in evs_bash if e.get("type") == "approval_request" and e["approval"]["request_id"] == "req_bash_1"
+            )
+            self.assertEqual(bash_appr["kind"], "approval")
+            self.assertTrue(bash_appr["allow_session_supported"])
+
+            ok_st, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/approvals/req_bash_1",
+                body={"decision": "allow_session"},
+            )
+            self.assertEqual(ok_st, 200)
+
+            evs_plan = self.drain_until(
+                ws,
+                lambda m, _: m.get("type") == "approval_request" and m["approval"]["request_id"] == "req_plan_1",
+                timeout=6.0,
+            )
+            plan_appr = next(
+                e["approval"] for e in evs_plan if e.get("type") == "approval_request" and e["approval"]["request_id"] == "req_plan_1"
+            )
+            self.assertEqual(plan_appr["kind"], "plan")
+            self.assertEqual(plan_appr["plan_text"], "1. Refactor\n2. Test")
+            self.assertFalse(plan_appr["allow_session_supported"])
+
+            ok_st, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/approvals/req_plan_1",
+                body={"decision": "allow"},
+            )
+            self.assertEqual(ok_st, 200)
+
+            evs_end = self.drain_until(
+                ws,
+                lambda m, _: m.get("type") == "status" and m.get("status") == "idle",
+                timeout=6.0,
+            )
+            ctx_evs = [e for e in evs_end if e.get("type") == "context_usage"]
+            self.assertEqual(len(ctx_evs), 1)
+            self.assertEqual(ctx_evs[0]["context_usage"]["used_tokens"], 6000)
+            self.assertEqual(ctx_evs[0]["context_usage"]["context_window"], 200000)
+            self.assertEqual(ctx_evs[0]["context_usage"]["percent"], 3.0)
+
+            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
+            self.assertEqual(state["session"]["permission_mode"], "default")
+            self.assertEqual(state["context_usage"]["used_tokens"], 6000)
+            self.assertEqual(len(state["todos"]), 2)
+            self.assertEqual(state["todos"][0]["status"], "in_progress")
+
+            msgs = state["messages"]
+            edit_msg = next(m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("tool_name") == "Edit")
+            self.assertEqual(edit_msg["metadata"]["additions"], 2)
+            self.assertEqual(edit_msg["metadata"]["deletions"], 1)
+            self.assertIn("+c", edit_msg["metadata"]["diff"])
+            self.assertIn("-b", edit_msg["metadata"]["diff"])
+            self.assertTrue(edit_msg["metadata"].get("output_truncated"))
+            self.assertLessEqual(len(edit_msg["metadata"]["output"].encode("utf-8")), 131072)
+
+            mcp_msg = next(
+                m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("tool_name") == "mcp__github__list_issues"
+            )
+            self.assertEqual(mcp_msg["metadata"]["server"], "github")
+
+            notice_kinds = [m["metadata"].get("notice_kind") for m in msgs if m["kind"] == "notice"]
+            self.assertIn("compaction", notice_kinds)
+            self.assertIn("retry", notice_kinds)
+            self.assertIn("rate_limit", notice_kinds)
+
+            ts_msg = next(m for m in msgs if m["kind"] == "turn_summary")
+            self.assertEqual(ts_msg["metadata"]["num_turns"], 2)
+            self.assertEqual(ts_msg["metadata"]["cache_read_input_tokens"], 4000)
+            self.assertEqual(ts_msg["metadata"]["cache_creation_input_tokens"], 500)
+            self.assertFalse(ts_msg["metadata"]["is_interrupted"])
+
+            log_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            replies = [e["msg"] for e in log_entries if e["kind"] == "reply"]
+
+            q_reply = next(
+                r for r in replies if r.get("type") == "control_response" and r["response"]["request_id"] == "req_q_1"
+            )
+            self.assertEqual(q_reply["response"]["response"]["behavior"], "allow")
+            self.assertEqual(
+                q_reply["response"]["response"]["updatedInput"]["answers"],
+                {"Which DB?": "SQLite", "Pick features": "Auth, Diff"},
+            )
+
+            bash_reply = next(
+                r for r in replies if r.get("type") == "control_response" and r["response"]["request_id"] == "req_bash_1"
+            )
+            upd_perms = bash_reply["response"]["response"]["updatedPermissions"]
+            self.assertEqual(len(upd_perms), 1)
+            self.assertEqual(upd_perms[0]["destination"], "session")
+            self.assertEqual(upd_perms[0]["type"], "addRules")
+
+            mode_req = next(
+                r for r in replies if r.get("type") == "control_request" and r["request"]["subtype"] == "set_permission_mode"
+            )
+            self.assertEqual(mode_req["request"]["mode"], "default")
+
+            st, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Second turn"})
+            self.assertEqual(st, 202)
+            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, state2 = self.request("GET", f"/api/sessions/{sid}/messages")
+            summaries = [m for m in state2["messages"] if m["kind"] == "turn_summary"]
+            self.assertEqual(summaries[-1]["content"], "Turn interrupted")
+            self.assertTrue(summaries[-1]["metadata"]["is_interrupted"])
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_claude_native_import_pairs_tool_results_without_user_bubbles(self) -> None:
+        proj_dir = self.fake_home / ".claude" / "projects" / "demo-repo"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        transcript_path = proj_dir / "cl_native_pair_01.jsonl"
+        cwd = str(self.repo_dir)
+        entries = [
+            {
+                "type": "user",
+                "cwd": cwd,
+                "sessionId": "cl_native_pair_01",
+                "timestamp": "2026-12-01T10:00:00Z",
+                "message": {"role": "user", "content": "Inspect repo"},
+            },
+            {
+                "type": "assistant",
+                "cwd": cwd,
+                "sessionId": "cl_native_pair_01",
+                "uuid": "u_asst_1",
+                "timestamp": "2026-12-01T10:00:01Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_imp_1",
+                            "name": "Edit",
+                            "input": {"file_path": "app.py", "old_string": "x", "new_string": "y"},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "cwd": cwd,
+                "sessionId": "cl_native_pair_01",
+                "timestamp": "2026-12-01T10:00:02Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_imp_1",
+                            "content": "File edited ok",
+                            "is_error": False,
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "assistant",
+                "cwd": cwd,
+                "sessionId": "cl_native_pair_01",
+                "uuid": "u_asst_2",
+                "timestamp": "2026-12-01T10:00:03Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_imp_2",
+                            "name": "Bash",
+                            "input": {"command": "false"},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "cwd": cwd,
+                "sessionId": "cl_native_pair_01",
+                "timestamp": "2026-12-01T10:00:04Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_imp_2",
+                            "content": "exit 1",
+                            "is_error": True,
+                        },
+                        {"type": "text", "text": "Try another way"},
+                    ],
+                },
+            },
+            {
+                "type": "assistant",
+                "cwd": cwd,
+                "sessionId": "cl_native_pair_01",
+                "uuid": "u_asst_3",
+                "timestamp": "2026-12-01T10:00:05Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Fixed."}]},
+            },
+        ]
+        transcript_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+        st, _, imported = self.request(
+            "POST",
+            f"/api/worktrees/{self.wt_id}/native-sessions/import",
+            body={"agent_type": "claude", "provider_session_id": "cl_native_pair_01"},
+        )
+        self.assertEqual(st, 201)
+        sid = imported["session"]["id"]
+        try:
+            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
+            msgs = state["messages"]
+            user_msgs = [m for m in msgs if m["role"] == "user"]
+            self.assertEqual([m["content"] for m in user_msgs], ["Inspect repo", "Try another way"])
+
+            tool_msgs = {m["metadata"]["tool_use_id"]: m for m in msgs if m["kind"] == "tool_use"}
+            self.assertEqual(tool_msgs["toolu_imp_1"]["metadata"]["output"], "File edited ok")
+            self.assertFalse(tool_msgs["toolu_imp_1"]["metadata"]["is_error"])
+            self.assertEqual(tool_msgs["toolu_imp_1"]["metadata"]["additions"], 1)
+            self.assertEqual(tool_msgs["toolu_imp_1"]["metadata"]["deletions"], 1)
+            self.assertEqual(tool_msgs["toolu_imp_1"]["status"], "done")
+
+            self.assertEqual(tool_msgs["toolu_imp_2"]["metadata"]["output"], "exit 1")
+            self.assertTrue(tool_msgs["toolu_imp_2"]["metadata"]["is_error"])
+            self.assertEqual(tool_msgs["toolu_imp_2"]["status"], "error")
+        finally:
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_codex_protocol_user_input_telemetry_plan_streaming_diff_and_notices(self) -> None:
+        log_file = self.tmp_dir / "codex_v5_log.jsonl"
+        script = f"""#!/usr/bin/python3
+import json, sys, time
+
+LOG = {str(log_file)!r}
+
+def record(entry):
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.180.0", flush=True)
+    sys.exit(0)
+if sys.argv[1:] == ["app-server", "--help"]:
+    print("Usage: codex app-server", flush=True)
+    sys.exit(0)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    record({{"kind": "rpc", "msg": msg}})
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"serverInfo": {{"name": "codex"}}}}}})
+    elif method == "thread/start":
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"thread": {{"id": "thr_v5_1", "model": "gpt-5.4"}}}}}})
+    elif method == "turn/start":
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"turn": {{"id": "turn_v5_1"}}}}}})
+        emit({{"jsonrpc": "2.0", "method": "turn/started", "params": {{"threadId": "thr_v5_1", "turn": {{"id": "turn_v5_1"}}}}}})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "turn/plan/updated",
+            "params": {{
+                "threadId": "thr_v5_1",
+                "explanation": "Executing migration",
+                "plan": [
+                    {{"step": "Check schema", "status": "completed"}},
+                    {{"step": "Run tests", "status": "inProgress"}},
+                ],
+            }},
+        }})
+        emit({{"jsonrpc": "2.0", "method": "item/started", "params": {{"threadId": "thr_v5_1", "item": {{"id": "it_plan_1", "type": "plan"}}}}}})
+        emit({{"jsonrpc": "2.0", "method": "item/plan/delta", "params": {{"threadId": "thr_v5_1", "itemId": "it_plan_1", "delta": "Step A\\n"}}}})
+        emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr_v5_1", "item": {{"id": "it_plan_1", "type": "plan", "text": "Step A\\nStep B"}}}}}})
+
+        emit({{
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "item/tool/requestUserInput",
+            "params": {{
+                "questions": [
+                    {{
+                        "id": "env",
+                        "header": "Target",
+                        "question": "Which env?",
+                        "isOther": True,
+                        "isSecret": False,
+                        "options": [{{"label": "dev", "description": "Dev env"}}],
+                    }}
+                ]
+            }},
+        }})
+        for reply_raw in sys.stdin:
+            reply_raw = reply_raw.strip()
+            if not reply_raw:
+                continue
+            reply = json.loads(reply_raw)
+            record({{"kind": "reply", "msg": reply}})
+            if reply.get("id") == 91:
+                break
+
+        emit({{"jsonrpc": "2.0", "method": "item/started", "params": {{"threadId": "thr_v5_1", "item": {{"id": "it_cmd_1", "type": "commandExecution", "command": "echo hi"}}}}}})
+        emit({{"jsonrpc": "2.0", "method": "item/commandExecution/outputDelta", "params": {{"threadId": "thr_v5_1", "itemId": "it_cmd_1", "delta": "line1\\n"}}}})
+        emit({{"jsonrpc": "2.0", "method": "item/commandExecution/outputDelta", "params": {{"threadId": "thr_v5_1", "itemId": "it_cmd_1", "delta": "line2\\n"}}}})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {{
+                "threadId": "thr_v5_1",
+                "item": {{
+                    "id": "it_cmd_1",
+                    "type": "commandExecution",
+                    "command": "echo hi",
+                    "aggregatedOutput": "line1\\nline2\\n",
+                    "exitCode": 0,
+                    "status": "completed",
+                }},
+            }},
+        }})
+
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {{
+                "threadId": "thr_v5_1",
+                "item": {{
+                    "id": "it_fc_1",
+                    "type": "fileChange",
+                    "changes": [
+                        {{
+                            "path": "a.py",
+                            "diff": "--- a/a.py\\n+++ b/a.py\\n@@ -1,2 +1,3 @@\\n keep\\n-old\\n+new1\\n+new2",
+                        }}
+                    ],
+                    "status": "completed",
+                }},
+            }},
+        }})
+
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {{
+                "threadId": "thr_v5_1",
+                "item": {{
+                    "id": "it_ws_1",
+                    "type": "webSearch",
+                    "query": "python difflib",
+                    "results": [{{"title": "Python Docs", "url": "https://docs.python.org"}}],
+                }},
+            }},
+        }})
+
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {{
+                "threadId": "thr_v5_1",
+                "item": {{
+                    "id": "it_mcp_1",
+                    "type": "mcpToolCall",
+                    "server": "db",
+                    "tool": "query",
+                    "arguments": {{"sql": "SELECT 1"}},
+                    "error": {{"message": "tool boom"}},
+                }},
+            }},
+        }})
+
+        emit({{"jsonrpc": "2.0", "method": "error", "params": {{"willRetry": True, "message": "temporary 503"}}}})
+        emit({{"jsonrpc": "2.0", "method": "thread/compacted", "params": {{"threadId": "thr_v5_1"}}}})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "thread/tokenUsage/updated",
+            "params": {{
+                "threadId": "thr_v5_1",
+                "tokenUsage": {{
+                    "last": {{"totalTokens": 50000, "inputTokens": 40000, "outputTokens": 10000}},
+                    "modelContextWindow": 200000,
+                }},
+            }},
+        }})
+        time.sleep(0.02)
+        emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "thr_v5_1", "turn": {{"id": "turn_v5_1", "status": "interrupted"}}}}}})
+"""
+        _write_executable(self.fake_bin / "codex", script)
+
+        st, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(st, 201)
+        sid = created["session"]["id"]
+
+        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            snap = ws.recv_json(timeout=3.0)
+            self.assertEqual(snap["type"], "snapshot")
+
+            st, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Run v5 codex"})
+            self.assertEqual(st, 202)
+
+            evs_q = self.drain_until(
+                ws,
+                lambda m, _: m.get("type") == "approval_request",
+                timeout=6.0,
+            )
+            todo_ev = next(e for e in evs_q if e.get("type") == "todos_updated")
+            self.assertEqual(todo_ev["explanation"], "Executing migration")
+            self.assertEqual(
+                [(t["content"], t["status"]) for t in todo_ev["todos"]],
+                [("Check schema", "completed"), ("Run tests", "in_progress")],
+            )
+            self.assertTrue(any(e.get("type") == "message_delta" and e.get("delta") == "Step A\n" for e in evs_q))
+
+            q_appr = next(e["approval"] for e in evs_q if e.get("type") == "approval_request")
+            self.assertEqual(q_appr["kind"], "question")
+            self.assertFalse(q_appr["allow_session_supported"])
+            self.assertEqual(q_appr["questions"][0]["id"], "env")
+
+            ok_st, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/approvals/{q_appr['request_id']}",
+                body={"decision": "allow", "answers": {"env": "dev"}},
+            )
+            self.assertEqual(ok_st, 200)
+
+            evs_after = self.drain_until(
+                ws,
+                lambda m, _: m.get("type") == "status" and m.get("status") == "idle",
+                timeout=6.0,
+            )
+            out_deltas = [
+                e for e in evs_after if e.get("type") == "message_delta" and e.get("field") == "output"
+            ]
+            self.assertEqual([e["delta"] for e in out_deltas], ["line1\n", "line2\n"])
+
+            ctx_ev = next(e for e in evs_after if e.get("type") == "context_usage")
+            self.assertEqual(ctx_ev["context_usage"]["used_tokens"], 50000)
+            self.assertEqual(ctx_ev["context_usage"]["context_window"], 200000)
+            self.assertEqual(ctx_ev["context_usage"]["percent"], 25.0)
+
+            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
+            msgs = state["messages"]
+            plan_msg = next(m for m in msgs if m["kind"] == "plan")
+            self.assertEqual(plan_msg["content"], "Step A\nStep B")
+            self.assertEqual(plan_msg["status"], "done")
+
+            fc_msg = next(m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("tool_name") == "fileChange")
+            self.assertEqual(fc_msg["metadata"]["additions"], 2)
+            self.assertEqual(fc_msg["metadata"]["deletions"], 1)
+            self.assertIn("+new2", fc_msg["metadata"]["diff"])
+
+            ws_msg = next(m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("tool_name") == "webSearch")
+            self.assertEqual(
+                ws_msg["metadata"]["search_results"],
+                [{"title": "Python Docs", "url": "https://docs.python.org"}],
+            )
+
+            mcp_msg = next(m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("tool_name") == "query")
+            self.assertEqual(mcp_msg["status"], "error")
+            self.assertTrue(mcp_msg["metadata"]["is_error"])
+            self.assertEqual(mcp_msg["metadata"]["output"], "tool boom")
+
+            notice_kinds = [m["metadata"].get("notice_kind") for m in msgs if m["kind"] == "notice"]
+            self.assertIn("retry", notice_kinds)
+            self.assertIn("compaction", notice_kinds)
+
+            ts_msg = next(m for m in msgs if m["kind"] == "turn_summary")
+            self.assertEqual(ts_msg["content"], "Turn interrupted")
+            self.assertTrue(ts_msg["metadata"]["is_interrupted"])
+            self.assertIsInstance(ts_msg["metadata"]["duration_ms"], int)
+            self.assertGreaterEqual(ts_msg["metadata"]["duration_ms"], 0)
+            self.assertEqual(ts_msg["metadata"]["usage"].get("totalTokens"), 50000)
+
+            log_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            reply_msg = next(e["msg"] for e in log_entries if e["kind"] == "reply")
+            self.assertEqual(reply_msg["id"], 91)
+            self.assertEqual(reply_msg["result"], {"answers": {"env": {"answers": ["dev"]}}})
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_claude_initialize_probe_dedup_and_utf8_truncation(self) -> None:
+        sample = ("你好world" * 4000)
+        truncated_text, was_trunc = _truncate_tool_output(sample, max_bytes=100)
+        self.assertTrue(was_trunc)
+        self.assertLessEqual(len(truncated_text.encode("utf-8")), 100)
+        self.assertTrue(sample.endswith(truncated_text))
+
+        short_text, short_trunc = _truncate_tool_output("hello", max_bytes=100)
+        self.assertFalse(short_trunc)
+        self.assertEqual(short_text, "hello")
+
+        spawn_count_file = self.tmp_dir / "claude_probe_count.txt"
+        _write_executable(
+            self.fake_bin / "claude",
+            f"""#!/usr/bin/python3
+import json, sys
+
+with open({str(spawn_count_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write("1\\n")
+
+raw = sys.stdin.readline()
+req = json.loads(raw)
+req_id = req.get("request_id", "")
+resp = {{
+    "type": "control_response",
+    "response": {{
+        "subtype": "success",
+        "request_id": req_id,
+        "response": {{
+            "models": [{{"value": "claude-sonnet-4-6", "displayName": "Sonnet 4.6"}}],
+            "commands": [{{"name": "compact", "description": "Compact context"}}],
+        }},
+    }},
+}}
+sys.stdout.write(json.dumps(resp) + "\\n")
+sys.stdout.flush()
+sys.stdin.read()
+""",
+        )
+
+        cmds = discover_slash_commands("claude", cwd=str(self.repo_dir), force_refresh=True)
+        self.assertEqual([c["name"] for c in cmds], ["compact"])
+        models = discover_available_models(self.app.store, force_refresh=False)
+        self.assertTrue(any(m["id"] == "claude-sonnet-4-6" for m in models["claude"]))
+        spawns = [line for line in spawn_count_file.read_text(encoding="utf-8").splitlines() if line]
+        self.assertEqual(len(spawns), 1)
+
+    def test_adversarial_fixes_pty_archive_conflict_mid_turn_perm_restart_and_answers_validation(self) -> None:
+        st_pty, _, created_pty = self.request(
+            "POST",
+            "/api/sessions",
+            body={
+                "worktree_id": self.wt_id,
+                "agent_type": "custom",
+                "mode": "terminal",
+                "command": "/usr/bin/python3 -c 'import time; print(\"busy\", flush=True); time.sleep(30)'",
+            },
+        )
+        self.assertEqual(st_pty, 201)
+        pty_sid = created_pty["session"]["id"]
+        try:
+            pty_live = self.app.pty_manager.get(pty_sid)
+            assert pty_live is not None
+            pty_live.status = SessionStatus.RUNNING
+            st_arch, _, arch_body = self.request(
+                "PATCH",
+                f"/api/sessions/{pty_sid}",
+                body={"archived": True},
+            )
+            self.assertEqual(st_arch, 409)
+            self.assertIn("Stop the active session", arch_body["error"])
+        finally:
+            self.request("DELETE", f"/api/sessions/{pty_sid}")
+
+        spawn_log = self.tmp_dir / "claude_perm_restart.jsonl"
+        _write_executable(
+            self.fake_bin / "claude",
+            f"""#!/usr/bin/python3
+import json, os, sys
+
+with open({str(spawn_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"pid": os.getpid(), "argv": sys.argv[1:]}}) + "\\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        req = msg.get("request") or {{}}
+        emit({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg.get("request_id", ""), "response": {{}}}}}})
+        continue
+    if msg.get("type") == "user":
+        emit({{"type": "system", "subtype": "init", "session_id": "cl_perm_restart_1", "model": "claude-sonnet-4-6"}})
+        emit({{
+            "type": "control_request",
+            "request_id": "req_perm_gate",
+            "request": {{
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {{"questions": [{{"question": "Ready?", "options": [{{"label": "Yes"}}]}}]}},
+            }},
+        }})
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if obj.get("type") == "control_response" and (obj.get("response") or {{}}).get("request_id") == "req_perm_gate":
+                break
+        emit({{"type": "assistant", "uuid": "u_pr_1", "message": {{"content": [{{"type": "text", "text": "Done"}}]}}}})
+        emit({{"type": "result", "session_id": "cl_perm_restart_1", "is_error": False}})
+""",
+        )
+
+        st_cl, _, created_cl = self.request(
+            "POST",
+            "/api/sessions",
+            body={
+                "worktree_id": self.wt_id,
+                "agent_type": "claude",
+                "permission_mode": "full",
+            },
+        )
+        self.assertEqual(st_cl, 201)
+        sid = created_cl["session"]["id"]
+        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws.recv_json(timeout=3.0)
+            st_send, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Turn 1"})
+            self.assertEqual(st_send, 202)
+            self.drain_until(ws, lambda m, _: m.get("type") == "approval_request", timeout=6.0)
+
+            st_bad_ans, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/approvals/req_perm_gate",
+                body={"decision": "allow", "answers": {"Ready?": 123}},
+            )
+            self.assertEqual(st_bad_ans, 400)
+
+            st_patch, _, _ = self.request(
+                "PATCH",
+                f"/api/sessions/{sid}",
+                body={"permission_mode": "default"},
+            )
+            self.assertEqual(st_patch, 200)
+
+            st_ok_ans, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/approvals/req_perm_gate",
+                body={"decision": "allow", "answers": {"Ready?": "Yes", "ignored": None}},
+            )
+            self.assertEqual(st_ok_ans, 200)
+            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+
+            st_send2, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Turn 2"})
+            self.assertEqual(st_send2, 202)
+            self.drain_until(ws, lambda m, _: m.get("type") == "approval_request", timeout=6.0)
+            self.request(
+                "POST",
+                f"/api/sessions/{sid}/approvals/req_perm_gate",
+                body={"decision": "allow", "answers": {"Ready?": "Yes"}},
+            )
+            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+
+            spawns = [json.loads(line) for line in spawn_log.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual(len(spawns), 2)
+            self.assertIn("--dangerously-skip-permissions", spawns[0]["argv"])
+            self.assertNotIn("--dangerously-skip-permissions", spawns[1]["argv"])
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
 
 
 if __name__ == "__main__":

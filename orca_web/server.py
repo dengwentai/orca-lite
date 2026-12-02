@@ -29,6 +29,7 @@ from .chat import (
 from .models import (
     AgentType,
     Attachment,
+    ConflictError,
     NotFoundError,
     OrcaError,
     PermissionMode,
@@ -117,6 +118,33 @@ def _parse_bool(value: Optional[str], default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _validate_approval_answers(raw: Any) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValidationError("answers must be an object")
+    cleaned: Dict[str, Any] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str):
+            raise ValidationError("answers keys must be strings")
+        if val is None:
+            continue
+        if isinstance(val, str):
+            cleaned[key] = val
+        elif isinstance(val, list):
+            items: List[str] = []
+            for item in val:
+                if item is None:
+                    continue
+                if not isinstance(item, str):
+                    raise ValidationError("answers list items must be strings")
+                items.append(item)
+            cleaned[key] = items
+        else:
+            raise ValidationError("answers values must be strings or arrays of strings")
+    return cleaned
 
 
 def _matches_image_magic(media_type: str, data: bytes) -> bool:
@@ -736,12 +764,14 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                         req_id = msg.get("request_id")
                         decision = msg.get("decision")
                         note = msg.get("message")
+                        raw_answers = _validate_approval_answers(msg.get("answers"))
                         if isinstance(req_id, str) and isinstance(decision, str):
                             app.chat_manager.resolve_approval(
                                 session_id,
                                 req_id,
                                 decision,
                                 message=note if isinstance(note, str) else "",
+                                answers=raw_answers,
                             )
                 except OrcaError as exc:
                     ws.send_json({"type": "error", "error": str(exc)})
@@ -1298,12 +1328,16 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 live_chat = app.chat_manager.get(sid)
                 messages = [m.to_dict() for m in app.store.list_chat_messages(sid)]
                 pending = live_chat.pending_approvals_list() if live_chat is not None else []
+                context_usage = live_chat.context_usage_snapshot() if live_chat is not None else None
+                todos = live_chat.todos_snapshot() if live_chat is not None else []
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "session": app.summarize_session(rec),
                         "messages": messages,
                         "pending_approvals": pending,
+                        "context_usage": context_usage,
+                        "todos": todos,
                     },
                 )
                 return
@@ -1403,11 +1437,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             message = body.get("message")
             if message is not None and not isinstance(message, str):
                 raise ValidationError("message must be a string")
+            answers = _validate_approval_answers(body.get("answers"))
             app.chat_manager.resolve_approval(
                 sid,
                 req_id,
                 decision.strip(),
                 message=message or "",
+                answers=answers,
             )
             self._send_json(HTTPStatus.OK, {"ok": True})
             return

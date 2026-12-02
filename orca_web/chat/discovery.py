@@ -6,16 +6,15 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import subprocess
 import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
-from .. import __version__
 from ..models import AgentType, NotFoundError, ValidationError, resolve_binary, utc_now_iso
 from ..store import Store
 from .common import (
+    _AppServerUnavailableError,
     _CHAT_AGENT_TYPES,
     _build_agent_env,
     _build_tool_metadata,
@@ -23,7 +22,10 @@ from .common import (
     _extract_subagent_tool_meta,
     _extract_text_blocks,
     _kill_process_group,
+    _read_matching_json,
+    _run_codex_app_server_rpc,
     _summarize_tool_call,
+    _truncate_tool_output,
     derive_session_title,
 )
 
@@ -91,65 +93,56 @@ def probe_cli_capabilities(force_refresh: bool = False) -> Dict[str, Any]:
     return copy.deepcopy(result)
 
 
-def _read_matching_json(
-    stream: Any,
-    deadline: float,
-    matcher: Callable[[Dict[str, Any]], bool],
-    buf: Optional[bytearray] = None,
-) -> Optional[Dict[str, Any]]:
-    if buf is None:
-        buf = bytearray()
-    try:
-        fd = stream.fileno()
-    except (AttributeError, OSError, ValueError):
-        return None
-    while True:
-        while True:
-            nl = buf.find(b"\n")
-            if nl == -1:
-                break
-            raw_line = bytes(buf[:nl])
-            del buf[: nl + 1]
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped.decode("utf-8", errors="replace"))
-            except ValueError:
-                continue
-            if isinstance(obj, dict) and matcher(obj):
-                return obj
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        try:
-            ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
-        except (OSError, ValueError):
-            return None
-        if not ready:
-            continue
-        try:
-            chunk = os.read(fd, 4096)
-        except OSError:
-            return None
-        if not chunk:
-            stripped = bytes(buf).strip()
-            buf.clear()
-            if stripped:
-                try:
-                    obj = json.loads(stripped.decode("utf-8", errors="replace"))
-                except ValueError:
-                    return None
-                if isinstance(obj, dict) and matcher(obj):
-                    return obj
-            return None
-        buf.extend(chunk)
-
-
-def _probe_claude_models(claude_bin: Optional[str]) -> List[Dict[str, Any]]:
-    if not claude_bin:
+def _parse_claude_models(raw_models: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_models, list):
         return []
+    items: List[Dict[str, Any]] = []
+    for entry in raw_models:
+        if not isinstance(entry, dict):
+            continue
+        val = str(entry.get("value") or "").strip()
+        if not val or val == "default":
+            continue
+        efforts_raw = entry.get("supportedEffortLevels")
+        efforts = (
+            [str(e).strip() for e in efforts_raw if isinstance(e, str) and e.strip()]
+            if isinstance(efforts_raw, list)
+            else []
+        )
+        items.append(
+            {
+                "id": val,
+                "display_name": str(entry.get("displayName") or val),
+                "resolved_model": str(entry.get("resolvedModel") or ""),
+                "description": str(entry.get("description") or ""),
+                "supported_efforts": efforts,
+                "default_effort": "",
+                "is_default": False,
+            }
+        )
+    return items
+
+
+def _cache_slash_commands(
+    cache_key: Tuple[str, str, str, str],
+    items: List[Dict[str, Any]],
+) -> None:
+    ttl = _SLASH_CACHE_TTL if items else _EMPTY_SLASH_CACHE_TTL
+    with _SLASH_CATALOG_CACHE_LOCK:
+        if len(_SLASH_CATALOG_CACHE) >= _SLASH_CACHE_MAX and cache_key not in _SLASH_CATALOG_CACHE:
+            oldest_key = next(iter(_SLASH_CATALOG_CACHE))
+            _SLASH_CATALOG_CACHE.pop(oldest_key, None)
+        _SLASH_CATALOG_CACHE[cache_key] = (copy.deepcopy(items), time.monotonic() + ttl)
+
+
+def _probe_claude_initialize(
+    claude_bin: Optional[str],
+    cwd: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    if not claude_bin:
+        return [], []
     proc = None
+    run_cwd = cwd if cwd and Path(cwd).is_dir() else None
     try:
         proc = subprocess.Popen(
             [
@@ -161,6 +154,7 @@ def _probe_claude_models(claude_bin: Optional[str]) -> List[Dict[str, Any]]:
                 "stream-json",
                 "--verbose",
             ],
+            cwd=run_cwd,
             env=_build_agent_env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -172,58 +166,51 @@ def _probe_claude_models(claude_bin: Optional[str]) -> List[Dict[str, Any]]:
         assert proc.stdin is not None and proc.stdout is not None
         req = {
             "type": "control_request",
-            "request_id": "orca_models_init",
+            "request_id": "orca_claude_init",
             "request": {"subtype": "initialize"},
         }
         proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
         proc.stdin.flush()
-        deadline = time.monotonic() + 2.5
+        deadline = time.monotonic() + 3.0
         obj = _read_matching_json(
             proc.stdout,
             deadline,
             lambda o: (
                 o.get("type") == "control_response"
                 and isinstance(o.get("response"), dict)
-                and o["response"].get("request_id") == "orca_models_init"
+                and o["response"].get("request_id") == "orca_claude_init"
             ),
         )
         if obj is None:
-            return []
+            return [], []
         inner = obj["response"].get("response")
-        raw_models = inner.get("models") if isinstance(inner, dict) else None
-        if not isinstance(raw_models, list):
-            return []
-        items: List[Dict[str, Any]] = []
-        for entry in raw_models:
-            if not isinstance(entry, dict):
-                continue
-            val = str(entry.get("value") or "").strip()
-            if not val or val == "default":
-                continue
-            efforts_raw = entry.get("supportedEffortLevels")
-            efforts = (
-                [str(e).strip() for e in efforts_raw if isinstance(e, str) and e.strip()]
-                if isinstance(efforts_raw, list)
-                else []
-            )
-            items.append(
-                {
-                    "id": val,
-                    "display_name": str(entry.get("displayName") or val),
-                    "resolved_model": str(entry.get("resolvedModel") or ""),
-                    "description": str(entry.get("description") or ""),
-                    "supported_efforts": efforts,
-                    "default_effort": "",
-                    "is_default": False,
-                }
-            )
-        return items
+        if not isinstance(inner, dict):
+            return [], []
+        models = _parse_claude_models(inner.get("models"))
+        commands = _parse_claude_commands(inner.get("commands"))
+        path_env = os.environ.get("PATH", "")
+        if models:
+            with _MODEL_CATALOG_CACHE_LOCK:
+                _MODEL_CATALOG_CACHE[AgentType.CLAUDE.value] = (
+                    (path_env, claude_bin),
+                    copy.deepcopy(models),
+                    None,
+                )
+        if commands:
+            norm_cwd = str(Path(run_cwd).resolve()) if run_cwd else ""
+            _cache_slash_commands((AgentType.CLAUDE.value, path_env, claude_bin, norm_cwd), commands)
+        return models, commands
     except (OSError, ValueError):
-        return []
+        return [], []
     finally:
         if proc is not None:
             _kill_process_group(proc, timeout=0.5)
             _close_proc_pipes(proc)
+
+
+def _probe_claude_models(claude_bin: Optional[str]) -> List[Dict[str, Any]]:
+    models, _ = _probe_claude_initialize(claude_bin, None)
+    return models
 
 
 def _parse_codex_model_entries(raw_entries: Any) -> List[Dict[str, Any]]:
@@ -264,63 +251,13 @@ def _parse_codex_model_entries(raw_entries: Any) -> List[Dict[str, Any]]:
 
 def _probe_codex_models(codex_bin: Optional[str]) -> List[Dict[str, Any]]:
     if codex_bin:
-        proc = None
         try:
-            proc = subprocess.Popen(
-                [codex_bin, "app-server"],
-                env=_build_agent_env(),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=False,
-                bufsize=0,
-                start_new_session=True,
-            )
-            assert proc.stdin is not None and proc.stdout is not None
-            init_req = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
-                    "capabilities": {"experimentalApi": True},
-                },
-            }
-            proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
-            proc.stdin.flush()
-            deadline = time.monotonic() + 2.5
-            stdout_buf = bytearray()
-            init_resp = _read_matching_json(
-                proc.stdout,
-                deadline,
-                lambda o: o.get("id") == 1 and "result" in o,
-                buf=stdout_buf,
-            )
-            if init_resp is not None:
-                proc.stdin.write(
-                    (json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8")
-                )
-                proc.stdin.write(
-                    (json.dumps({"jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {}}) + "\n").encode("utf-8")
-                )
-                proc.stdin.flush()
-                list_resp = _read_matching_json(
-                    proc.stdout,
-                    deadline,
-                    lambda o: o.get("id") == 2,
-                    buf=stdout_buf,
-                )
-                if list_resp is not None:
-                    res = list_resp.get("result")
-                    parsed = _parse_codex_model_entries(res.get("data") if isinstance(res, dict) else None)
-                    if parsed:
-                        return parsed
-        except (OSError, ValueError):
+            res = _run_codex_app_server_rpc(codex_bin, "model/list", {}, timeout=2.5)
+            parsed = _parse_codex_model_entries(res.get("data"))
+            if parsed:
+                return parsed
+        except (_AppServerUnavailableError, OSError, ValueError):
             pass
-        finally:
-            if proc is not None:
-                _kill_process_group(proc, timeout=0.5)
-                _close_proc_pipes(proc)
 
     cache_file = Path.home() / ".codex" / "models_cache.json"
     if cache_file.is_file():
@@ -440,59 +377,8 @@ def _parse_claude_commands(raw_entries: Any) -> List[Dict[str, Any]]:
 
 
 def _probe_claude_commands(claude_bin: Optional[str], cwd: Optional[str]) -> List[Dict[str, Any]]:
-    if not claude_bin:
-        return []
-    proc = None
-    run_cwd = cwd if cwd and Path(cwd).is_dir() else None
-    try:
-        proc = subprocess.Popen(
-            [
-                claude_bin,
-                "-p",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ],
-            cwd=run_cwd,
-            env=_build_agent_env(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=False,
-            bufsize=0,
-            start_new_session=True,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-        req = {
-            "type": "control_request",
-            "request_id": "orca_commands_init",
-            "request": {"subtype": "initialize"},
-        }
-        proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        deadline = time.monotonic() + 3.0
-        obj = _read_matching_json(
-            proc.stdout,
-            deadline,
-            lambda o: (
-                o.get("type") == "control_response"
-                and isinstance(o.get("response"), dict)
-                and o["response"].get("request_id") == "orca_commands_init"
-            ),
-        )
-        if obj is None:
-            return []
-        inner = obj["response"].get("response")
-        raw_commands = inner.get("commands") if isinstance(inner, dict) else None
-        return _parse_claude_commands(raw_commands)
-    except (OSError, ValueError):
-        return []
-    finally:
-        if proc is not None:
-            _kill_process_group(proc, timeout=0.5)
-            _close_proc_pipes(proc)
+    _, commands = _probe_claude_initialize(claude_bin, cwd)
+    return commands
 
 
 def _parse_codex_skills(raw_result: Any) -> List[Dict[str, Any]]:
@@ -540,68 +426,19 @@ def _parse_codex_skills(raw_result: Any) -> List[Dict[str, Any]]:
 def _probe_codex_skills(codex_bin: Optional[str], cwd: Optional[str]) -> List[Dict[str, Any]]:
     if not codex_bin:
         return []
-    proc = None
     run_cwd = cwd if cwd and Path(cwd).is_dir() else None
+    skills_params: Dict[str, Any] = {"cwds": [run_cwd]} if run_cwd else {}
     try:
-        proc = subprocess.Popen(
-            [codex_bin, "app-server"],
+        res = _run_codex_app_server_rpc(
+            codex_bin,
+            "skills/list",
+            skills_params,
             cwd=run_cwd,
-            env=_build_agent_env(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=False,
-            bufsize=0,
-            start_new_session=True,
+            timeout=3.0,
         )
-        assert proc.stdin is not None and proc.stdout is not None
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
-                "capabilities": {"experimentalApi": True},
-            },
-        }
-        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        deadline = time.monotonic() + 3.0
-        stdout_buf = bytearray()
-        init_resp = _read_matching_json(
-            proc.stdout,
-            deadline,
-            lambda o: o.get("id") == 1 and "result" in o,
-            buf=stdout_buf,
-        )
-        if init_resp is None:
-            return []
-        proc.stdin.write(
-            (json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8")
-        )
-        skills_params: Dict[str, Any] = {"cwds": [run_cwd]} if run_cwd else {}
-        proc.stdin.write(
-            (
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": skills_params})
-                + "\n"
-            ).encode("utf-8")
-        )
-        proc.stdin.flush()
-        list_resp = _read_matching_json(
-            proc.stdout,
-            deadline,
-            lambda o: o.get("id") == 2,
-            buf=stdout_buf,
-        )
-        if list_resp is None:
-            return []
-        return _parse_codex_skills(list_resp.get("result"))
-    except (OSError, ValueError):
+        return _parse_codex_skills(res)
+    except (_AppServerUnavailableError, OSError, ValueError):
         return []
-    finally:
-        if proc is not None:
-            _kill_process_group(proc, timeout=0.5)
-            _close_proc_pipes(proc)
 
 
 def discover_slash_commands(
@@ -627,12 +464,7 @@ def discover_slash_commands(
     else:
         items = _probe_codex_skills(bin_path or None, norm_cwd or None)
 
-    ttl = _SLASH_CACHE_TTL if items else _EMPTY_SLASH_CACHE_TTL
-    with _SLASH_CATALOG_CACHE_LOCK:
-        if len(_SLASH_CATALOG_CACHE) >= _SLASH_CACHE_MAX and cache_key not in _SLASH_CATALOG_CACHE:
-            oldest_key = next(iter(_SLASH_CATALOG_CACHE))
-            _SLASH_CATALOG_CACHE.pop(oldest_key, None)
-        _SLASH_CATALOG_CACHE[cache_key] = (copy.deepcopy(items), time.monotonic() + ttl)
+    _cache_slash_commands(cache_key, items)
     return items
 
 
@@ -728,6 +560,22 @@ def _iter_jsonl_dicts(path: Path, max_lines: Optional[int] = None) -> Iterator[D
                 yield obj
 
 
+def _extract_claude_user_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: List[str] = []
+        for blk in content:
+            if isinstance(blk, str) and blk.strip():
+                parts.append(blk)
+            elif isinstance(blk, dict) and blk.get("type") == "text":
+                txt = blk.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt)
+        return "\n".join(parts).strip()
+    return _extract_text_blocks(content).strip()
+
+
 def _parse_claude_jsonl_meta(path: Path, target_cwd: str) -> Optional[Dict[str, Any]]:
     matched_cwd: Optional[str] = None
     session_id = path.stem
@@ -753,7 +601,7 @@ def _parse_claude_jsonl_meta(path: Path, target_cwd: str) -> Optional[Dict[str, 
                 if rec_type == "user" and not first_prompt:
                     msg_obj = obj.get("message")
                     raw = msg_obj.get("content") if isinstance(msg_obj, dict) else obj.get("content")
-                    text = _extract_text_blocks(raw).strip()
+                    text = _extract_claude_user_text(raw)
                     if text:
                         first_prompt = text
     except OSError:
@@ -885,13 +733,46 @@ def _parse_claude_transcript_entry(
     elif uuid_str:
         base_meta["provider_uuid"] = uuid_str
     if rec_type == "user":
-        if is_sidechain:
-            return
-        text = _extract_text_blocks(content).strip()
-        if text:
-            messages.append(
-                {"role": "user", "kind": "text", "content": text, "metadata": dict(base_meta), "created_at": ts}
-            )
+        if isinstance(content, list):
+            text_parts: List[str] = []
+            for blk in content:
+                if isinstance(blk, str):
+                    if blk.strip():
+                        text_parts.append(blk)
+                elif isinstance(blk, dict):
+                    btype = blk.get("type")
+                    if btype == "tool_result":
+                        tid = str(blk.get("tool_use_id") or "").strip()
+                        is_err = bool(blk.get("is_error", False))
+                        out_text, truncated = _truncate_tool_output(_extract_text_blocks(blk.get("content")))
+                        if tid:
+                            for prev in reversed(messages):
+                                if prev.get("kind") == "tool_use":
+                                    pmeta = prev.get("metadata")
+                                    if isinstance(pmeta, dict) and pmeta.get("tool_use_id") == tid:
+                                        pmeta["output"] = out_text
+                                        pmeta["is_error"] = is_err
+                                        if truncated:
+                                            pmeta["output_truncated"] = True
+                                        if is_err:
+                                            prev["status"] = "error"
+                                        break
+                    elif btype == "text":
+                        txt = blk.get("text")
+                        if isinstance(txt, str) and txt.strip():
+                            text_parts.append(txt)
+            if not is_sidechain:
+                joined = "\n".join(text_parts).strip()
+                if joined:
+                    messages.append(
+                        {"role": "user", "kind": "text", "content": joined, "metadata": dict(base_meta), "created_at": ts}
+                    )
+        elif not is_sidechain:
+            text = _extract_text_blocks(content).strip()
+            if text:
+                messages.append(
+                    {"role": "user", "kind": "text", "content": text, "metadata": dict(base_meta), "created_at": ts}
+                )
     elif rec_type == "assistant":
         if isinstance(content, list):
             for blk in content:
