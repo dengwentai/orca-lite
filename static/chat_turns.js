@@ -45,7 +45,7 @@ function isEmptyStreamMessage(msg) {
   return false;
 }
 
-export function extractTurnAnchorLabel(turn) {
+function extractTurnAnchorLabel(turn) {
   const index = turn && Number.isFinite(turn.index) ? turn.index : 1;
   const userMsg = turn ? turn.userMessage : null;
   if (userMsg) {

@@ -1,4 +1,5 @@
-import { api, buildWsUrl } from "./api.js";
+import { buildWsUrl } from "./api.js";
+import { checkWsFailureRecovery, computeWsBackoffMs, getDocumentTheme } from "./ui_utils.js";
 
 const MAX_CONSECUTIVE_FAILED_OPENS = 3;
 
@@ -54,10 +55,6 @@ const LIGHT_TERM_THEME = {
 
 function resolveTermTheme(themeName) {
   return themeName === "light" ? LIGHT_TERM_THEME : DARK_TERM_THEME;
-}
-
-function getDocumentTheme() {
-  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
 }
 
 function decodeBase64ToBytes(base64) {
@@ -299,49 +296,28 @@ export class TerminalPane {
       if (!didOpen && event.code === 1006) {
         this.consecutiveFailedOpens += 1;
         if (this.consecutiveFailedOpens >= MAX_CONSECUTIVE_FAILED_OPENS) {
-          this.handleFailedOpensCap();
+          this.setConnectionState("closed");
+          checkWsFailureRecovery(
+            this.consecutiveFailedOpens,
+            MAX_CONSECUTIVE_FAILED_OPENS,
+            this.onAuthExpired,
+            {
+              isAborted: () => this.disposed,
+              sessionId: this.sessionId,
+              onSessionMissing: this.onSessionMissing,
+            }
+          );
           return;
         }
       }
 
-      const delay = Math.min(500 * 2 ** this.reconnectAttempt, 5000);
+      const delay = computeWsBackoffMs(this.reconnectAttempt);
       this.reconnectAttempt += 1;
       this.setConnectionState("reconnecting");
       this.reconnectTimer = window.setTimeout(() => {
         this.connect();
       }, delay);
     };
-  }
-
-  async handleFailedOpensCap() {
-    this.setConnectionState("closed");
-    if (this.disposed) {
-      return;
-    }
-    try {
-      const authStatus = await api.getAuthStatus();
-      if (this.disposed) {
-        return;
-      }
-      if (authStatus.auth_required && !authStatus.authenticated) {
-        if (this.onAuthExpired) {
-          this.onAuthExpired();
-        }
-        return;
-      }
-    } catch {
-      return;
-    }
-    try {
-      const sessionsRes = await api.listSessions();
-      if (this.disposed) {
-        return;
-      }
-      const exists = (sessionsRes.sessions || []).some((s) => s.id === this.sessionId);
-      if (!exists && this.onSessionMissing) {
-        this.onSessionMissing(this.sessionId);
-      }
-    } catch {}
   }
 
   dispose() {

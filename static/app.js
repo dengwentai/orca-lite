@@ -1,8 +1,17 @@
 import { api, buildWsUrl, setUnauthorizedHandler } from "./api.js";
+import { closeActiveImageLightbox } from "./chat_media.js";
 import { ChatManager } from "./chat_view.js";
-import { bindInspectorEvents, escapeHtml, renderInspectorBody } from "./diff_review.js";
+import { bindInspectorEvents, renderInspectorBody } from "./diff_review.js";
 import { CodeViewerManager, createFileExplorerState } from "./file_viewer.js";
+import { escapeHtml } from "./markdown.js";
 import { TerminalManager } from "./terminal.js";
+import {
+  checkWsFailureRecovery,
+  compactModelLabel,
+  computeWsBackoffMs,
+  copyTextToClipboard,
+  getDocumentTheme,
+} from "./ui_utils.js";
 
 const THEME_STORAGE_KEY = "orca_web_theme";
 const INSPECTOR_WIDTH_STORAGE_KEY = "orca.inspectorWidth";
@@ -34,7 +43,7 @@ const IMPORT_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" 
 const FILE_TAB_SVG = `<svg class="agent-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
 
 const state = {
-  theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
+  theme: getDocumentTheme(),
   sidebarCollapsed: false,
   searchQuery: "",
   authLocked: false,
@@ -66,6 +75,7 @@ const state = {
     diffFiles: [],
     diffLoaded: false,
     loading: false,
+    requestSeq: 0,
     lastChangesRenderKey: null,
   },
   fileExplorer: createFileExplorerState(),
@@ -166,7 +176,6 @@ const dom = {
   unreadDoneStrip: document.getElementById("unread-done-strip"),
   unreadDoneCount: document.getElementById("unread-done-count"),
   unreadDoneList: document.getElementById("unread-done-list"),
-  unreadClearBtn: document.getElementById("unread-clear-btn"),
   workspaceUnreadWrap: document.getElementById("workspace-unread-wrap"),
   workspaceUnreadPill: document.getElementById("workspace-unread-pill"),
   workspaceUnreadPopover: document.getElementById("workspace-unread-popover"),
@@ -194,10 +203,8 @@ const dom = {
   inspectorBody: document.getElementById("inspector-body"),
   commitBar: document.getElementById("commit-bar"),
   commitMessageInput: document.getElementById("commit-message-input"),
-  addRepoModal: document.getElementById("add-repo-modal"),
   addRepoForm: document.getElementById("add-repo-form"),
   repoPathInput: document.getElementById("repo-path-input"),
-  worktreeModal: document.getElementById("worktree-modal"),
   worktreeModalTitle: document.getElementById("worktree-modal-title"),
   worktreeForm: document.getElementById("worktree-form"),
   wtRepoIdInput: document.getElementById("wt-repo-id-input"),
@@ -205,14 +212,11 @@ const dom = {
   wtBranchInput: document.getElementById("wt-branch-input"),
   wtBaseInput: document.getElementById("wt-base-input"),
   wtAgentSelect: document.getElementById("wt-agent-select"),
-  customCmdModal: document.getElementById("custom-cmd-modal"),
   customCmdForm: document.getElementById("custom-cmd-form"),
   customCmdInput: document.getElementById("custom-cmd-input"),
   customTitleInput: document.getElementById("custom-title-input"),
-  importCliModal: document.getElementById("import-cli-modal"),
   importCliSubtitle: document.getElementById("import-cli-subtitle"),
   importCliList: document.getElementById("import-cli-list"),
-  envModal: document.getElementById("env-modal"),
   envModalContent: document.getElementById("env-modal-content"),
   closeSessionModal: document.getElementById("close-session-modal"),
   closeSessionTarget: document.getElementById("close-session-target"),
@@ -328,18 +332,22 @@ function formatRelativeTime(timestamp) {
   return `${days}d`;
 }
 
-function formatCompactModel(model) {
-  const raw = String(model || "").trim();
-  if (!raw) {
-    return "";
-  }
-  const claudeMatch = raw.match(/claude-([a-z]+)-(\d+)(?:-(\d+))?/i);
-  if (claudeMatch) {
-    const family = claudeMatch[1].toLowerCase();
-    const ver = claudeMatch[3] ? `${claudeMatch[2]}.${claudeMatch[3]}` : claudeMatch[2];
-    return `${family}-${ver}`;
-  }
-  return raw.length > 14 ? `${raw.slice(0, 12)}..` : raw;
+function getArchiveButtonMeta(session) {
+  const isArchived = Boolean(session && session.archived);
+  const status = (session && session.status) || "idle";
+  const isActiveTurn = status === "running" || status === "needs_input";
+  const disabled = !isArchived && isActiveTurn;
+  const title = isArchived
+    ? "Unarchive session"
+    : isActiveTurn
+      ? "Stop the active session before archiving"
+      : "Archive session";
+  return {
+    isArchived,
+    disabled,
+    title,
+    icon: isArchived ? UNARCHIVE_SVG : ARCHIVE_SVG,
+  };
 }
 
 function renderAgentIcon(agentType, size = 12) {
@@ -689,6 +697,11 @@ function lockAuth(errorMessage = "") {
     window.clearTimeout(state.fleetRefreshTimer);
     state.fleetRefreshTimer = null;
   }
+  if (state.fileSearchTimer) {
+    window.clearTimeout(state.fileSearchTimer);
+    state.fileSearchTimer = null;
+  }
+  closeActiveImageLightbox();
   disconnectEventsSocket();
   terminalManager.disposeAll();
   chatManager.disposeAll();
@@ -1185,8 +1198,8 @@ function renderSidebarRepos() {
                     .map((s) => {
                       const isActiveSession = isActiveWt && s.id === state.activeItemId;
                       const sStatus = s.status || "idle";
-                      const isArchived = Boolean(s.archived);
-                      const isActiveTurn = sStatus === "running" || sStatus === "needs_input";
+                      const archiveMeta = getArchiveButtonMeta(s);
+                      const isArchived = archiveMeta.isArchived;
                       const isUnreadDone =
                         !isArchived && s.mode === "chat" && state.unreadDoneBySession.has(s.id) && sStatus !== "needs_input";
                       const isRenaming =
@@ -1194,7 +1207,7 @@ function renderSidebarRepos() {
                         state.renaming.sessionId === s.id &&
                         state.renaming.surface === "sidebar";
                       const effectiveModel = s.model || s.resolved_model || "";
-                      const compactModel = formatCompactModel(effectiveModel);
+                      const compactModel = compactModelLabel(effectiveModel, { maxLen: 14, slug: true });
                       const relTime = formatRelativeTime(s.updated_at || s.created_at);
                       const metaParts = [];
                       if (isArchived) {
@@ -1232,12 +1245,6 @@ function renderSidebarRepos() {
                             title="${escapeHtml(s.title || s.agent_type)}"
                           >${escapeHtml(s.title || s.agent_type)}</span>`;
 
-                      const archiveBtnTitle = isArchived
-                        ? "Unarchive session"
-                        : isActiveTurn
-                          ? "Stop the active session before archiving"
-                          : "Archive session";
-
                       return `
                         <div
                           role="button"
@@ -1262,10 +1269,10 @@ function renderSidebarRepos() {
                                 data-session-id="${escapeHtml(s.id)}"
                                 data-archived="${isArchived ? "1" : "0"}"
                                 data-testid="sidebar-archive-session-${escapeHtml(s.id)}"
-                                title="${escapeHtml(archiveBtnTitle)}"
-                                aria-label="${escapeHtml(archiveBtnTitle)}"
-                                ${!isArchived && isActiveTurn ? "disabled" : ""}
-                              >${isArchived ? UNARCHIVE_SVG : ARCHIVE_SVG}</button>
+                                title="${escapeHtml(archiveMeta.title)}"
+                                aria-label="${escapeHtml(archiveMeta.title)}"
+                                ${archiveMeta.disabled ? "disabled" : ""}
+                              >${archiveMeta.icon}</button>
                               <button
                                 type="button"
                                 class="icon-btn icon-btn-xs session-rename-btn"
@@ -1543,7 +1550,7 @@ function updatePaneMetadataInPlace(visibleItems) {
     }
     const modelEl = paneEl.querySelector("[data-pane-model]");
     if (modelEl) {
-      const shortModel = formatCompactModel(session.model || session.resolved_model);
+      const shortModel = compactModelLabel(session.model || session.resolved_model, { maxLen: 14, slug: true });
       modelEl.textContent = shortModel;
       modelEl.classList.toggle("hidden", !shortModel);
     }
@@ -1570,22 +1577,16 @@ function updatePaneMetadataInPlace(visibleItems) {
     }
     const archiveBtn = paneEl.querySelector('[data-action="toggle-archive-session"]');
     if (archiveBtn) {
-      const isArchived = Boolean(session.archived);
-      const nextFlag = isArchived ? "1" : "0";
-      const isActiveTurn = status === "running" || status === "needs_input";
-      const archiveTitle = isArchived
-        ? "Unarchive session"
-        : isActiveTurn
-          ? "Stop the active session before archiving"
-          : "Archive session";
+      const archiveMeta = getArchiveButtonMeta(session);
+      const nextFlag = archiveMeta.isArchived ? "1" : "0";
       if (archiveBtn.dataset.archived !== nextFlag) {
         archiveBtn.dataset.archived = nextFlag;
-        archiveBtn.innerHTML = isArchived ? UNARCHIVE_SVG : ARCHIVE_SVG;
+        archiveBtn.innerHTML = archiveMeta.icon;
       }
-      archiveBtn.classList.toggle("is-archived", isArchived);
-      archiveBtn.disabled = !isArchived && isActiveTurn;
-      archiveBtn.title = archiveTitle;
-      archiveBtn.setAttribute("aria-label", archiveTitle);
+      archiveBtn.classList.toggle("is-archived", archiveMeta.isArchived);
+      archiveBtn.disabled = archiveMeta.disabled;
+      archiveBtn.title = archiveMeta.title;
+      archiveBtn.setAttribute("aria-label", archiveMeta.title);
     }
   }
 }
@@ -1714,15 +1715,9 @@ function renderTerminalStage() {
         status === "exited" && session.exit_code !== null && session.exit_code !== undefined
           ? `Exited (${session.exit_code})`
           : STATUS_LABEL[status] || status;
-      const shortModel = formatCompactModel(session.model || session.resolved_model);
+      const shortModel = compactModelLabel(session.model || session.resolved_model, { maxLen: 14, slug: true });
       const modePill = item.kind === "chat" ? `<span class="pane-mode-pill">Chat</span>` : `<span class="pane-mode-pill">PTY</span>`;
-      const isArchived = Boolean(session.archived);
-      const isActiveTurn = status === "running" || status === "needs_input";
-      const archiveTitle = isArchived
-        ? "Unarchive session"
-        : isActiveTurn
-          ? "Stop the active session before archiving"
-          : "Archive session";
+      const archiveMeta = getArchiveButtonMeta(session);
 
       paneEl.innerHTML = `
         <div class="pane-header">
@@ -1731,7 +1726,7 @@ function renderTerminalStage() {
             ${renderAgentIcon(session.agent_type, 12)}
             <span class="pane-title" data-pane-title title="${escapeHtml(session.title || session.agent_type)}">${escapeHtml(session.title || session.agent_type)}</span>
             ${modePill}
-            <span class="archived-tag${isArchived ? "" : " hidden"}" data-pane-archived>Archived</span>
+            <span class="archived-tag${archiveMeta.isArchived ? "" : " hidden"}" data-pane-archived>Archived</span>
             <span class="pane-model-pill${shortModel ? "" : " hidden"}" data-pane-model>${escapeHtml(shortModel)}</span>
             <span class="pane-status-text status-text-${escapeHtml(status)}" data-pane-status>${escapeHtml(statusText)}</span>
             <span class="pane-status-text" data-pane-conn></span>
@@ -1739,15 +1734,15 @@ function renderTerminalStage() {
           <div class="pane-header-actions">
             <button
               type="button"
-              class="pane-archive-btn${isArchived ? " is-archived" : ""}"
+              class="pane-archive-btn${archiveMeta.isArchived ? " is-archived" : ""}"
               data-action="toggle-archive-session"
               data-session-id="${escapeHtml(session.id)}"
-              data-archived="${isArchived ? "1" : "0"}"
+              data-archived="${archiveMeta.isArchived ? "1" : "0"}"
               data-testid="pane-archive-session-${escapeHtml(session.id)}"
-              title="${escapeHtml(archiveTitle)}"
-              aria-label="${escapeHtml(archiveTitle)}"
-              ${!isArchived && isActiveTurn ? "disabled" : ""}
-            >${isArchived ? UNARCHIVE_SVG : ARCHIVE_SVG}</button>
+              title="${escapeHtml(archiveMeta.title)}"
+              aria-label="${escapeHtml(archiveMeta.title)}"
+              ${archiveMeta.disabled ? "disabled" : ""}
+            >${archiveMeta.icon}</button>
             <button
               type="button"
               class="tab-close-btn"
@@ -1866,13 +1861,33 @@ function openFileTab(worktreeId, relPath, { lineStart = null, lineEnd = null } =
     state.openFilesByWorktree.set(targetWtId, list);
   }
 
-  if (state.activeWorktreeId !== targetWtId) {
+  const switchedWorktree = state.activeWorktreeId !== targetWtId;
+  if (switchedWorktree) {
     state.activeWorktreeId = targetWtId;
+    const targetSessions = getActiveWorktreeSessions();
+    if (!targetSessions.some((s) => s.id === state.activeSessionId)) {
+      state.activeSessionId = targetSessions[0] ? targetSessions[0].id : null;
+    }
+    state.inspector.selectedFilePath = null;
+    state.inspector.collapsedDiffFiles.clear();
+    state.inspector.diffFiles = [];
+    state.inspector.diffLoaded = false;
+    state.fileExplorer = createFileExplorerState();
+    state.fileExplorer.worktreeId = targetWtId;
   }
   state.activeItemId = existing.id;
   ensureItemVisible(existing.id, { companionId: state.activeSessionId });
+  if (switchedWorktree) {
+    markVisibleSessionsRead({ rerender: false });
+    renderNeedsYou();
+    renderSidebarRepos();
+    renderBreadcrumb();
+  }
   renderSessionTabs();
   renderTerminalStage();
+  if (switchedWorktree) {
+    refreshInspectorData();
+  }
   revealFileInExplorer(targetWtId, cleanPath);
   if (lineStart) {
     codeViewerManager.selectLines(existing.id, lineStart, lineEnd || lineStart);
@@ -1978,9 +1993,7 @@ function mentionInChat(worktreeId, mentionText) {
     return;
   }
 
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(mentionText).catch(() => {});
-  }
+  copyTextToClipboard(mentionText);
   showToast(`No Chat session open — copied ${mentionText} to clipboard`, "info");
 }
 
@@ -2224,23 +2237,24 @@ async function loadFileExplorerDir(relDir = "", { force = false } = {}) {
   }
   try {
     const res = await api.listWorktreeFiles(wtId, { dir: relDir });
-    if (state.activeWorktreeId !== wtId) {
+    if (state.activeWorktreeId !== wtId || state.fileExplorer.worktreeId !== wtId) {
       return;
     }
     state.fileExplorer.dirEntries.set(relDir, res.entries || []);
-    if (relDir === "") {
-      state.fileExplorer.rootLoaded = true;
-    }
   } catch (err) {
-    showToast(err.message, "error");
-  } finally {
-    if (relDir === "") {
-      state.fileExplorer.rootLoading = false;
-    } else {
-      state.fileExplorer.loadingDirs.delete(relDir);
+    if (state.activeWorktreeId === wtId) {
+      showToast(err.message, "error");
     }
-    if (state.inspector.tab === "files") {
-      renderInspector();
+  } finally {
+    if (state.activeWorktreeId === wtId && state.fileExplorer.worktreeId === wtId) {
+      if (relDir === "") {
+        state.fileExplorer.rootLoading = false;
+      } else {
+        state.fileExplorer.loadingDirs.delete(relDir);
+      }
+      if (state.inspector.tab === "files") {
+        renderInspector();
+      }
     }
   }
 }
@@ -2290,11 +2304,13 @@ function handleFileExplorerSearch(query) {
 }
 
 async function refreshInspectorData() {
+  const reqSeq = ++state.inspector.requestSeq;
   const ctx = getActiveContext();
   if (!ctx) {
     state.inspector.gitStatus = null;
     state.inspector.diffFiles = [];
     state.inspector.diffLoaded = false;
+    state.inspector.loading = false;
     renderInspector();
     return;
   }
@@ -2312,7 +2328,7 @@ async function refreshInspectorData() {
       }),
     ]);
 
-    if (state.activeWorktreeId !== wtId) {
+    if (reqSeq !== state.inspector.requestSeq || state.activeWorktreeId !== wtId) {
       return;
     }
 
@@ -2321,11 +2337,15 @@ async function refreshInspectorData() {
     state.inspector.diffLoaded = true;
     ctx.worktree.dirty_count = (gitStatus.files || []).length;
   } catch (err) {
-    showToast(err.message, "error");
+    if (reqSeq === state.inspector.requestSeq && state.activeWorktreeId === wtId) {
+      showToast(err.message, "error");
+    }
   } finally {
-    state.inspector.loading = false;
-    renderSidebarRepos();
-    renderInspector();
+    if (reqSeq === state.inspector.requestSeq && state.activeWorktreeId === wtId) {
+      state.inspector.loading = false;
+      renderSidebarRepos();
+      renderInspector();
+    }
   }
 }
 
@@ -2614,18 +2634,6 @@ async function closeSession(sessionId) {
   }
 }
 
-async function handleEventsFailedOpensCap() {
-  if (state.authLocked) {
-    return;
-  }
-  try {
-    const authStatus = await api.getAuthStatus();
-    if (authStatus.auth_required && !authStatus.authenticated) {
-      lockAuth("Session expired. Enter your token to unlock.");
-    }
-  } catch {}
-}
-
 function connectEventsSocket() {
   if (state.authLocked) {
     return;
@@ -2683,11 +2691,16 @@ function connectEventsSocket() {
     if (!didOpen && event.code === 1006) {
       state.eventsFailedOpens += 1;
       if (state.eventsFailedOpens >= MAX_EVENTS_FAILED_OPENS) {
-        handleEventsFailedOpensCap();
+        checkWsFailureRecovery(
+          state.eventsFailedOpens,
+          MAX_EVENTS_FAILED_OPENS,
+          () => lockAuth("Session expired. Enter your token to unlock."),
+          { isAborted: () => state.authLocked }
+        );
         return;
       }
     }
-    const delay = Math.min(800 * 2 ** state.eventsAttempt, 5000);
+    const delay = computeWsBackoffMs(state.eventsAttempt, { baseMs: 800 });
     state.eventsAttempt += 1;
     state.eventsReconnectTimer = window.setTimeout(() => {
       connectEventsSocket();
@@ -2848,8 +2861,7 @@ function bindInspectorResizer() {
   });
 }
 
-function bindGlobalEvents() {
-  bindInspectorResizer();
+function bindSidebarEvents() {
   dom.themeToggleBtn.addEventListener("click", toggleTheme);
   dom.footerThemeBtn.addEventListener("click", toggleTheme);
   dom.authThemeBtn.addEventListener("click", toggleTheme);
@@ -2865,22 +2877,6 @@ function bindGlobalEvents() {
   dom.sidebarSearchInput.addEventListener("input", () => {
     state.searchQuery = dom.sidebarSearchInput.value || "";
     renderSidebarRepos();
-  });
-
-  dom.authForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const token = dom.authTokenInput.value.trim();
-    if (!token) {
-      return;
-    }
-    try {
-      await api.login(token);
-      unlockAuth();
-      await bootstrapApp();
-    } catch (err) {
-      dom.authError.textContent = err.message || "Invalid session token";
-      dom.authError.classList.remove("hidden");
-    }
   });
 
   dom.addRepoBtn.addEventListener("click", () => {
@@ -2904,197 +2900,6 @@ function bindGlobalEvents() {
     } catch {}
     renderEnvModal();
     openModal("env-modal");
-  });
-
-  dom.addRepoForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const repoPath = dom.repoPathInput.value.trim();
-    if (!repoPath) {
-      return;
-    }
-    try {
-      const res = await api.addRepo(repoPath);
-      closeModal("add-repo-modal");
-      await refreshFleet();
-      const firstWt = res.repo && res.repo.worktrees && res.repo.worktrees[0];
-      if (firstWt) {
-        await selectWorktree(firstWt.id);
-      } else {
-        await refreshInspectorData();
-      }
-      showToast(`Registered ${res.repo ? res.repo.name : repoPath}`, "success");
-    } catch (err) {
-      showToast(err.message, "error");
-    }
-  });
-
-  dom.worktreeForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const repoId = dom.wtRepoIdInput.value;
-    const branch = dom.wtBranchInput.value.trim();
-    const baseRef = dom.wtBaseInput.value.trim() || "HEAD";
-    const selectedAgent = dom.wtAgentSelect.value;
-    if (!repoId || !branch) {
-      return;
-    }
-    try {
-      const res = await api.createWorktree(repoId, { branch, base_ref: baseRef });
-      closeModal("worktree-modal");
-      await refreshFleet();
-      if (res.worktree && res.worktree.id) {
-        await selectWorktree(res.worktree.id);
-        if (selectedAgent) {
-          await launchAgent(selectedAgent, { mode: defaultModeForAgent(selectedAgent) });
-        }
-      }
-      showToast(`Created worktree ${branch}`, "success");
-    } catch (err) {
-      showToast(err.message, "error");
-    }
-  });
-
-  dom.launchCustomBtn.addEventListener("click", () => {
-    if (!getActiveContext()) {
-      showToast("Add or select a repository worktree first.", "error");
-      return;
-    }
-    dom.customCmdInput.value = "";
-    dom.customTitleInput.value = "";
-    openModal("custom-cmd-modal");
-    dom.customCmdInput.focus();
-  });
-
-  dom.customCmdForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const command = dom.customCmdInput.value.trim();
-    const title = dom.customTitleInput.value.trim();
-    if (!command) {
-      return;
-    }
-    closeModal("custom-cmd-modal");
-    await launchAgent("custom", {
-      mode: "terminal",
-      command,
-      title: title || command.split(/\s+/)[0],
-    });
-  });
-
-  dom.agentLauncher.addEventListener("click", (event) => {
-    const btn = event.target.closest("[data-agent]");
-    if (btn) {
-      launchAgent(btn.dataset.agent, { mode: btn.dataset.mode || defaultModeForAgent(btn.dataset.agent) });
-    }
-  });
-
-  dom.importCliList.addEventListener("click", async (event) => {
-    const btn = event.target.closest('[data-action="import-native-session"]');
-    if (!btn || !state.importWorktreeId) {
-      return;
-    }
-    btn.disabled = true;
-    try {
-      const res = await api.importNativeSession(state.importWorktreeId, {
-        agent_type: btn.dataset.agentType,
-        provider_session_id: btn.dataset.providerSessionId,
-        title: btn.dataset.title || undefined,
-      });
-      closeModal("import-cli-modal");
-      const wtId = state.importWorktreeId;
-      await refreshFleet();
-      if (res.session && res.session.id) {
-        await selectWorktree(wtId, res.session.id);
-        showToast(`Imported "${res.session.title || res.session.agent_type}"`, "success");
-      }
-    } catch (err) {
-      btn.disabled = false;
-      showToast(err.message, "error");
-    }
-  });
-
-  document.querySelector(".layout-switcher").addEventListener("click", (event) => {
-    const btn = event.target.closest("[data-layout]");
-    if (!btn) {
-      return;
-    }
-    state.layoutMode = btn.dataset.layout;
-    if (state.activeItemId) {
-      ensureItemVisible(state.activeItemId, {
-        companionId:
-          state.activeSessionId && state.activeSessionId !== state.activeItemId
-            ? state.activeSessionId
-            : null,
-      });
-    }
-    markVisibleSessionsRead({ rerender: false });
-    renderNeedsYou();
-    renderSidebarRepos();
-    renderLayoutButtons();
-    renderSessionTabs();
-    renderTerminalStage();
-  });
-
-  dom.inspectorToggleBtn.addEventListener("click", () => {
-    state.inspectorOpen = !state.inspectorOpen;
-    dom.appShell.classList.toggle("inspector-collapsed", !state.inspectorOpen);
-    dom.inspectorToggleBtn.classList.toggle("active", state.inspectorOpen);
-    fitVisibleTerminals();
-  });
-
-  dom.quickSendToggle.addEventListener("click", () => {
-    state.quickSendOpen = !state.quickSendOpen;
-    dom.quickSendBar.classList.toggle("hidden", !state.quickSendOpen);
-    dom.quickSendToggle.classList.toggle("active", state.quickSendOpen);
-    fitVisibleTerminals();
-    if (state.quickSendOpen) {
-      dom.quickSendInput.focus();
-    }
-  });
-
-  dom.quickSendForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (state.quickSendPending) {
-      return;
-    }
-    const text = dom.quickSendInput.value;
-    if (!text) {
-      return;
-    }
-    if (!state.activeSessionId) {
-      showToast("No active session selected.", "error");
-      return;
-    }
-    const submit = !dom.quickSendSubmitToggle.checked;
-    const activeSession = findSessionById(state.activeSessionId);
-    state.quickSendPending = true;
-    try {
-      if (activeSession && activeSession.mode === "chat") {
-        chatManager.ensure(activeSession);
-        if (submit) {
-          if (activeSession.status === "needs_input") {
-            showToast("Resolve the pending approval or click Stop first", "info");
-            return;
-          }
-          const ok =
-            activeSession.status === "running"
-              ? await chatManager.steerText(activeSession.id, text)
-              : await chatManager.sendText(activeSession.id, text);
-          if (ok) {
-            dom.quickSendInput.value = "";
-          }
-        } else {
-          chatManager.insertText(activeSession.id, text, { focus: true });
-          dom.quickSendInput.value = "";
-        }
-      } else {
-        await api.sendSessionInput(state.activeSessionId, text, submit);
-        dom.quickSendInput.value = "";
-        terminalManager.focus(state.activeSessionId);
-      }
-    } catch (err) {
-      showToast(err.message, "error");
-    } finally {
-      state.quickSendPending = false;
-    }
   });
 
   dom.needsYouList.addEventListener("click", (event) => {
@@ -3157,6 +2962,18 @@ function bindGlobalEvents() {
     if (!document.hidden) {
       markVisibleSessionsRead({ rerender: true });
     }
+  });
+
+  dom.repoList.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") {
+      return;
+    }
+    const row = event.target.closest(".nested-session-row");
+    if (!row || event.target !== row) {
+      return;
+    }
+    event.preventDefault();
+    selectWorktree(row.dataset.worktreeId, row.dataset.sessionId);
   });
 
   dom.repoList.addEventListener("click", async (event) => {
@@ -3246,66 +3063,234 @@ function bindGlobalEvents() {
       await selectWorktree(actionEl.dataset.worktreeId);
     }
   });
+}
 
-  document.addEventListener("dblclick", (event) => {
-    const titleEl = event.target.closest("[data-rename-dblclick]");
-    if (!titleEl) {
+function bindModalEvents() {
+  dom.authForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const token = dom.authTokenInput.value.trim();
+    if (!token) {
       return;
     }
-    event.stopPropagation();
-    startInlineRename(titleEl.dataset.renameDblclick, titleEl.dataset.renameSurface || "sidebar");
+    try {
+      await api.login(token);
+      unlockAuth();
+      await bootstrapApp();
+    } catch (err) {
+      dom.authError.textContent = err.message || "Invalid session token";
+      dom.authError.classList.remove("hidden");
+    }
   });
 
-  document.addEventListener("keydown", (event) => {
-    if (!dom.closeSessionModal.classList.contains("hidden") && event.key === "Tab") {
-      const focusables = [
-        dom.closeSessionDismissBtn,
-        dom.closeSessionCancelBtn,
-        dom.closeSessionConfirmBtn,
-      ].filter((el) => el && !el.disabled);
-      if (focusables.length === 0) {
-        event.preventDefault();
-        return;
+  dom.addRepoForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const repoPath = dom.repoPathInput.value.trim();
+    if (!repoPath) {
+      return;
+    }
+    try {
+      const res = await api.addRepo(repoPath);
+      closeModal("add-repo-modal");
+      await refreshFleet();
+      const firstWt = res.repo && res.repo.worktrees && res.repo.worktrees[0];
+      if (firstWt) {
+        await selectWorktree(firstWt.id);
+      } else {
+        await refreshInspectorData();
       }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const current = document.activeElement;
-      if (event.shiftKey) {
-        if (current === first || !focusables.includes(current)) {
-          event.preventDefault();
-          last.focus();
+      showToast(`Registered ${res.repo ? res.repo.name : repoPath}`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  dom.worktreeForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const repoId = dom.wtRepoIdInput.value;
+    const branch = dom.wtBranchInput.value.trim();
+    const baseRef = dom.wtBaseInput.value.trim() || "HEAD";
+    const selectedAgent = dom.wtAgentSelect.value;
+    if (!repoId || !branch) {
+      return;
+    }
+    try {
+      const res = await api.createWorktree(repoId, { branch, base_ref: baseRef });
+      closeModal("worktree-modal");
+      await refreshFleet();
+      if (res.worktree && res.worktree.id) {
+        await selectWorktree(res.worktree.id);
+        if (selectedAgent) {
+          await launchAgent(selectedAgent, { mode: defaultModeForAgent(selectedAgent) });
         }
-      } else if (current === last || !focusables.includes(current)) {
-        event.preventDefault();
-        first.focus();
       }
-      return;
-    }
-    if (event.target.matches('[data-testid="rename-session-input"]')) {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        commitInlineRename(event.target);
-      } else if (event.key === "Escape") {
-        event.preventDefault();
-        cancelInlineRename();
-      }
-      return;
-    }
-    if (event.key === "Escape") {
-      closeUnreadPopover();
-      closeAllModals();
+      showToast(`Created worktree ${branch}`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
     }
   });
 
-  document.addEventListener(
-    "blur",
-    (event) => {
-      if (event.target && event.target.matches && event.target.matches('[data-testid="rename-session-input"]')) {
-        commitInlineRename(event.target);
+  dom.customCmdForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const command = dom.customCmdInput.value.trim();
+    const title = dom.customTitleInput.value.trim();
+    if (!command) {
+      return;
+    }
+    closeModal("custom-cmd-modal");
+    await launchAgent("custom", {
+      mode: "terminal",
+      command,
+      title: title || command.split(/\s+/)[0],
+    });
+  });
+
+  dom.importCliList.addEventListener("click", async (event) => {
+    const btn = event.target.closest('[data-action="import-native-session"]');
+    if (!btn || !state.importWorktreeId) {
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const res = await api.importNativeSession(state.importWorktreeId, {
+        agent_type: btn.dataset.agentType,
+        provider_session_id: btn.dataset.providerSessionId,
+        title: btn.dataset.title || undefined,
+      });
+      closeModal("import-cli-modal");
+      const wtId = state.importWorktreeId;
+      await refreshFleet();
+      if (res.session && res.session.id) {
+        await selectWorktree(wtId, res.session.id);
+        showToast(`Imported "${res.session.title || res.session.agent_type}"`, "success");
       }
-    },
-    true
-  );
+    } catch (err) {
+      btn.disabled = false;
+      showToast(err.message, "error");
+    }
+  });
+
+  dom.closeSessionConfirmBtn.addEventListener("click", () => {
+    confirmCloseSession();
+  });
+
+  document.addEventListener("click", (event) => {
+    const closeBtn = event.target.closest("[data-close-modal]");
+    if (closeBtn) {
+      closeModal(closeBtn.dataset.closeModal, { restoreFocus: true });
+      return;
+    }
+    if (event.target.classList.contains("overlay") && event.target.id !== "auth-overlay") {
+      closeModal(event.target.id, { restoreFocus: true });
+    }
+  });
+}
+
+function bindWorkspaceEvents() {
+  bindInspectorResizer();
+
+  dom.launchCustomBtn.addEventListener("click", () => {
+    if (!getActiveContext()) {
+      showToast("Add or select a repository worktree first.", "error");
+      return;
+    }
+    dom.customCmdInput.value = "";
+    dom.customTitleInput.value = "";
+    openModal("custom-cmd-modal");
+    dom.customCmdInput.focus();
+  });
+
+  dom.agentLauncher.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-agent]");
+    if (btn) {
+      launchAgent(btn.dataset.agent, { mode: btn.dataset.mode || defaultModeForAgent(btn.dataset.agent) });
+    }
+  });
+
+  document.querySelector(".layout-switcher").addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-layout]");
+    if (!btn) {
+      return;
+    }
+    state.layoutMode = btn.dataset.layout;
+    if (state.activeItemId) {
+      ensureItemVisible(state.activeItemId, {
+        companionId:
+          state.activeSessionId && state.activeSessionId !== state.activeItemId
+            ? state.activeSessionId
+            : null,
+      });
+    }
+    markVisibleSessionsRead({ rerender: false });
+    renderNeedsYou();
+    renderSidebarRepos();
+    renderLayoutButtons();
+    renderSessionTabs();
+    renderTerminalStage();
+  });
+
+  dom.inspectorToggleBtn.addEventListener("click", () => {
+    state.inspectorOpen = !state.inspectorOpen;
+    dom.appShell.classList.toggle("inspector-collapsed", !state.inspectorOpen);
+    dom.inspectorToggleBtn.classList.toggle("active", state.inspectorOpen);
+    fitVisibleTerminals();
+  });
+
+  dom.quickSendToggle.addEventListener("click", () => {
+    state.quickSendOpen = !state.quickSendOpen;
+    dom.quickSendBar.classList.toggle("hidden", !state.quickSendOpen);
+    dom.quickSendToggle.classList.toggle("active", state.quickSendOpen);
+    fitVisibleTerminals();
+    if (state.quickSendOpen) {
+      dom.quickSendInput.focus();
+    }
+  });
+
+  dom.quickSendForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (state.quickSendPending) {
+      return;
+    }
+    const text = dom.quickSendInput.value;
+    if (!text) {
+      return;
+    }
+    if (!state.activeSessionId) {
+      showToast("No active session selected.", "error");
+      return;
+    }
+    const submit = !dom.quickSendSubmitToggle.checked;
+    const activeSession = findSessionById(state.activeSessionId);
+    state.quickSendPending = true;
+    try {
+      if (activeSession && activeSession.mode === "chat") {
+        chatManager.ensure(activeSession);
+        if (submit) {
+          if (activeSession.status === "needs_input") {
+            showToast("Resolve the pending approval or click Stop first", "info");
+            return;
+          }
+          const ok =
+            activeSession.status === "running"
+              ? await chatManager.steerText(activeSession.id, text)
+              : await chatManager.sendText(activeSession.id, text);
+          if (ok) {
+            dom.quickSendInput.value = "";
+          }
+        } else {
+          chatManager.insertText(activeSession.id, text, { focus: true });
+          dom.quickSendInput.value = "";
+        }
+      } else {
+        await api.sendSessionInput(state.activeSessionId, text, submit);
+        dom.quickSendInput.value = "";
+        terminalManager.focus(state.activeSessionId);
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      state.quickSendPending = false;
+    }
+  });
 
   dom.sessionTabs.addEventListener("click", (event) => {
     if (event.target.matches('[data-testid="rename-session-input"]')) {
@@ -3545,21 +3530,75 @@ function bindGlobalEvents() {
       showToast(err.message, "error");
     }
   });
+}
 
-  dom.closeSessionConfirmBtn.addEventListener("click", () => {
-    confirmCloseSession();
-  });
-
-  document.addEventListener("click", (event) => {
-    const closeBtn = event.target.closest("[data-close-modal]");
-    if (closeBtn) {
-      closeModal(closeBtn.dataset.closeModal, { restoreFocus: true });
+function bindKeyboardEvents() {
+  document.addEventListener("dblclick", (event) => {
+    const titleEl = event.target.closest("[data-rename-dblclick]");
+    if (!titleEl) {
       return;
     }
-    if (event.target.classList.contains("overlay") && event.target.id !== "auth-overlay") {
-      closeModal(event.target.id, { restoreFocus: true });
+    event.stopPropagation();
+    startInlineRename(titleEl.dataset.renameDblclick, titleEl.dataset.renameSurface || "sidebar");
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (!dom.closeSessionModal.classList.contains("hidden") && event.key === "Tab") {
+      const focusables = [
+        dom.closeSessionDismissBtn,
+        dom.closeSessionCancelBtn,
+        dom.closeSessionConfirmBtn,
+      ].filter((el) => el && !el.disabled);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement;
+      if (event.shiftKey) {
+        if (current === first || !focusables.includes(current)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (current === last || !focusables.includes(current)) {
+        event.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    if (event.target.matches('[data-testid="rename-session-input"]')) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        commitInlineRename(event.target);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        cancelInlineRename();
+      }
+      return;
+    }
+    if (event.key === "Escape") {
+      closeUnreadPopover();
+      closeAllModals();
     }
   });
+
+  document.addEventListener(
+    "blur",
+    (event) => {
+      if (event.target && event.target.matches && event.target.matches('[data-testid="rename-session-input"]')) {
+        commitInlineRename(event.target);
+      }
+    },
+    true
+  );
+}
+
+function bindGlobalEvents() {
+  bindSidebarEvents();
+  bindModalEvents();
+  bindWorkspaceEvents();
+  bindKeyboardEvents();
 }
 
 async function init() {

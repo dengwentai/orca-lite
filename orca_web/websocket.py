@@ -105,10 +105,6 @@ class WebSocketConnection:
         self._send_lock = threading.Lock()
         self._closed = False
 
-    @property
-    def closed(self) -> bool:
-        return self._closed
-
     def _read_exact(self, length: int) -> bytes:
         if length == 0:
             return b""

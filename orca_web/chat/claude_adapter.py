@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import json
 import os
 import re
 import signal
@@ -21,15 +20,15 @@ from ..models import (
 )
 from .common import (
     _BaseChatAdapter,
-    _build_tool_metadata,
-    _close_proc_pipes,
+    _build_claude_tool_use_meta,
+    _build_context_usage,
     _compact_single_line,
     _drain_stderr_stream,
     _extract_reasoning_headline,
-    _extract_subagent_tool_meta,
     _extract_text_blocks,
+    _finalize_pipe_process,
     _iter_json_stream,
-    _kill_process_group,
+    _match_question_answers,
     _new_id,
     _normalize_questions,
     _normalize_todos,
@@ -37,7 +36,7 @@ from .common import (
     _stop_pipe_process,
     _summarize_tool_call,
     _truncate_tool_output,
-    _wait_or_kill_process,
+    _write_json_line,
 )
 
 if TYPE_CHECKING:
@@ -147,16 +146,14 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         self._stderr_thread.start()
 
     def _write_line(self, payload: Dict[str, Any]) -> None:
-        raw = json.dumps(payload, separators=(",", ":")) + "\n"
-        with self._write_lock:
-            proc = self._proc
-            if proc is None or proc.stdin is None or proc.poll() is not None:
-                raise ValidationError("Claude process is not running")
-            try:
-                proc.stdin.write(raw)
-                proc.stdin.flush()
-            except OSError as exc:
-                raise ValidationError(f"Failed writing to claude stdin: {exc}") from exc
+        _write_json_line(
+            self._write_lock,
+            self._proc,
+            payload,
+            ValidationError,
+            "Claude process is not running",
+            "Failed writing to claude stdin",
+        )
 
     def _build_user_content(
         self,
@@ -240,41 +237,15 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
 
         if decision in ("allow", "allow_session"):
             if kind == "question":
-                raw_answers = answers if isinstance(answers, dict) else {}
-                normalized_answers: Dict[str, str] = {}
-                for q in questions:
-                    if not isinstance(q, dict):
-                        continue
-                    qid = str(q.get("id") or "")
-                    qtext = str(q.get("question") or qid)
-                    val: Any = None
-                    if qid and qid in raw_answers:
-                        val = raw_answers[qid]
-                    elif qtext and qtext in raw_answers:
-                        val = raw_answers[qtext]
-                    if val is not None:
-                        if isinstance(val, list):
-                            normalized_answers[qtext] = ", ".join(
-                                str(x).strip() for x in val if x is not None and str(x).strip()
-                            )
-                        else:
-                            normalized_answers[qtext] = str(val)
-                known_keys = {
-                    str(q.get("id") or "") for q in questions if isinstance(q, dict)
-                } | {
-                    str(q.get("question") or "") for q in questions if isinstance(q, dict)
+                matched = _match_question_answers(questions, answers, key_by="question")
+                normalized_answers = {
+                    k: (
+                        ", ".join(str(x).strip() for x in v if x is not None and str(x).strip())
+                        if isinstance(v, list)
+                        else str(v)
+                    )
+                    for k, v in matched.items()
                 }
-                for key, val in raw_answers.items():
-                    if val is None:
-                        continue
-                    key_str = str(key)
-                    if key_str not in normalized_answers and key_str not in known_keys:
-                        if isinstance(val, list):
-                            normalized_answers[key_str] = ", ".join(
-                                str(x).strip() for x in val if x is not None and str(x).strip()
-                            )
-                        else:
-                            normalized_answers[key_str] = str(val)
                 resp_payload: Dict[str, Any] = {
                     "behavior": "allow",
                     "updatedInput": {**orig_input, "answers": normalized_answers},
@@ -430,20 +401,12 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 tool_input = cb.get("input") if isinstance(cb.get("input"), dict) else {}
                 if not parent_id:
                     self._session.set_activity(self._activity_for_claude_tool(tool_name))
-                cwd = self._session.record.cwd
-                summary = _summarize_tool_call(tool_name, tool_input, cwd=cwd)
-                extra: Dict[str, Any] = {"tool_use_id": tool_id}
-                if parent_id:
-                    extra["parent_tool_use_id"] = parent_id
-                sub_meta = _extract_subagent_tool_meta(tool_name, tool_input)
-                if sub_meta:
-                    extra.update(sub_meta)
-                    if tool_input.get("run_in_background") is True:
-                        extra["subagent_background"] = True
-                        with self._state_lock:
-                            self._background_tool_use_ids.add(tool_id)
-                meta = _build_tool_metadata(tool_name, tool_input, cwd, summary=summary, extra=extra)
+                summary, meta, is_bg = _build_claude_tool_use_meta(
+                    tool_id, tool_name, tool_input, self._session.record.cwd, parent_id=parent_id
+                )
                 with self._state_lock:
+                    if is_bg:
+                        self._background_tool_use_ids.add(tool_id)
                     existing_msg_id = self._tool_use_map.get(tool_id)
                 if not existing_msg_id:
                     msg = self._session.append_message(
@@ -536,13 +499,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 self._last_primary_usage = msg_usage
                 cw = self._context_window
             if cw > 0 and used > 0:
-                self._session.set_context_usage(
-                    {
-                        "used_tokens": used,
-                        "context_window": cw,
-                        "percent": min(100.0, round(used / cw * 100.0, 1)),
-                    }
-                )
+                self._session.set_context_usage(_build_context_usage(used, cw))
         raw_uuid = obj.get("uuid") or message.get("uuid")
         uuid_str = "" if is_sidechain else (raw_uuid.strip() if isinstance(raw_uuid, str) and raw_uuid.strip() else "")
         base_meta: Optional[Dict[str, Any]] = None
@@ -603,22 +560,17 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
                 if tool_name == "TodoWrite" and not parent_id and isinstance(tool_input.get("todos"), list):
                     self._session.set_todos(_normalize_todos(tool_input["todos"]))
-                cwd = self._session.record.cwd
-                summary = _summarize_tool_call(tool_name, tool_input, cwd=cwd)
-                extra: Dict[str, Any] = {"tool_use_id": tool_id}
-                if parent_id:
-                    extra["parent_tool_use_id"] = parent_id
-                elif uuid_str:
-                    extra["provider_uuid"] = uuid_str
-                sub_meta = _extract_subagent_tool_meta(tool_name, tool_input)
-                if sub_meta:
-                    extra.update(sub_meta)
-                    if tool_input.get("run_in_background") is True:
-                        extra["subagent_background"] = True
-                        with self._state_lock:
-                            self._background_tool_use_ids.add(tool_id)
-                meta = _build_tool_metadata(tool_name, tool_input, cwd, summary=summary, extra=extra)
+                summary, meta, is_bg = _build_claude_tool_use_meta(
+                    tool_id,
+                    tool_name,
+                    tool_input,
+                    self._session.record.cwd,
+                    parent_id=parent_id,
+                    uuid_str=uuid_str,
+                )
                 with self._state_lock:
+                    if is_bg:
+                        self._background_tool_use_ids.add(tool_id)
                     existing_msg_id = self._tool_use_map.get(tool_id)
                 if existing_msg_id:
                     self._session.update_message(
@@ -813,14 +765,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 + int(source_usage.get("cache_read_input_tokens") or 0)
                 + int(source_usage.get("output_tokens") or 0)
             )
-            pct = min(100.0, round((ctx_used / ctx_window) * 100.0, 1))
-            self._session.set_context_usage(
-                {
-                    "used_tokens": ctx_used,
-                    "context_window": ctx_window,
-                    "percent": pct,
-                }
-            )
+            self._session.set_context_usage(_build_context_usage(ctx_used, ctx_window))
 
     def _handle_result(self, obj: Dict[str, Any]) -> None:
         self._finalize_open_streams()
@@ -1055,15 +1000,13 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 self._handle_event(obj)
         finally:
             self._finalize_open_streams()
-            exit_code = (
-                _kill_process_group(proc, timeout=0.5)
-                if self._stop_event.is_set()
-                else _wait_or_kill_process(proc, timeout=1.5)
+            exit_code, err_text = _finalize_pipe_process(
+                proc,
+                self._write_lock,
+                self._stop_event,
+                self._stderr_thread,
+                self._state_lock,
+                self._stderr_tail,
             )
             if not self._stop_event.is_set():
-                if self._stderr_thread is not None:
-                    self._stderr_thread.join(timeout=1.0)
-                _close_proc_pipes(proc)
-                with self._state_lock:
-                    err_lines = list(self._stderr_tail[-5:])
-                self._session.on_adapter_exit(self, exit_code, "\n".join(err_lines))
+                self._session.on_adapter_exit(self, exit_code, err_text)

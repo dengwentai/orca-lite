@@ -21,7 +21,7 @@ import unittest
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
-from orca_web import git_service
+from orca_web import __version__, file_service, git_service
 from orca_web.models import SessionRecord, ValidationError
 from orca_web.pty_manager import (
     BRACKETED_PASTE_END,
@@ -258,7 +258,7 @@ class TestAuthAndSecurity(BackendTestBase):
 
         status, _, body = self.request("GET", "/api/health", auth=True)
         self.assertEqual(status, 200)
-        self.assertEqual(body["version"], "0.3.2")
+        self.assertEqual(body["version"], __version__)
 
         ws_rejected = RawWSClient(self.host, self.port, "/ws/events")
         self.assertEqual(ws_rejected.status_code, 401)
@@ -1659,6 +1659,75 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
 
         self.assertTrue(resolve_command("shell"))
         self.assertEqual(resolve_command("custom", "/bin/sh"), ["/bin/sh"])
+
+    def test_untracked_diff_bounded_read_null_worktree_name_and_chunked_close(self) -> None:
+        repo_dir = self.tmp_dir / "bounded_repo"
+        _init_git_repo(repo_dir)
+        big_file = repo_dir / "big_untracked.txt"
+        big_file.write_bytes((b"a" * 99 + b"\n") * 6000)
+
+        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("must not call read_bytes")):
+            diff = git_service.get_diff(str(repo_dir), path="big_untracked.txt", staged=False)
+        self.assertEqual(len(diff["files"]), 1)
+        entry = diff["files"][0]
+        self.assertEqual(entry["status"], "untracked")
+        self.assertEqual(entry["hunks"][0]["lines"][-1]["content"], "... (truncated)")
+
+        with self.assertRaises(ValidationError):
+            git_service.create_worktree(str(repo_dir), "feat/null-name", name="bad\x00name")
+
+        sample = repo_dir / "sample.txt"
+        sample.write_text("hello\n", encoding="utf-8")
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(ValidationError) as read_ctx:
+                file_service.read_file(str(repo_dir), "sample.txt")
+        self.assertEqual(read_ctx.exception.status_code, 400)
+
+        with mock.patch("orca_web.file_service.tempfile.NamedTemporaryFile", side_effect=PermissionError("ro")):
+            with self.assertRaises(ValidationError) as write_ctx:
+                file_service.write_file(str(repo_dir), "sample.txt", "updated")
+        self.assertEqual(write_ctx.exception.status_code, 400)
+
+        app = OrcaApp(
+            db_path=":memory:",
+            static_dir=str(self.static_dir),
+            auth_token="tok-chunked",
+            use_tmux=False,
+            quiet=True,
+        )
+        srv = OrcaHTTPServer(("127.0.0.1", 0), app)
+        host, port = srv.server_address[:2]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            sock = socket.create_connection((host, port), timeout=5)
+            try:
+                raw_req = (
+                    f"POST /api/auth/login HTTP/1.1\r\n"
+                    f"Host: {host}:{port}\r\n"
+                    f"Transfer-Encoding: chunked\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"\r\n"
+                    f"0\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(raw_req)
+                sock.settimeout(3.0)
+                chunks: List[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                raw_resp = b"".join(chunks).decode("latin1")
+                head = raw_resp.split("\r\n\r\n", 1)[0].lower()
+                self.assertIn("connection: close", head)
+            finally:
+                sock.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            app.close()
+            t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

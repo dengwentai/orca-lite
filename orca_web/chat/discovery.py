@@ -16,19 +16,19 @@ from ..store import Store
 from .common import (
     _AppServerUnavailableError,
     _CHAT_AGENT_TYPES,
+    _attach_truncated_output,
     _build_agent_env,
-    _build_tool_metadata,
+    _build_claude_tool_use_meta,
+    _build_subagent_activity_card_meta,
     _close_proc_pipes,
-    _extract_subagent_tool_meta,
     _extract_text_blocks,
     _kill_process_group,
     _new_id,
     _normalize_codex_rollout_item,
+    _patch_subagent_card_meta,
     _read_matching_json,
     _run_codex_app_server_rpc,
     _summarize_codex_item_data,
-    _summarize_tool_call,
-    _truncate_tool_output,
     derive_session_title,
 )
 
@@ -580,13 +580,21 @@ def _extract_claude_user_text(content: Any) -> str:
 
 
 def _parse_claude_jsonl_meta(path: Path, target_cwd: str) -> Optional[Dict[str, Any]]:
+    if path.parent.name == "subagents":
+        return None
     matched_cwd: Optional[str] = None
     session_id = path.stem
     first_prompt = ""
     last_ts = ""
     msg_count = 0
+    saw_event = False
+    saw_message_event = False
     try:
         for obj in _iter_jsonl_dicts(path, max_lines=500):
+            if not saw_event:
+                saw_event = True
+                if obj.get("isSidechain") is True:
+                    return None
             cwd = obj.get("cwd")
             if isinstance(cwd, str) and cwd and matched_cwd is None:
                 if os.path.realpath(cwd) != target_cwd:
@@ -600,6 +608,10 @@ def _parse_claude_jsonl_meta(path: Path, target_cwd: str) -> Optional[Dict[str, 
                 last_ts = ts
             rec_type = obj.get("type")
             if rec_type in ("user", "assistant"):
+                if not saw_message_event:
+                    saw_message_event = True
+                    if obj.get("isSidechain") is True:
+                        return None
                 msg_count += 1
                 if rec_type == "user" and not first_prompt:
                     msg_obj = obj.get("message")
@@ -712,15 +724,25 @@ def _parse_codex_jsonl_meta(path: Path, target_cwd: str) -> Optional[Dict[str, A
     }
 
 
-def _collect_recent_jsonl(base_dir: Path, max_files: int = 120) -> List[Path]:
+def _collect_recent_jsonl(
+    base_dir: Path,
+    max_files: int = 120,
+    *,
+    skip_subagents: bool = False,
+) -> List[Path]:
     if not base_dir.is_dir():
         return []
     found: List[Tuple[float, Path]] = []
-    for root, _, files in os.walk(base_dir):
+    for root, dirnames, files in os.walk(base_dir):
+        if skip_subagents:
+            dirnames[:] = [d for d in dirnames if d != "subagents"]
+        root_path = Path(root)
+        if skip_subagents and "subagents" in root_path.relative_to(base_dir).parts:
+            continue
         for fname in files:
             if not fname.endswith(".jsonl"):
                 continue
-            full = Path(root) / fname
+            full = root_path / fname
             try:
                 mtime = full.stat().st_mtime
             except OSError:
@@ -736,11 +758,11 @@ def discover_native_sessions(worktree_path: str, limit: int = 30) -> List[Dict[s
     results: List[Dict[str, Any]] = []
     seen: Set[Tuple[str, str]] = set()
     sources = (
-        (home / ".claude" / "projects", _parse_claude_jsonl_meta),
-        (home / ".codex" / "sessions", _parse_codex_jsonl_meta),
+        (home / ".claude" / "projects", _parse_claude_jsonl_meta, True),
+        (home / ".codex" / "sessions", _parse_codex_jsonl_meta, False),
     )
-    for base_dir, parser in sources:
-        for path in _collect_recent_jsonl(base_dir):
+    for base_dir, parser, skip_subagents in sources:
+        for path in _collect_recent_jsonl(base_dir, skip_subagents=skip_subagents):
             meta = parser(path, target_cwd)
             if meta is None:
                 continue
@@ -783,16 +805,13 @@ def _parse_claude_transcript_entry(
                     if btype == "tool_result":
                         tid = str(blk.get("tool_use_id") or "").strip()
                         is_err = bool(blk.get("is_error", False))
-                        out_text, truncated = _truncate_tool_output(_extract_text_blocks(blk.get("content")))
                         if tid:
                             for prev in reversed(messages):
                                 if prev.get("kind") == "tool_use":
                                     pmeta = prev.get("metadata")
                                     if isinstance(pmeta, dict) and pmeta.get("tool_use_id") == tid:
-                                        pmeta["output"] = out_text
+                                        _attach_truncated_output(pmeta, _extract_text_blocks(blk.get("content")))
                                         pmeta["is_error"] = is_err
-                                        if truncated:
-                                            pmeta["output_truncated"] = True
                                         if is_err:
                                             prev["status"] = "error"
                                         break
@@ -841,15 +860,17 @@ def _parse_claude_transcript_entry(
                 elif btype == "tool_use":
                     tname = str(blk.get("name") or "tool")
                     tinput = blk.get("input") if isinstance(blk.get("input"), dict) else {}
-                    summary = _summarize_tool_call(tname, tinput, cwd=worktree_path)
-                    extra: Dict[str, Any] = dict(base_meta)
                     tid = blk.get("id")
-                    if isinstance(tid, str) and tid.strip():
-                        extra["tool_use_id"] = tid.strip()
-                    sub_meta = _extract_subagent_tool_meta(tname, tinput)
-                    if sub_meta:
-                        extra.update(sub_meta)
-                    tmeta = _build_tool_metadata(tname, tinput, worktree_path, summary=summary, extra=extra or None)
+                    clean_tid = tid.strip() if isinstance(tid, str) and tid.strip() else ""
+                    summary, tmeta, _ = _build_claude_tool_use_meta(
+                        clean_tid,
+                        tname,
+                        tinput,
+                        worktree_path,
+                        parent_id=parent_id,
+                        uuid_str=uuid_str,
+                        track_background=False,
+                    )
                     messages.append(
                         {"role": "assistant", "kind": "tool_use", "content": summary, "metadata": tmeta, "created_at": ts}
                     )
@@ -870,6 +891,39 @@ def _new_codex_transcript_state() -> Dict[str, Any]:
         "turn_response_assistant_texts": set(),
         "subagent_cards": {},
     }
+
+
+def _append_codex_transcript_user(
+    text: str,
+    source: str,
+    ts: str,
+    messages: List[Dict[str, Any]],
+    state: Dict[str, Any],
+) -> None:
+    if not text:
+        return
+    turn_id = state["pending_turn_id"]
+    state["pending_turn_id"] = ""
+    other_source = "response_item" if source == "event_msg" else "event_msg"
+    last_user = state["last_user_msg"]
+    if (
+        last_user is not None
+        and messages
+        and messages[-1] is last_user
+        and state["last_user_source"] == other_source
+        and last_user["content"] == text
+    ):
+        if turn_id and not last_user["metadata"].get("turn_id"):
+            last_user["metadata"]["turn_id"] = turn_id
+        state["last_user_source"] = "both"
+        return
+    state["turn_item_assistant_texts"].clear()
+    state["turn_response_assistant_texts"].clear()
+    meta: Dict[str, Any] = {"turn_id": turn_id} if turn_id else {}
+    msg = {"role": "user", "kind": "text", "content": text, "metadata": meta, "created_at": ts}
+    messages.append(msg)
+    state["last_user_msg"] = msg
+    state["last_user_source"] = source
 
 
 def _parse_codex_transcript_entry(
@@ -903,29 +957,7 @@ def _parse_codex_transcript_entry(
             return
         if ev_type == "user_message":
             text = str(payload.get("message") or payload.get("text") or "").strip()
-            if not text:
-                return
-            turn_id = state["pending_turn_id"]
-            state["pending_turn_id"] = ""
-            state["turn_item_assistant_texts"].clear()
-            state["turn_response_assistant_texts"].clear()
-            last_user = state["last_user_msg"]
-            if (
-                last_user is not None
-                and messages
-                and messages[-1] is last_user
-                and state["last_user_source"] == "response_item"
-                and last_user["content"] == text
-            ):
-                if turn_id and not last_user["metadata"].get("turn_id"):
-                    last_user["metadata"]["turn_id"] = turn_id
-                state["last_user_source"] = "both"
-                return
-            meta: Dict[str, Any] = {"turn_id": turn_id} if turn_id else {}
-            msg = {"role": "user", "kind": "text", "content": text, "metadata": meta, "created_at": ts}
-            messages.append(msg)
-            state["last_user_msg"] = msg
-            state["last_user_source"] = "event_msg"
+            _append_codex_transcript_user(text, "event_msg", ts, messages, state)
             return
         if ev_type == "item_completed":
             raw_item = payload.get("item")
@@ -949,49 +981,27 @@ def _parse_codex_transcript_entry(
                 if act_lower in ("started", "interacted", "resumed"):
                     if agent_tid and agent_tid in sub_cards:
                         card = sub_cards[agent_tid]
-                        cmeta = card["metadata"]
-                        cmeta["subagent_activity"] = act_lower
-                        if agent_path and not cmeta.get("subagent_path"):
-                            cmeta["subagent_path"] = agent_path
-                        if agent_name and cmeta.get("subagent_role") in ("", "Spawn", "Subagent"):
-                            cmeta["subagent_role"] = agent_name
-                        if model and not cmeta.get("subagent_model"):
-                            cmeta["subagent_model"] = model
-                        if effort and not cmeta.get("subagent_effort"):
-                            cmeta["subagent_effort"] = effort
+                        _patch_subagent_card_meta(
+                            card["metadata"],
+                            agent_path=agent_path,
+                            agent_name=agent_name,
+                            model=model,
+                            effort=effort,
+                            activity=act_lower,
+                        )
                         if act_lower in ("interacted", "resumed"):
                             card["status"] = "running"
                         return
                     call_id = str(item.get("id") or f"subagent-{agent_tid or _new_id()}")
-                    role = agent_name or "Subagent"
-                    title = agent_name or agent_path or "Subagent"
-                    tool_input: Dict[str, Any] = {"kind": act_kind}
-                    if agent_tid:
-                        tool_input["agentThreadId"] = agent_tid
-                    if agent_path:
-                        tool_input["agentPath"] = agent_path
-                    if model:
-                        tool_input["model"] = model
-                    if effort:
-                        tool_input["reasoningEffort"] = effort
-                    extra: Dict[str, Any] = {
-                        "tool_use_id": call_id,
-                        "item_id": call_id,
-                        "is_subagent": True,
-                        "subagent_action": "spawn",
-                        "subagent_role": role,
-                        "subagent_title": title,
-                        "subagent_activity": act_lower,
-                    }
-                    if agent_path:
-                        extra["subagent_path"] = agent_path
-                    if model:
-                        extra["subagent_model"] = model
-                    if effort:
-                        extra["subagent_effort"] = effort
-                    if agent_tid:
-                        extra["receiver_thread_ids"] = [agent_tid]
-                    meta = _build_tool_metadata("subAgentActivity", tool_input, worktree_path, title, extra)
+                    title, meta = _build_subagent_activity_card_meta(
+                        call_id,
+                        worktree_path,
+                        agent_tid=agent_tid,
+                        agent_path=agent_path,
+                        act_kind=act_kind,
+                        model=model,
+                        effort=effort,
+                    )
                     card = {
                         "role": "assistant",
                         "kind": "tool_use",
@@ -1007,17 +1017,14 @@ def _parse_codex_transcript_entry(
                     return
                 if agent_tid and agent_tid in sub_cards:
                     card = sub_cards[agent_tid]
-                    cmeta = card["metadata"]
-                    if act_kind:
-                        cmeta["subagent_activity"] = act_kind
-                    if agent_path and not cmeta.get("subagent_path"):
-                        cmeta["subagent_path"] = agent_path
-                    if agent_name and cmeta.get("subagent_role") in ("", "Spawn", "Subagent"):
-                        cmeta["subagent_role"] = agent_name
-                    if model and not cmeta.get("subagent_model"):
-                        cmeta["subagent_model"] = model
-                    if effort and not cmeta.get("subagent_effort"):
-                        cmeta["subagent_effort"] = effort
+                    _patch_subagent_card_meta(
+                        card["metadata"],
+                        agent_path=agent_path,
+                        agent_name=agent_name,
+                        model=model,
+                        effort=effort,
+                        activity=act_kind,
+                    )
                     if act_lower in ("completed", "failed", "interrupted", "stopped", "cancelled"):
                         card["status"] = "error" if act_lower == "failed" else "done"
                 return
@@ -1096,29 +1103,7 @@ def _parse_codex_transcript_entry(
         role = payload.get("role")
         if role == "user":
             text = _extract_codex_user_response_text(payload.get("content"))
-            if not text:
-                return
-            turn_id = state["pending_turn_id"]
-            state["pending_turn_id"] = ""
-            last_user = state["last_user_msg"]
-            if (
-                last_user is not None
-                and messages
-                and messages[-1] is last_user
-                and state["last_user_source"] == "event_msg"
-                and last_user["content"] == text
-            ):
-                if turn_id and not last_user["metadata"].get("turn_id"):
-                    last_user["metadata"]["turn_id"] = turn_id
-                state["last_user_source"] = "both"
-                return
-            state["turn_item_assistant_texts"].clear()
-            state["turn_response_assistant_texts"].clear()
-            meta = {"turn_id": turn_id} if turn_id else {}
-            msg = {"role": "user", "kind": "text", "content": text, "metadata": meta, "created_at": ts}
-            messages.append(msg)
-            state["last_user_msg"] = msg
-            state["last_user_source"] = "response_item"
+            _append_codex_transcript_user(text, "response_item", ts, messages, state)
         elif role == "assistant":
             text = _extract_text_blocks(payload.get("content")).strip()
             if not text or text in state["turn_item_assistant_texts"]:
@@ -1153,7 +1138,7 @@ def load_native_transcript(
 
     matched_path: Optional[Path] = None
     matched_title = ""
-    for path in _collect_recent_jsonl(base_dir, max_files=200):
+    for path in _collect_recent_jsonl(base_dir, max_files=200, skip_subagents=is_claude):
         meta = parser(path, target_cwd)
         if meta is not None and meta["provider_session_id"] == provider_session_id:
             matched_path = path

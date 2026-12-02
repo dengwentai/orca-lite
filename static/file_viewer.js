@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { escapeHtml, highlightCodeLines, normalizeLanguage } from "./markdown.js";
+import { copyTextToClipboard } from "./ui_utils.js";
 
 const FOLDER_CLOSED_SVG = `<svg class="tree-icon tree-folder-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.4 1.5h5.2A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2z"></path></svg>`;
 const FILE_SVG = `<svg class="tree-icon tree-file-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
@@ -16,30 +17,12 @@ function formatBytes(size) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function copyText(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    return navigator.clipboard.writeText(text).catch(() => {});
-  }
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
-  try {
-    document.execCommand("copy");
-  } catch {}
-  ta.remove();
-  return Promise.resolve();
-}
-
 export function createFileExplorerState() {
   return {
     worktreeId: null,
     searchQuery: "",
     searchResults: [],
     searchLoading: false,
-    rootLoaded: false,
     rootLoading: false,
     expandedDirs: new Set(),
     dirEntries: new Map(),
@@ -157,6 +140,14 @@ export function renderFileExplorer(container, { activeWorktree, explorerState, a
   const selEnd = hadFocus ? prevInput.selectionEnd : null;
 
   const isSearching = Boolean((explorerState.searchQuery || "").trim());
+  const prevScrollEl = container.querySelector(".file-tree-scroll");
+  const preserveTreeScroll = Boolean(
+    prevScrollEl &&
+      prevScrollEl.dataset.worktreeId === String(activeWorktree.id) &&
+      prevScrollEl.dataset.searching === (isSearching ? "1" : "0")
+  );
+  const prevTreeScrollTop = preserveTreeScroll ? prevScrollEl.scrollTop : 0;
+
   const listHtml = isSearching
     ? renderSearchResults(explorerState, activeFilePath)
     : renderTreeNodes("", 0, explorerState, activeFilePath);
@@ -180,11 +171,23 @@ export function renderFileExplorer(container, { activeWorktree, explorerState, a
           title="Refresh file tree"
         >Refresh</button>
       </div>
-      <div class="file-tree-scroll" data-testid="file-tree-list">
+      <div
+        class="file-tree-scroll"
+        data-testid="file-tree-list"
+        data-worktree-id="${escapeHtml(activeWorktree.id)}"
+        data-searching="${isSearching ? "1" : "0"}"
+      >
         ${listHtml}
       </div>
     </div>
   `;
+
+  if (preserveTreeScroll) {
+    const nextScrollEl = container.querySelector(".file-tree-scroll");
+    if (nextScrollEl) {
+      nextScrollEl.scrollTop = prevTreeScrollTop;
+    }
+  }
 
   if (hadFocus) {
     const nextInput = container.querySelector('[data-testid="file-search-input"]');
@@ -212,6 +215,7 @@ export class CodeViewerPane {
     this.draftContent = "";
     this.selStart = null;
     this.selEnd = null;
+    this.lastRenderedPath = "";
 
     this.hostEl = document.createElement("div");
     this.hostEl.className = "code-viewer-root";
@@ -294,10 +298,12 @@ export class CodeViewerPane {
 
   formatMention() {
     if (this.selStart && this.selEnd) {
-      if (this.selStart === this.selEnd) {
-        return `@${this.path}:L${this.selStart}`;
+      const start = Math.min(this.selStart, this.selEnd);
+      const end = Math.max(this.selStart, this.selEnd);
+      if (start === end) {
+        return `@${this.path}:L${start}`;
       }
-      return `@${this.path}:L${this.selStart}-L${this.selEnd}`;
+      return `@${this.path}:L${start}-L${end}`;
     }
     return `@${this.path}`;
   }
@@ -381,7 +387,7 @@ export class CodeViewerPane {
       const action = actionEl.dataset.action;
 
       if (action === "copy-file-path") {
-        copyText(this.path).then(() => {
+        copyTextToClipboard(this.path).then(() => {
           if (this.callbacks.onToast) {
             this.callbacks.onToast(`Copied ${this.path}`, "info");
           }
@@ -439,6 +445,11 @@ export class CodeViewerPane {
   }
 
   render() {
+    const prevScrollEl = this.hostEl.querySelector(".code-scroll");
+    const preserveScroll = Boolean(prevScrollEl && this.lastRenderedPath === this.path);
+    const prevScrollTop = preserveScroll ? prevScrollEl.scrollTop : 0;
+    const prevScrollLeft = preserveScroll ? prevScrollEl.scrollLeft : 0;
+
     const lang = this.fileData ? normalizeLanguage(this.fileData.language) : "text";
     const lineCount = this.fileData ? this.fileData.line_count ?? 0 : 0;
     const sizeText = this.fileData ? formatBytes(this.fileData.size) : "";
@@ -533,6 +544,15 @@ export class CodeViewerPane {
       ${truncatedBannerHtml}
       <div class="code-viewer-body">${bodyHtml}</div>
     `;
+
+    this.lastRenderedPath = this.path;
+    if (preserveScroll) {
+      const nextScrollEl = this.hostEl.querySelector(".code-scroll");
+      if (nextScrollEl) {
+        nextScrollEl.scrollTop = prevScrollTop;
+        nextScrollEl.scrollLeft = prevScrollLeft;
+      }
+    }
   }
 
   dispose() {

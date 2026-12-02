@@ -10,19 +10,26 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
-import uuid
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from .. import __version__
-from ..models import AgentType, Attachment, PermissionMode, SessionStatus, ValidationError
+from ..models import (
+    ENV_KEY_RE as _ENV_KEY_RE,
+    VALID_PERMISSION_MODES as _VALID_PERMISSION_MODES,
+    AgentType,
+    Attachment,
+    PermissionMode,
+    SessionStatus,
+    ValidationError,
+    new_id as _new_id,
+    validate_env_overrides as _validate_env_overrides,
+)
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
 SessionUpdatedCallback = Callable[[Dict[str, Any]], None]
 
 _STRIPPED_ENV_KEYS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE")
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LEADING_MENTION_RE = re.compile(r"^(?:@\S+\s+)+")
-_VALID_PERMISSION_MODES = {m.value for m in PermissionMode}
 _CHAT_AGENT_TYPES = {AgentType.CLAUDE.value, AgentType.CODEX.value}
 _VALID_EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _REASONING_HEADLINE_RE = re.compile(r"^\s*\*\*([^*\n]+?)\*\*\s*$")
@@ -90,10 +97,6 @@ _CODEX_FIELD_KEY_MAP: Dict[str, str] = {
 }
 
 
-def _new_id() -> str:
-    return uuid.uuid4().hex[:12]
-
-
 def derive_session_title(text: str, attachments: Optional[List[Attachment]] = None) -> str:
     raw = text.strip()
     if not raw:
@@ -118,18 +121,6 @@ def derive_session_title(text: str, attachments: Optional[List[Attachment]] = No
     if last_space >= 36:
         clipped = clipped[:last_space].rstrip()
     return f"{clipped}…"
-
-
-def _validate_env_overrides(env_overrides: Optional[Dict[str, str]]) -> Dict[str, str]:
-    clean: Dict[str, str] = {}
-    if not env_overrides:
-        return clean
-    for key, val in env_overrides.items():
-        key_str = str(key)
-        if not _ENV_KEY_RE.match(key_str):
-            raise ValidationError(f"Invalid environment variable name: {key_str}")
-        clean[key_str] = str(val)
-    return clean
 
 
 def _build_agent_env(env_overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -320,6 +311,153 @@ def _truncate_tool_output(text: str, max_bytes: int = _MAX_TOOL_OUTPUT_BYTES) ->
     while tail and (tail[0] & 0xC0) == 0x80:
         tail = tail[1:]
     return tail.decode("utf-8", errors="replace"), True
+
+
+def _attach_truncated_output(meta: Dict[str, Any], raw_output: str) -> None:
+    capped, truncated = _truncate_tool_output(raw_output)
+    meta["output"] = capped
+    if truncated:
+        meta["output_truncated"] = True
+
+
+def _build_context_usage(used_tokens: int, context_window: int) -> Optional[Dict[str, Any]]:
+    if context_window <= 0:
+        return None
+    used_int = int(used_tokens or 0)
+    cw_int = int(context_window)
+    return {
+        "used_tokens": used_int,
+        "context_window": cw_int,
+        "percent": min(100.0, round((used_int / cw_int) * 100.0, 1)),
+    }
+
+
+def _match_question_answers(
+    questions: List[Dict[str, Any]],
+    answers: Optional[Dict[str, Any]],
+    *,
+    key_by: str,
+) -> Dict[str, Any]:
+    raw_answers = answers if isinstance(answers, dict) else {}
+    matched: Dict[str, Any] = {}
+    known_keys: Set[str] = set()
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        qid, qtext = str(q.get("id") or ""), str(q.get("question") or "")
+        known_keys.update((qid, qtext))
+        val = raw_answers[qid] if (qid and qid in raw_answers) else (raw_answers[qtext] if (qtext and qtext in raw_answers) else None)
+        target_key = (qtext or qid) if key_by == "question" else qid
+        if val is not None and target_key:
+            matched[target_key] = val
+    for key, val in raw_answers.items():
+        if val is not None and str(key) not in matched and str(key) not in known_keys:
+            matched[str(key)] = val
+    return matched
+
+
+def _build_subagent_activity_card_meta(
+    call_id: str,
+    cwd: str,
+    *,
+    agent_tid: str = "",
+    agent_path: str = "",
+    nickname: str = "",
+    act_kind: str = "",
+    model: str = "",
+    effort: str = "",
+) -> Tuple[str, Dict[str, Any]]:
+    base_name = agent_path.rsplit("/", 1)[-1].strip() if agent_path else ""
+    role = nickname or base_name or "Subagent"
+    title = nickname or base_name or agent_path or "Subagent"
+    tool_input = {
+        k: v
+        for k, v in (
+            ("kind", act_kind),
+            ("agentThreadId", agent_tid),
+            ("agentPath", agent_path),
+            ("agentNickname", nickname),
+            ("model", model),
+            ("reasoningEffort", effort),
+        )
+        if v
+    }
+    extra: Dict[str, Any] = {
+        "tool_use_id": call_id,
+        "item_id": call_id,
+        "is_subagent": True,
+        "subagent_action": "spawn",
+        "subagent_role": role,
+        "subagent_title": title,
+        "subagent_activity": act_kind.lower() if act_kind else "started",
+    }
+    for k, v in (("subagent_path", agent_path), ("subagent_model", model), ("subagent_effort", effort)):
+        if v:
+            extra[k] = v
+    if agent_tid:
+        extra["receiver_thread_ids"] = [agent_tid]
+    return title, _build_tool_metadata("subAgentActivity", tool_input, cwd, title, extra)
+
+
+def _patch_subagent_card_meta(
+    meta: Dict[str, Any],
+    *,
+    agent_path: str = "",
+    nickname: str = "",
+    agent_name: str = "",
+    model: str = "",
+    effort: str = "",
+    activity: str = "",
+    agent_tid: str = "",
+    patch_title: bool = False,
+) -> bool:
+    changed = False
+    if activity and meta.get("subagent_activity") != activity:
+        meta["subagent_activity"] = activity
+        changed = True
+    for key, val in (("subagent_path", agent_path), ("subagent_model", model), ("subagent_effort", effort)):
+        if val and not meta.get(key):
+            meta[key] = val
+            changed = True
+    label = nickname or agent_name
+    if label and meta.get("subagent_role") in ("", "Spawn", "Subagent"):
+        meta["subagent_role"] = label
+        changed = True
+    if patch_title and label and meta.get("subagent_title") in ("", "Spawn subagent", "Subagent"):
+        meta["subagent_title"] = label
+        changed = True
+    if agent_tid:
+        rids = list(meta.get("receiver_thread_ids") or [])
+        if agent_tid not in rids:
+            rids.append(agent_tid)
+            meta["receiver_thread_ids"] = rids
+            changed = True
+    return changed
+
+
+def _build_claude_tool_use_meta(
+    tool_id: str,
+    tool_name: str,
+    tool_input: Dict[str, Any],
+    cwd: str,
+    *,
+    parent_id: str = "",
+    uuid_str: str = "",
+    track_background: bool = True,
+) -> Tuple[str, Dict[str, Any], bool]:
+    summary = _summarize_tool_call(tool_name, tool_input, cwd=cwd)
+    extra: Dict[str, Any] = {"tool_use_id": tool_id} if tool_id else {}
+    if parent_id:
+        extra["parent_tool_use_id"] = parent_id
+    elif uuid_str:
+        extra["provider_uuid"] = uuid_str
+    sub_meta = _extract_subagent_tool_meta(tool_name, tool_input)
+    is_background = bool(sub_meta and track_background and tool_input.get("run_in_background") is True)
+    if sub_meta:
+        extra.update(sub_meta)
+        if is_background:
+            extra["subagent_background"] = True
+    return summary, _build_tool_metadata(tool_name, tool_input, cwd, summary=summary, extra=extra or None), is_background
 
 
 def _cap_diff_text(diff_text: str, max_chars: int = _MAX_TOOL_DIFF_CHARS) -> str:
@@ -601,6 +739,99 @@ def _extract_command_action_types(item: Dict[str, Any]) -> List[str]:
     return action_types
 
 
+def _summarize_collab_item(
+    item: Dict[str, Any],
+    cwd: str,
+    item_id: str,
+    is_completed: bool,
+) -> Tuple[str, str, Dict[str, Any]]:
+    tool_raw = str(item.get("tool") or "spawnAgent").strip()
+    action_key, action_label = _COLLAB_ACTION_LABELS.get(tool_raw, (tool_raw.lower(), tool_raw))
+    is_subagent = action_key == "spawn"
+    prompt = str(item.get("prompt") or "").strip()
+    model = str(item.get("model") or "").strip()
+    effort = str(item.get("reasoningEffort") or item.get("reasoning_effort") or "").strip()
+    raw_receivers = item.get("receiverThreadIds")
+    if raw_receivers is None:
+        raw_receivers = item.get("receiver_thread_ids")
+    receivers = [str(r).strip() for r in (raw_receivers or []) if isinstance(r, str) and r.strip()]
+    raw_states = (
+        item.get("agentsStates")
+        if isinstance(item.get("agentsStates"), dict)
+        else (item.get("agents_states") if isinstance(item.get("agents_states"), dict) else {})
+    )
+    states_list: List[Dict[str, str]] = []
+    output_lines: List[str] = []
+    for tid, st in raw_states.items():
+        if not isinstance(st, dict):
+            continue
+        st_status = str(st.get("status") or "").strip()
+        st_msg = str(st.get("message") or "").strip()
+        states_list.append({"thread_id": str(tid), "status": st_status, "message": st_msg})
+        if st_msg:
+            output_lines.append(f"[{st_status or 'done'}] {st_msg}")
+        elif st_status:
+            output_lines.append(f"[{st_status}] {tid}")
+    tool_input: Dict[str, Any] = {"tool": tool_raw}
+    if prompt:
+        tool_input["prompt"] = prompt
+    if model:
+        tool_input["model"] = model
+    if receivers:
+        tool_input["receiverThreadIds"] = receivers
+    extra: Dict[str, Any] = {
+        "tool_use_id": item_id,
+        "item_id": item_id,
+        "is_subagent": is_subagent,
+        "subagent_action": action_key,
+    }
+    if receivers:
+        extra["receiver_thread_ids"] = receivers
+    if states_list:
+        extra["subagent_states"] = states_list
+    if output_lines:
+        extra["output"] = "\n\n".join(output_lines)
+
+    if is_subagent:
+        if prompt:
+            title_text = _compact_single_line(prompt, limit=90)
+        elif receivers:
+            noun = "subagent" if len(receivers) == 1 else "subagents"
+            title_text = f"{action_label} {len(receivers)} {noun}"
+        else:
+            title_text = f"{action_label} subagent"
+        summary = f"{action_label}: {title_text}" if prompt else title_text
+        extra["subagent_role"] = action_label
+        extra["subagent_title"] = title_text
+        if model:
+            extra["subagent_model"] = model
+        if effort:
+            extra["subagent_effort"] = effort
+        if prompt:
+            extra["subagent_prompt"] = prompt
+        return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra)
+
+    if action_key == "send":
+        summary = (
+            f"Send input to subagent: {_compact_single_line(prompt, limit=70)}"
+            if prompt
+            else "Send input to subagent"
+        )
+    else:
+        summary = {
+            "wait": "Wait for subagents",
+            "close": "Close subagent",
+            "resume": "Resume subagent",
+            "list": "List subagents",
+            "interrupt": "Interrupt subagent",
+        }.get(action_key, f"{action_label} subagent")
+    if not output_lines and action_key == "wait" and (
+        is_completed or str(item.get("status") or "").strip().lower() in ("completed", "done")
+    ):
+        extra["output"] = "Finished waiting"
+    return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra)
+
+
 def _summarize_codex_item_data(
     item: Dict[str, Any],
     cwd: str,
@@ -620,10 +851,7 @@ def _summarize_codex_item_data(
         elif isinstance(item.get("output"), str):
             raw_out = item["output"]
         if raw_out is not None:
-            capped_out, truncated = _truncate_tool_output(raw_out)
-            extra["output"] = capped_out
-            if truncated:
-                extra["output_truncated"] = True
+            _attach_truncated_output(extra, raw_out)
         if item.get("exitCode") is not None:
             extra["exit_code"] = item["exitCode"]
         action_types = _extract_command_action_types(item)
@@ -635,10 +863,7 @@ def _summarize_codex_item_data(
         summary = _summarize_tool_call("fileChange", {"changes": changes}, cwd=cwd)
         extra = {}
         if isinstance(item.get("output"), str):
-            capped_out, truncated = _truncate_tool_output(item["output"])
-            extra["output"] = capped_out
-            if truncated:
-                extra["output_truncated"] = True
+            _attach_truncated_output(extra, item["output"])
         return (
             "tool_use",
             summary,
@@ -656,128 +881,17 @@ def _summarize_codex_item_data(
                 if isinstance(err_val, dict) and err_val.get("message")
                 else (err_val if isinstance(err_val, str) else json.dumps(err_val, separators=(",", ":")))
             )
-            capped_err, err_trunc = _truncate_tool_output(str(err_str))
-            extra["output"] = capped_err
+            _attach_truncated_output(extra, str(err_str))
             extra["is_error"] = True
-            if err_trunc:
-                extra["output_truncated"] = True
         elif "result" in item:
             res = item["result"]
             raw_out = res if isinstance(res, str) else json.dumps(res, separators=(",", ":"))
-            capped_out, truncated = _truncate_tool_output(raw_out)
-            extra["output"] = capped_out
-            if truncated:
-                extra["output_truncated"] = True
+            _attach_truncated_output(extra, raw_out)
         elif isinstance(item.get("contentItems"), list):
-            capped_out, truncated = _truncate_tool_output(_extract_text_blocks(item.get("contentItems")))
-            extra["output"] = capped_out
-            if truncated:
-                extra["output_truncated"] = True
+            _attach_truncated_output(extra, _extract_text_blocks(item.get("contentItems")))
         return "tool_use", summary, _build_tool_metadata(tool_name, args, cwd, summary, extra)
     if itype == "collabAgentToolCall":
-        tool_raw = str(item.get("tool") or "spawnAgent").strip()
-        action_key, action_label = _COLLAB_ACTION_LABELS.get(tool_raw, (tool_raw.lower(), tool_raw))
-        is_subagent = action_key == "spawn"
-        prompt = str(item.get("prompt") or "").strip()
-        model = str(item.get("model") or "").strip()
-        effort = str(item.get("reasoningEffort") or item.get("reasoning_effort") or "").strip()
-        raw_receivers = item.get("receiverThreadIds")
-        if raw_receivers is None:
-            raw_receivers = item.get("receiver_thread_ids")
-        receivers = [
-            str(r).strip()
-            for r in (raw_receivers or [])
-            if isinstance(r, str) and r.strip()
-        ]
-        raw_states = (
-            item.get("agentsStates")
-            if isinstance(item.get("agentsStates"), dict)
-            else (item.get("agents_states") if isinstance(item.get("agents_states"), dict) else {})
-        )
-        states_list: List[Dict[str, str]] = []
-        output_lines: List[str] = []
-        for tid, st in raw_states.items():
-            if not isinstance(st, dict):
-                continue
-            st_status = str(st.get("status") or "").strip()
-            st_msg = str(st.get("message") or "").strip()
-            states_list.append({"thread_id": str(tid), "status": st_status, "message": st_msg})
-            if st_msg:
-                output_lines.append(f"[{st_status or 'done'}] {st_msg}")
-            elif st_status:
-                output_lines.append(f"[{st_status}] {tid}")
-        tool_input: Dict[str, Any] = {"tool": tool_raw}
-        if prompt:
-            tool_input["prompt"] = prompt
-        if model:
-            tool_input["model"] = model
-        if receivers:
-            tool_input["receiverThreadIds"] = receivers
-        if is_subagent:
-            if prompt:
-                title_text = _compact_single_line(prompt, limit=90)
-            elif receivers:
-                noun = "subagent" if len(receivers) == 1 else "subagents"
-                title_text = f"{action_label} {len(receivers)} {noun}"
-            else:
-                title_text = f"{action_label} subagent"
-            summary = f"{action_label}: {title_text}" if prompt else title_text
-            extra_sub: Dict[str, Any] = {
-                "tool_use_id": item_id,
-                "item_id": item_id,
-                "is_subagent": True,
-                "subagent_action": action_key,
-                "subagent_role": action_label,
-                "subagent_title": title_text,
-            }
-            if model:
-                extra_sub["subagent_model"] = model
-            if effort:
-                extra_sub["subagent_effort"] = effort
-            if prompt:
-                extra_sub["subagent_prompt"] = prompt
-            if receivers:
-                extra_sub["receiver_thread_ids"] = receivers
-            if states_list:
-                extra_sub["subagent_states"] = states_list
-            if output_lines:
-                extra_sub["output"] = "\n\n".join(output_lines)
-            return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra_sub)
-        if action_key == "wait":
-            summary = "Wait for subagents"
-        elif action_key == "send":
-            summary = (
-                f"Send input to subagent: {_compact_single_line(prompt, limit=70)}"
-                if prompt
-                else "Send input to subagent"
-            )
-        elif action_key == "close":
-            summary = "Close subagent"
-        elif action_key == "resume":
-            summary = "Resume subagent"
-        elif action_key == "list":
-            summary = "List subagents"
-        elif action_key == "interrupt":
-            summary = "Interrupt subagent"
-        else:
-            summary = f"{action_label} subagent"
-        extra_non_sub: Dict[str, Any] = {
-            "tool_use_id": item_id,
-            "item_id": item_id,
-            "is_subagent": False,
-            "subagent_action": action_key,
-        }
-        if receivers:
-            extra_non_sub["receiver_thread_ids"] = receivers
-        if states_list:
-            extra_non_sub["subagent_states"] = states_list
-        if output_lines:
-            extra_non_sub["output"] = "\n\n".join(output_lines)
-        elif action_key == "wait" and (
-            is_completed or str(item.get("status") or "").strip().lower() in ("completed", "done")
-        ):
-            extra_non_sub["output"] = "Finished waiting"
-        return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra_non_sub)
+        return _summarize_collab_item(item, cwd, item_id, is_completed)
     if itype == "webSearch":
         query = str(item.get("query") or "").strip()
         summary = f"Web search: {_compact_single_line(query, limit=80)}" if query else "Web search"
@@ -862,8 +976,27 @@ def _close_proc_pipes(proc: subprocess.Popen[Any]) -> None:
         if stream is not None:
             try:
                 stream.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
+
+
+def _write_json_line(
+    write_lock: threading.Lock,
+    proc: Optional[subprocess.Popen[str]],
+    payload: Dict[str, Any],
+    err_cls: type,
+    closed_msg: str,
+    fail_prefix: str,
+) -> None:
+    raw = json.dumps(payload, separators=(",", ":")) + "\n"
+    with write_lock:
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            raise err_cls(closed_msg)
+        try:
+            proc.stdin.write(raw)
+            proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise err_cls(f"{fail_prefix}: {exc}") from exc
 
 
 def _spawn_pipe_process(
@@ -904,7 +1037,7 @@ def _drain_stderr_stream(
                     tail.append(item)
                     if len(tail) > max_lines:
                         del tail[:-max_lines]
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -924,7 +1057,7 @@ def _iter_json_stream(stream: Any, stop_event: threading.Event) -> Iterator[Dict
                 continue
             if isinstance(obj, dict):
                 yield obj
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -938,7 +1071,7 @@ def _stop_pipe_process(
         if proc.stdin is not None:
             try:
                 proc.stdin.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
     code = _kill_process_group(proc, timeout=1.0)
     cur = threading.current_thread()
@@ -946,8 +1079,34 @@ def _stop_pipe_process(
         reader_thread.join(timeout=2.0)
     if stderr_thread is not None and cur is not stderr_thread:
         stderr_thread.join(timeout=1.0)
-    _close_proc_pipes(proc)
+    with write_lock:
+        _close_proc_pipes(proc)
     return code
+
+
+def _finalize_pipe_process(
+    proc: subprocess.Popen[str],
+    write_lock: threading.Lock,
+    stop_event: threading.Event,
+    stderr_thread: Optional[threading.Thread],
+    state_lock: threading.Lock,
+    stderr_tail: List[str],
+    should_notify: bool = True,
+) -> Tuple[Optional[int], str]:
+    exit_code = (
+        _kill_process_group(proc, timeout=0.5)
+        if stop_event.is_set()
+        else _wait_or_kill_process(proc, timeout=1.5)
+    )
+    if should_notify and not stop_event.is_set():
+        if stderr_thread is not None and threading.current_thread() is not stderr_thread:
+            stderr_thread.join(timeout=1.0)
+        with write_lock:
+            _close_proc_pipes(proc)
+        with state_lock:
+            err_text = "\n".join(stderr_tail[-5:])
+        return exit_code, err_text
+    return exit_code, ""
 
 
 def _read_matching_json(

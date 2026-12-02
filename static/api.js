@@ -1,4 +1,4 @@
-export class ApiError extends Error {
+class ApiError extends Error {
   constructor(status, message, payload = null) {
     super(message);
     this.name = "ApiError";
@@ -195,10 +195,6 @@ export const api = {
       method: "POST",
       body: { text, submit },
     });
-  },
-
-  getSessionMessages(sessionId) {
-    return request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`);
   },
 
   listSessionCommands(sessionId, { refresh = false } = {}) {
