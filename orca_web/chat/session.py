@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..models import (
     AgentType,
+    Attachment,
     ChatMessage,
     ConflictError,
     NotFoundError,
@@ -43,6 +44,8 @@ _CODEX_MID_REWIND_ERROR = (
     "Cannot rewind Codex mid-conversation without a valid turn anchor "
     "(or rewind to the first message to restart)"
 )
+_MAX_ATTACHMENTS_PER_MESSAGE = 6
+_MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 
 class ChatSession:
@@ -171,16 +174,39 @@ class ChatSession:
     def update_provider_metadata(
         self,
         provider_session_id: Optional[str] = None,
-        model: Optional[str] = None,
+        resolved_model: Optional[str] = None,
     ) -> None:
         fields: Dict[str, Any] = {}
         with self._lock:
             if provider_session_id and provider_session_id != self.record.provider_session_id:
                 fields["provider_session_id"] = provider_session_id
-            if model and model != self.record.model:
-                fields["model"] = model
+            if resolved_model and resolved_model != self.record.resolved_model:
+                fields["resolved_model"] = resolved_model
         if fields:
             self.update_record_fields(**fields)
+
+    def _apply_settings_unlocked(self, fields: Dict[str, Any]) -> None:
+        if not fields:
+            return
+        with self._lock:
+            rec = self.record
+            settings_changed = (
+                ("permission_mode" in fields and fields["permission_mode"] != rec.permission_mode)
+                or ("model" in fields and fields["model"] != rec.model)
+                or ("reasoning_effort" in fields and fields["reasoning_effort"] != rec.reasoning_effort)
+            )
+            is_idle = self.status == SessionStatus.IDLE
+        self.update_record_fields(**fields)
+        if settings_changed and is_idle:
+            self._stop_adapter_unlocked()
+            self.clear_pending_approvals()
+            if self.status != SessionStatus.EXITED:
+                self.set_status(SessionStatus.IDLE)
+
+    def update_settings(self, **fields: Any) -> Dict[str, Any]:
+        with self._adapter_lifecycle_lock:
+            self._apply_settings_unlocked(fields)
+            return self.summary()
 
     def append_message(
         self,
@@ -285,36 +311,107 @@ class ChatSession:
         with self._adapter_lifecycle_lock:
             return self._ensure_adapter_unlocked()
 
-    def send_user_message(self, text: str) -> ChatMessage:
+    def _resolve_attachments(self, attachment_ids: Optional[List[str]]) -> List[Attachment]:
+        if not attachment_ids:
+            return []
+        if not isinstance(attachment_ids, list):
+            raise ValidationError("attachment_ids must be a list")
+        if len(attachment_ids) > _MAX_ATTACHMENTS_PER_MESSAGE:
+            raise ValidationError(f"At most {_MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message")
+        resolved: List[Attachment] = []
+        seen: Set[str] = set()
+        total_bytes = 0
+        for raw_id in attachment_ids:
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise ValidationError("attachment_ids must contain non-empty strings")
+            att_id = raw_id.strip()
+            if att_id in seen:
+                continue
+            seen.add(att_id)
+            att = self.store.get_attachment(att_id)
+            if att is None:
+                raise NotFoundError(f"Attachment not found: {att_id}")
+            if att.session_id != self.record.id:
+                raise ValidationError(f"Attachment {att_id} does not belong to this session")
+            if not os.path.isfile(att.disk_path):
+                raise ValidationError(f"Attachment file missing on disk: {att_id}")
+            try:
+                disk_size = os.path.getsize(att.disk_path)
+            except OSError as exc:
+                raise ValidationError(f"Attachment file unreadable: {att_id}") from exc
+            total_bytes += max(att.size, disk_size)
+            if total_bytes > _MAX_TOTAL_ATTACHMENT_BYTES:
+                raise ValidationError("Total attachment size exceeds maximum of 25MB per message")
+            resolved.append(att)
+        return resolved
+
+    def send_user_message(
+        self,
+        text: str,
+        attachment_ids: Optional[List[str]] = None,
+        setting_updates: Optional[Dict[str, Any]] = None,
+    ) -> ChatMessage:
         cleaned = text.strip()
-        if not cleaned:
-            raise ValidationError("Message text cannot be empty")
+        if not cleaned and not attachment_ids:
+            raise ValidationError("Message text or attachments are required")
         with self._adapter_lifecycle_lock:
             with self._lock:
                 if self.status == SessionStatus.EXITED:
                     raise ConflictError("Chat session has been terminated")
+                if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
+                    raise ConflictError("A turn is already in progress; steer or stop it first")
                 needs_auto_title = self.record.title_source == "default"
 
-            if needs_auto_title:
-                self.update_title(derive_session_title(cleaned), source="auto")
+            resolved_attachments = self._resolve_attachments(attachment_ids)
+            if not cleaned and not resolved_attachments:
+                raise ValidationError("Message text or attachments are required")
 
-            user_msg = self.append_message(role="user", kind="text", content=text, status="done")
+            if setting_updates:
+                self._apply_settings_unlocked(setting_updates)
+
+            msg_meta: Dict[str, Any] = {}
+            if resolved_attachments:
+                msg_meta["attachments"] = [att.to_public_dict() for att in resolved_attachments]
+
+            user_msg = self.store.append_chat_message(
+                session_id=self.record.id,
+                role="user",
+                kind="text",
+                content=text,
+                metadata=msg_meta,
+                status="done",
+            )
             self.set_status(SessionStatus.RUNNING)
             try:
                 adapter = self._ensure_adapter_unlocked()
-                adapter.send_user_message(text, user_msg_id=user_msg.id)
-            except ConflictError:
-                raise
-            except Exception as exc:
-                self.append_message(role="assistant", kind="error", content=str(exc), status="error")
+                adapter.send_user_message(
+                    text,
+                    user_msg_id=user_msg.id,
+                    attachments=resolved_attachments,
+                )
+            except Exception:
+                self.store.delete_chat_message(user_msg.id)
                 self.set_status(SessionStatus.IDLE)
                 raise
-            return user_msg
 
-    def steer_message(self, text: str) -> ChatMessage:
+            refreshed = self.store.get_session(self.record.id)
+            if refreshed is not None:
+                with self._lock:
+                    self.record = refreshed
+            if needs_auto_title:
+                self.update_title(derive_session_title(cleaned, resolved_attachments), source="auto")
+            final_msg = self.store.get_chat_message(user_msg.id) or user_msg
+            self._broadcast({"type": "message_added", "message": final_msg.to_dict()})
+            return final_msg
+
+    def steer_message(
+        self,
+        text: str,
+        attachment_ids: Optional[List[str]] = None,
+    ) -> ChatMessage:
         cleaned = text.strip()
-        if not cleaned:
-            raise ValidationError("Message text cannot be empty")
+        if not cleaned and not attachment_ids:
+            raise ValidationError("Message text or attachments are required")
         with self._adapter_lifecycle_lock:
             with self._lock:
                 if self.status == SessionStatus.EXITED:
@@ -324,17 +421,23 @@ class ChatSession:
                 adapter = self._adapter
             if adapter is None:
                 raise ConflictError("Session is not running; send a normal message instead")
+            resolved_attachments = self._resolve_attachments(attachment_ids)
+            if not cleaned and not resolved_attachments:
+                raise ValidationError("Message text or attachments are required")
             adapter.validate_steer()
+            msg_meta: Dict[str, Any] = {"steered": True}
+            if resolved_attachments:
+                msg_meta["attachments"] = [att.to_public_dict() for att in resolved_attachments]
             user_msg = self.store.append_chat_message(
                 session_id=self.record.id,
                 role="user",
                 kind="text",
                 content=text,
-                metadata={"steered": True},
+                metadata=msg_meta,
                 status="done",
             )
             try:
-                adapter.steer(text)
+                adapter.steer(text, attachments=resolved_attachments)
             except Exception:
                 self.store.delete_chat_message(user_msg.id)
                 raise
@@ -486,9 +589,27 @@ class ChatSession:
     def interrupt(self) -> None:
         with self._lock:
             adapter = self._adapter
+            pending_ids = list(self._pending_approvals.keys())
+            self._pending_approvals.clear()
+            was_needs_input = self.status == SessionStatus.NEEDS_INPUT
+        for req_id in pending_ids:
+            if adapter is not None:
+                try:
+                    adapter.resolve_approval(req_id, "deny", message="Interrupted by user")
+                except Exception:
+                    pass
+            self._broadcast({"type": "approval_resolved", "request_id": req_id, "decision": "deny"})
         if adapter is not None:
             adapter.interrupt()
-        self.clear_pending_approvals()
+        if was_needs_input:
+            with self._lock:
+                still_needs_input = self.status == SessionStatus.NEEDS_INPUT
+            if still_needs_input:
+                self.set_status(
+                    SessionStatus.RUNNING
+                    if adapter is not None and adapter.is_alive()
+                    else SessionStatus.IDLE
+                )
 
     def pause_adapter(self) -> None:
         with self._adapter_lifecycle_lock:
@@ -646,26 +767,31 @@ class ChatManager:
         text: str,
         permission_mode: Optional[str] = None,
         model: Optional[str] = None,
+        attachment_ids: Optional[List[str]] = None,
     ) -> Tuple[ChatMessage, Dict[str, Any]]:
         session = self.get_or_load(session_id)
         updates: Dict[str, Any] = {}
         if permission_mode is not None:
             if permission_mode not in _VALID_PERMISSION_MODES:
                 raise ValidationError(f"Invalid permission_mode: {permission_mode}")
-            if permission_mode != session.record.permission_mode:
-                updates["permission_mode"] = permission_mode
-        if model is not None and model.strip() != session.record.model:
+            updates["permission_mode"] = permission_mode
+        if model is not None:
             updates["model"] = model.strip()
-        if updates:
-            session.update_record_fields(**updates)
-            if session.status == SessionStatus.IDLE:
-                session.pause_adapter()
-        msg = session.send_user_message(text)
+        msg = session.send_user_message(
+            text,
+            attachment_ids=attachment_ids,
+            setting_updates=updates or None,
+        )
         return msg, session.summary()
 
-    def steer_message(self, session_id: str, text: str) -> Tuple[ChatMessage, Dict[str, Any]]:
+    def steer_message(
+        self,
+        session_id: str,
+        text: str,
+        attachment_ids: Optional[List[str]] = None,
+    ) -> Tuple[ChatMessage, Dict[str, Any]]:
         session = self.get_or_load(session_id)
-        msg = session.steer_message(text)
+        msg = session.steer_message(text, attachment_ids=attachment_ids)
         return msg, session.summary()
 
     def rewind_session(self, session_id: str, message_id: str) -> Dict[str, Any]:

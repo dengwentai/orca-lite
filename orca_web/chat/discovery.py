@@ -30,9 +30,9 @@ _CAPABILITY_CACHE_PATH: Optional[str] = None
 _CAPABILITY_CACHE_VAL: Optional[Dict[str, Any]] = None
 
 _TOML_MODEL_RE = re.compile(r'^\s*model\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+_EMPTY_MODEL_CACHE_TTL = 15.0
 _MODEL_CATALOG_CACHE_LOCK = threading.Lock()
-_MODEL_CATALOG_CACHE_KEY: Optional[Tuple[str, str, str]] = None
-_MODEL_CATALOG_CACHE_VAL: Optional[Dict[str, List[Dict[str, Any]]]] = None
+_MODEL_CATALOG_CACHE: Dict[str, Tuple[Tuple[str, str], List[Dict[str, Any]], Optional[float]]] = {}
 
 
 def _run_probe(argv: List[str], timeout: float = 2.0) -> Tuple[int, str]:
@@ -331,6 +331,9 @@ def _merge_model_item(target: List[Dict[str, Any]], seen: Set[str], item: Dict[s
     if not mid or mid in seen:
         return
     seen.add(mid)
+    resolved = str(item.get("resolved_model") or "").strip()
+    if resolved:
+        seen.add(resolved)
     target.append(item)
 
 
@@ -354,27 +357,42 @@ def _merge_model_id(target: List[Dict[str, Any]], seen: Set[str], value: Any) ->
     )
 
 
+def _get_cached_or_probe_models(
+    provider: str,
+    bin_path: Optional[str],
+    probe_fn: Callable[[Optional[str]], List[Dict[str, Any]]],
+    force_refresh: bool,
+) -> List[Dict[str, Any]]:
+    key = (os.environ.get("PATH", ""), bin_path or "")
+    now = time.monotonic()
+    with _MODEL_CATALOG_CACHE_LOCK:
+        cached = _MODEL_CATALOG_CACHE.get(provider)
+        if not force_refresh and cached is not None:
+            cached_key, cached_items, expires_at = cached
+            if cached_key == key and (expires_at is None or now < expires_at):
+                return copy.deepcopy(cached_items)
+
+    items = probe_fn(bin_path)
+    expires_at = None if items else (time.monotonic() + _EMPTY_MODEL_CACHE_TTL)
+    with _MODEL_CATALOG_CACHE_LOCK:
+        _MODEL_CATALOG_CACHE[provider] = (key, copy.deepcopy(items), expires_at)
+    return items
+
+
 def discover_available_models(
     store: Optional[Store] = None,
     force_refresh: bool = False,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    global _MODEL_CATALOG_CACHE_KEY, _MODEL_CATALOG_CACHE_VAL
     claude_bin = resolve_binary("claude")
     codex_bin = resolve_binary("codex")
-    cache_key = (os.environ.get("PATH", ""), claude_bin or "", codex_bin or "")
-    probed: Optional[Dict[str, List[Dict[str, Any]]]] = None
-    with _MODEL_CATALOG_CACHE_LOCK:
-        if not force_refresh and _MODEL_CATALOG_CACHE_VAL is not None and _MODEL_CATALOG_CACHE_KEY == cache_key:
-            probed = copy.deepcopy(_MODEL_CATALOG_CACHE_VAL)
-
-    if probed is None:
-        probed = {
-            AgentType.CLAUDE.value: _probe_claude_models(claude_bin),
-            AgentType.CODEX.value: _probe_codex_models(codex_bin),
-        }
-        with _MODEL_CATALOG_CACHE_LOCK:
-            _MODEL_CATALOG_CACHE_KEY = cache_key
-            _MODEL_CATALOG_CACHE_VAL = copy.deepcopy(probed)
+    probed = {
+        AgentType.CLAUDE.value: _get_cached_or_probe_models(
+            AgentType.CLAUDE.value, claude_bin, _probe_claude_models, force_refresh
+        ),
+        AgentType.CODEX.value: _get_cached_or_probe_models(
+            AgentType.CODEX.value, codex_bin, _probe_codex_models, force_refresh
+        ),
+    }
 
     home = Path.home()
     claude_models: List[Dict[str, Any]] = []

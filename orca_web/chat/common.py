@@ -10,7 +10,7 @@ import threading
 from typing import Any, Callable, Dict, Iterator, List, Optional
 import uuid
 
-from ..models import AgentType, PermissionMode, SessionStatus, ValidationError
+from ..models import AgentType, Attachment, PermissionMode, SessionStatus, ValidationError
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
 SessionUpdatedCallback = Callable[[Dict[str, Any]], None]
@@ -27,14 +27,23 @@ def _new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def derive_session_title(text: str) -> str:
+def derive_session_title(text: str, attachments: Optional[List[Attachment]] = None) -> str:
     raw = text.strip()
     if not raw:
-        return "New Chat"
-    without_mentions = _LEADING_MENTION_RE.sub("", raw).strip()
-    cleaned = re.sub(r"\s+", " ", without_mentions or raw).strip()
-    if not cleaned:
-        return "New Chat"
+        if attachments:
+            first_name = (attachments[0].filename or "attachment").strip() or "attachment"
+            cleaned = (
+                f"Image: {first_name}"
+                if len(attachments) == 1
+                else f"Images: {first_name} (+{len(attachments) - 1})"
+            )
+        else:
+            return "New Chat"
+    else:
+        without_mentions = _LEADING_MENTION_RE.sub("", raw).strip()
+        cleaned = re.sub(r"\s+", " ", without_mentions or raw).strip()
+        if not cleaned:
+            return "New Chat"
     if len(cleaned) <= 56:
         return cleaned
     clipped = cleaned[:55].rstrip()
@@ -220,6 +229,13 @@ def _kill_process_group(proc: subprocess.Popen[Any], timeout: float = 1.5) -> Op
         return proc.poll()
 
 
+def _wait_or_kill_process(proc: subprocess.Popen[Any], timeout: float = 1.5) -> Optional[int]:
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return _kill_process_group(proc, timeout=0.5)
+
+
 def _close_proc_pipes(proc: subprocess.Popen[Any]) -> None:
     for stream in (proc.stdin, proc.stdout, proc.stderr):
         if stream is not None:
@@ -328,13 +344,18 @@ class _BaseChatAdapter:
     def start(self) -> None:
         raise NotImplementedError
 
-    def send_user_message(self, text: str, user_msg_id: Optional[str] = None) -> None:
+    def send_user_message(
+        self,
+        text: str,
+        user_msg_id: Optional[str] = None,
+        attachments: Optional[List[Attachment]] = None,
+    ) -> None:
         raise NotImplementedError
 
     def validate_steer(self) -> None:
         raise ValidationError("Mid-turn steer is not supported by this adapter")
 
-    def steer(self, text: str) -> None:
+    def steer(self, text: str, attachments: Optional[List[Attachment]] = None) -> None:
         raise ValidationError("Mid-turn steer is not supported by this adapter")
 
     def rewind(self, anchor: Optional[str] = None) -> bool:

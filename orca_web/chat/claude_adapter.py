@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import signal
@@ -8,6 +9,7 @@ import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ..models import (
+    Attachment,
     PendingApproval,
     PermissionMode,
     SessionStatus,
@@ -27,6 +29,7 @@ from .common import (
     _spawn_pipe_process,
     _stop_pipe_process,
     _summarize_tool_call,
+    _wait_or_kill_process,
 )
 
 if TYPE_CHECKING:
@@ -129,18 +132,53 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             except OSError as exc:
                 raise ValidationError(f"Failed writing to claude stdin: {exc}") from exc
 
-    def send_user_message(self, text: str, user_msg_id: Optional[str] = None) -> None:
+    def _build_user_content(
+        self,
+        text: str,
+        attachments: Optional[List[Attachment]] = None,
+    ) -> Any:
+        if not attachments:
+            return text
+        blocks: List[Dict[str, Any]] = []
+        for att in attachments:
+            try:
+                with open(att.disk_path, "rb") as fh:
+                    raw = fh.read()
+            except OSError as exc:
+                raise ValidationError(f"Attachment file unreadable: {att.id}") from exc
+            blocks.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": att.media_type,
+                        "data": base64.b64encode(raw).decode("ascii"),
+                    },
+                }
+            )
+        if text:
+            blocks.append({"type": "text", "text": text})
+        return blocks
+
+    def send_user_message(
+        self,
+        text: str,
+        user_msg_id: Optional[str] = None,
+        attachments: Optional[List[Attachment]] = None,
+    ) -> None:
+        content = self._build_user_content(text, attachments)
         if not self.is_alive():
             self.start()
-        self._write_line({"type": "user", "message": {"role": "user", "content": text}})
+        self._write_line({"type": "user", "message": {"role": "user", "content": content}})
 
     def validate_steer(self) -> None:
         if not self.is_alive():
             raise ValidationError("Claude process is not running")
 
-    def steer(self, text: str) -> None:
+    def steer(self, text: str, attachments: Optional[List[Attachment]] = None) -> None:
         self.validate_steer()
-        self._write_line({"type": "user", "message": {"role": "user", "content": text}})
+        content = self._build_user_content(text, attachments)
+        self._write_line({"type": "user", "message": {"role": "user", "content": content}})
 
     def rewind(self, anchor: Optional[str] = None) -> bool:
         self.stop()
@@ -393,7 +431,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             session_id=self._session.record.id,
             tool_name=tool_name,
             title=f"Approve {tool_name}",
-            summary=_summarize_tool_call(tool_name, tool_input),
+            summary=_summarize_tool_call(tool_name, tool_input, cwd=self._session.record.cwd),
             input=tool_input,
             status="pending",
             created_at=utc_now_iso(),
@@ -411,8 +449,8 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         result_text = obj.get("result")
         if is_error and isinstance(result_text, str) and result_text.strip():
             err_clean = result_text.strip()
-            existing = self._session.store.list_chat_messages(self._session.record.id)
-            if not existing or existing[-1].content.strip() != err_clean:
+            last_msg = self._session.store.get_last_chat_message(self._session.record.id)
+            if last_msg is None or last_msg.content.strip() != err_clean:
                 self._session.append_message(
                     role="assistant", kind="error", content=err_clean, status="error"
                 )
@@ -452,7 +490,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 model = obj.get("model")
                 self._session.update_provider_metadata(
                     provider_session_id=sid if isinstance(sid, str) else None,
-                    model=model if isinstance(model, str) else None,
+                    resolved_model=model if isinstance(model, str) else None,
                 )
         elif etype == "stream_event":
             self._handle_stream_event(obj)
@@ -474,7 +512,11 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 self._handle_event(obj)
         finally:
             self._finalize_open_streams()
-            exit_code = _kill_process_group(proc, timeout=0.5) if self._stop_event.is_set() else proc.wait()
+            exit_code = (
+                _kill_process_group(proc, timeout=0.5)
+                if self._stop_event.is_set()
+                else _wait_or_kill_process(proc, timeout=1.5)
+            )
             if not self._stop_event.is_set():
                 if self._stderr_thread is not None:
                     self._stderr_thread.join(timeout=1.0)

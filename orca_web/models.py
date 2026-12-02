@@ -91,7 +91,6 @@ class PermissionMode(str, Enum):
 class AgentType(str, Enum):
     CLAUDE = "claude"
     CODEX = "codex"
-    OPENCODE = "opencode"
     SHELL = "shell"
     CUSTOM = "custom"
 
@@ -165,6 +164,7 @@ class SessionRecord:
     permission_mode: str = PermissionMode.DEFAULT.value
     title_source: str = "default"
     updated_at: str = ""
+    resolved_model: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -212,6 +212,28 @@ class PendingApproval:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class Attachment:
+    id: str
+    session_id: str
+    filename: str
+    media_type: str
+    size: int
+    disk_path: str
+    created_at: str
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "filename": self.filename,
+            "media_type": self.media_type,
+            "size": self.size,
+            "url": f"/api/attachments/{self.id}",
+            "created_at": self.created_at,
+        }
 
 
 @dataclass(frozen=True)

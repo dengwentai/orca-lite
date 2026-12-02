@@ -8,6 +8,7 @@ import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ..models import (
+    Attachment,
     ConflictError,
     NotFoundError,
     PendingApproval,
@@ -31,6 +32,7 @@ from .common import (
     _spawn_pipe_process,
     _stop_pipe_process,
     _summarize_tool_call,
+    _wait_or_kill_process,
 )
 
 if TYPE_CHECKING:
@@ -176,7 +178,10 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             model = str(thread_obj.get("model") or thread_res.get("model") or "")
             self._thread_id = thread_id
             if thread_id or model:
-                self._session.update_provider_metadata(provider_session_id=thread_id or None, model=model or None)
+                self._session.update_provider_metadata(
+                    provider_session_id=thread_id or None,
+                    resolved_model=model or None,
+                )
             self._handshake_done = True
         except Exception:
             self.stop()
@@ -196,7 +201,24 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         meta["turn_id"] = turn_id
         self._session.update_message(msg_id, metadata=meta)
 
-    def send_user_message(self, text: str, user_msg_id: Optional[str] = None) -> None:
+    def _build_input_items(
+        self,
+        text: str,
+        attachments: Optional[List[Attachment]] = None,
+    ) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        if text:
+            items.append({"type": "text", "text": text})
+        for att in attachments or []:
+            items.append({"type": "localImage", "path": att.disk_path})
+        return items
+
+    def send_user_message(
+        self,
+        text: str,
+        user_msg_id: Optional[str] = None,
+        attachments: Optional[List[Attachment]] = None,
+    ) -> None:
         if not self.is_alive():
             self.start()
         with self._state_lock:
@@ -204,7 +226,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         approval_policy, sandbox = self._permission_policy()
         params: Dict[str, Any] = {
             "threadId": self._thread_id,
-            "input": [{"type": "text", "text": text}],
+            "input": self._build_input_items(text, attachments),
             "approvalPolicy": approval_policy,
             "sandbox": sandbox,
         }
@@ -231,7 +253,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         if not thread_id or not active_turn_id:
             raise ConflictError("No active turn to steer")
 
-    def steer(self, text: str) -> None:
+    def steer(self, text: str, attachments: Optional[List[Attachment]] = None) -> None:
         self.validate_steer()
         with self._state_lock:
             thread_id, active_turn_id = self._thread_id, self._turn_id
@@ -240,7 +262,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         params = {
             "threadId": thread_id,
             "expectedTurnId": active_turn_id,
-            "input": [{"type": "text", "text": text}],
+            "input": self._build_input_items(text, attachments),
         }
         try:
             self._rpc_call("turn/steer", params, timeout=10.0)
@@ -471,8 +493,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             err_obj = turn.get("error")
             if is_error and err_obj:
                 err_msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj).strip()
-                existing = self._session.store.list_chat_messages(self._session.record.id)
-                if err_msg and (not existing or existing[-1].content.strip() != err_msg):
+                last_msg = self._session.store.get_last_chat_message(self._session.record.id)
+                if err_msg and (last_msg is None or last_msg.content.strip() != err_msg):
                     self._session.append_message(role="assistant", kind="error", content=err_msg, status="error")
             usage = turn.get("usage") if isinstance(turn.get("usage"), dict) else {}
             self._session.append_message(
@@ -498,15 +520,16 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         req_id = f"rpc-{rpc_id}"
         with self._state_lock:
             self._approval_rpc_ids[req_id] = rpc_id
+        cwd = self._session.record.cwd
         if "commandExecution" in method:
             tool_name, title = "commandExecution", "Approve Command"
-            summary = _summarize_tool_call("commandExecution", params)
+            summary = _summarize_tool_call("commandExecution", params, cwd=cwd)
         elif "fileChange" in method:
             tool_name, title = "fileChange", "Approve File Change"
-            summary = _summarize_tool_call("fileChange", params)
+            summary = _summarize_tool_call("fileChange", params, cwd=cwd)
         else:
             tool_name, title = method, f"Approve {method}"
-            summary = str(params.get("reason") or _summarize_tool_call(method, params))
+            summary = str(params.get("reason") or _summarize_tool_call(method, params, cwd=cwd))
         self._session.register_approval(
             PendingApproval(
                 request_id=req_id,
@@ -546,7 +569,11 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                     self._handle_notification(obj["method"], params)
         finally:
             self._wake_pending_rpcs()
-            exit_code = _kill_process_group(proc, timeout=0.5) if self._stop_event.is_set() else proc.wait()
+            exit_code = (
+                _kill_process_group(proc, timeout=0.5)
+                if self._stop_event.is_set()
+                else _wait_or_kill_process(proc, timeout=1.5)
+            )
             if not self._stop_event.is_set() and self._handshake_done:
                 if self._stderr_thread is not None:
                     self._stderr_thread.join(timeout=1.0)
@@ -576,13 +603,13 @@ class CodexExecAdapter(_BaseChatAdapter):
     def validate_steer(self) -> None:
         raise ValidationError("Mid-turn steer requires codex app-server")
 
-    def steer(self, text: str) -> None:
+    def steer(self, text: str, attachments: Optional[List[Attachment]] = None) -> None:
         raise ValidationError("Mid-turn steer requires codex app-server")
 
     def rewind(self, anchor: Optional[str] = None) -> bool:
         return False
 
-    def _build_argv(self) -> List[str]:
+    def _build_argv(self, attachments: Optional[List[Attachment]] = None) -> List[str]:
         codex_bin = resolve_binary("codex")
         if not codex_bin:
             raise ValidationError("Executable not found on PATH: codex")
@@ -594,23 +621,31 @@ class CodexExecAdapter(_BaseChatAdapter):
             perm_flags.extend(["--sandbox", "read-only"])
         if rec.reasoning_effort:
             perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
+        image_flags: List[str] = []
+        for att in attachments or []:
+            image_flags.extend(["--image", att.disk_path])
         if rec.provider_session_id:
             argv = [codex_bin, "exec", "resume", "--json"]
             if rec.model:
                 argv.extend(["--model", rec.model])
-            return argv + perm_flags + [rec.provider_session_id, "-"]
+            return argv + perm_flags + image_flags + [rec.provider_session_id, "-"]
         argv = [codex_bin, "exec", "--json", "--cd", rec.cwd]
         if rec.model:
             argv.extend(["--model", rec.model])
-        return argv + perm_flags + ["-"]
+        return argv + perm_flags + image_flags + ["-"]
 
-    def send_user_message(self, text: str, user_msg_id: Optional[str] = None) -> None:
+    def send_user_message(
+        self,
+        text: str,
+        user_msg_id: Optional[str] = None,
+        attachments: Optional[List[Attachment]] = None,
+    ) -> None:
         with self._lock:
             if (self._proc is not None and self._proc.poll() is None) or (
                 self._worker is not None and self._worker.is_alive()
             ):
                 raise ConflictError("Turn already running")
-            argv = self._build_argv()
+            argv = self._build_argv(attachments=attachments)
             worker = threading.Thread(
                 target=self._run_turn,
                 args=(argv, text),
@@ -704,7 +739,7 @@ class CodexExecAdapter(_BaseChatAdapter):
         turn_completed = False
         try:
             if proc.stdin is not None:
-                proc.stdin.write(text)
+                proc.stdin.write(text or " ")
                 proc.stdin.close()
             for obj in _iter_json_stream(proc.stdout, self._stop_event):
                 if self._handle_exec_event(obj, item_msgs):
@@ -712,7 +747,11 @@ class CodexExecAdapter(_BaseChatAdapter):
         except OSError:
             pass
         finally:
-            code = _kill_process_group(proc, timeout=0.5) if self._stop_event.is_set() else proc.wait()
+            code = (
+                _kill_process_group(proc, timeout=0.5)
+                if self._stop_event.is_set()
+                else _wait_or_kill_process(proc, timeout=1.5)
+            )
             stderr_thread.join(timeout=1.0)
             _close_proc_pipes(proc)
             with stderr_lock:

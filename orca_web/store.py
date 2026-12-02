@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 import uuid
 
 from .models import (
+    Attachment,
     ChatMessage,
     PermissionMode,
     Repo,
@@ -54,7 +55,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     reasoning_effort TEXT NOT NULL DEFAULT '',
     permission_mode TEXT NOT NULL DEFAULT 'default',
     title_source TEXT NOT NULL DEFAULT 'default',
-    updated_at TEXT NOT NULL DEFAULT ''
+    updated_at TEXT NOT NULL DEFAULT '',
+    resolved_model TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -71,6 +73,19 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session_seq
     ON chat_messages(session_id, seq);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    disk_path TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_session_created
+    ON attachments(session_id, created_at);
 """
 
 _SESSION_V2_COLUMNS = (
@@ -81,6 +96,7 @@ _SESSION_V2_COLUMNS = (
     ("permission_mode", "TEXT NOT NULL DEFAULT 'default'"),
     ("title_source", "TEXT NOT NULL DEFAULT 'default'"),
     ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ("resolved_model", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _UPDATABLE_SESSION_FIELDS = frozenset(
@@ -89,6 +105,7 @@ _UPDATABLE_SESSION_FIELDS = frozenset(
         "mode",
         "provider_session_id",
         "model",
+        "resolved_model",
         "reasoning_effort",
         "permission_mode",
         "title_source",
@@ -144,6 +161,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         permission_mode=row["permission_mode"] or PermissionMode.DEFAULT.value,
         title_source=row["title_source"] or "default",
         updated_at=row["updated_at"] or created_at,
+        resolved_model=row["resolved_model"] or "",
     )
 
 
@@ -167,6 +185,18 @@ def _row_to_chat_message(row: sqlite3.Row) -> ChatMessage:
         content=row["content"],
         metadata=_parse_metadata_json(row["metadata_json"]),
         status=row["status"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_attachment(row: sqlite3.Row) -> Attachment:
+    return Attachment(
+        id=row["id"],
+        session_id=row["session_id"],
+        filename=row["filename"],
+        media_type=row["media_type"],
+        size=int(row["size"]),
+        disk_path=row["disk_path"],
         created_at=row["created_at"],
     )
 
@@ -384,8 +414,8 @@ class Store:
                     "INSERT INTO sessions ("
                     "id, worktree_id, title, agent_type, command, cwd, tmux_session, "
                     "env_overrides_json, created_at, mode, provider_session_id, model, "
-                    "reasoning_effort, permission_mode, title_source, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "reasoning_effort, permission_mode, title_source, updated_at, resolved_model"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -403,6 +433,7 @@ class Store:
                         record.permission_mode,
                         record.title_source,
                         updated_at,
+                        record.resolved_model,
                     ),
                 )
             return record
@@ -470,6 +501,14 @@ class Store:
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM chat_messages WHERE id = ?", (msg_id,)
+            ).fetchone()
+            return _row_to_chat_message(row) if row is not None else None
+
+    def get_last_chat_message(self, session_id: str) -> Optional[ChatMessage]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq DESC, created_at DESC LIMIT 1",
+                (session_id,),
             ).fetchone()
             return _row_to_chat_message(row) if row is not None else None
 
@@ -580,3 +619,43 @@ class Store:
                     (now, session_id),
                 )
             return cur.rowcount
+
+    def create_attachment(self, attachment: Attachment) -> Attachment:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO attachments "
+                    "(id, session_id, filename, media_type, size, disk_path, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        attachment.id,
+                        attachment.session_id,
+                        attachment.filename,
+                        attachment.media_type,
+                        attachment.size,
+                        attachment.disk_path,
+                        attachment.created_at,
+                    ),
+                )
+        return attachment
+
+    def get_attachment(self, attachment_id: str) -> Optional[Attachment]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM attachments WHERE id = ?", (attachment_id,)
+            ).fetchone()
+            return _row_to_attachment(row) if row is not None else None
+
+    def list_attachments_for_session(self, session_id: str) -> List[Attachment]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM attachments WHERE session_id = ? ORDER BY created_at ASC",
+                (session_id,),
+            ).fetchall()
+            return [_row_to_attachment(r) for r in rows]
+
+    def delete_attachment(self, attachment_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
+            return cur.rowcount > 0

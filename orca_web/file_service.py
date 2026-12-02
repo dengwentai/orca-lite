@@ -74,8 +74,11 @@ def infer_language(filename: str) -> str:
 
 
 def _is_inside_git_dir(root: Path, resolved: Path) -> bool:
-    git_dir = root / ".git"
-    return resolved == git_dir or git_dir in resolved.parents
+    try:
+        rel = resolved.relative_to(root)
+    except ValueError:
+        return False
+    return any(part.lower() == ".git" for part in rel.parts)
 
 
 def _resolve_inside(
@@ -109,7 +112,7 @@ def _resolve_inside(
         if not allow_root:
             raise ValidationError("File path is required")
         return root, root, ""
-    if parts[0] == ".git":
+    if any(part.lower() == ".git" for part in parts):
         raise ValidationError("Access to .git directory is forbidden", status_code=403)
 
     rel_posix = PurePosixPath(*parts).as_posix()
@@ -166,7 +169,7 @@ def list_directory(worktree_path: str, rel_dir: str = "") -> Dict[str, Any]:
         with os.scandir(target) as it:
             for entry in it:
                 name = entry.name
-                if name in _ALWAYS_SKIP_DIRS:
+                if name.lower() in _ALWAYS_SKIP_DIRS:
                     continue
                 entry_path = Path(entry.path)
                 try:
@@ -237,7 +240,7 @@ def _match_score(path_str: str, query_lower: str) -> Optional[Tuple[int, int, st
 def _walk_fallback_files(root: Path, max_files: int = 4000) -> List[str]:
     results: List[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _ALWAYS_SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d.lower() not in _ALWAYS_SKIP_DIRS]
         rel_dir = Path(dirpath).resolve().relative_to(root)
         for fname in filenames:
             rel_path = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
@@ -277,7 +280,7 @@ def search_files(worktree_path: str, query: str = "", limit: int = 60) -> Dict[s
     query_lower = query.strip().lower()
     scored: List[Tuple[Tuple[int, int, str], str]] = []
     for rel_path in raw_paths:
-        if rel_path == ".git" or rel_path.startswith(".git/"):
+        if any(part.lower() == ".git" for part in rel_path.replace("\\", "/").split("/")):
             continue
         score = _match_score(rel_path, query_lower)
         if score is not None:

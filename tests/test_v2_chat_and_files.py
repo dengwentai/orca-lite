@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -108,7 +109,11 @@ for raw in sys.stdin:
         continue
 
     turn_num += 1
-    user_text = (msg.get("message") or {{}}).get("content", "")
+    raw_content = (msg.get("message") or {{}}).get("content", "")
+    if isinstance(raw_content, list):
+        user_text = " ".join(b.get("text", "") for b in raw_content if isinstance(b, dict) and b.get("type") == "text")
+    else:
+        user_text = str(raw_content)
 
     emit({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 0, "content_block": {{"type": "thinking", "thinking": ""}}}}}})
     emit({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "thinking_delta", "thinking": "Inspecting workspace..."}}}}}})
@@ -136,7 +141,11 @@ for raw in sys.stdin:
                 }})
                 break
             if steer_obj.get("type") == "user":
-                steer_text = (steer_obj.get("message") or {{}}).get("content", "")
+                raw_steer = (steer_obj.get("message") or {{}}).get("content", "")
+                if isinstance(raw_steer, list):
+                    steer_text = " ".join(b.get("text", "") for b in raw_steer if isinstance(b, dict) and b.get("type") == "text")
+                else:
+                    steer_text = str(raw_steer)
                 emit({{
                     "type": "assistant",
                     "uuid": f"asst_uuid_{{turn_num}}",
@@ -305,7 +314,8 @@ for raw in sys.stdin:
         turn_counter += 1
         turn_id = f"turn_{{turn_counter}}"
         inp = params.get("input") or []
-        user_text = inp[0].get("text", "") if inp else ""
+        user_text = " ".join(item.get("text", "") for item in inp if isinstance(item, dict) and item.get("type") == "text")
+        has_image = any(isinstance(item, dict) and item.get("type") == "localImage" for item in inp)
         emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"turn": {{"id": turn_id}}}}}})
         emit({{"jsonrpc": "2.0", "method": "turn/started", "params": {{"turn": {{"id": turn_id}}}}}})
 
@@ -325,7 +335,7 @@ for raw in sys.stdin:
                     break
                 if next_msg.get("method") == "turn/steer":
                     steer_inp = (next_msg.get("params") or {{}}).get("input") or []
-                    steer_text = steer_inp[0].get("text", "") if steer_inp else ""
+                    steer_text = " ".join(item.get("text", "") for item in steer_inp if isinstance(item, dict) and item.get("type") == "text")
                     emit({{"jsonrpc": "2.0", "id": next_msg.get("id"), "result": {{"ok": True}}}})
                     emit({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"itemId": "it_long", "delta": " Steered: " + steer_text}}}})
                     emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": "it_long", "type": "agentMessage", "text": "Running long task... Steered: " + steer_text}}}}}})
@@ -333,9 +343,9 @@ for raw in sys.stdin:
                     break
             continue
 
-        if "SIMPLE_REPLY" in user_text:
+        if "SIMPLE_REPLY" in user_text or (has_image and not user_text):
             emit({{"jsonrpc": "2.0", "method": "item/started", "params": {{"item": {{"id": f"it_s_{{turn_counter}}", "type": "agentMessage"}}}}}})
-            emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": f"it_s_{{turn_counter}}", "type": "agentMessage", "text": "Reply: " + user_text}}}}}})
+            emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": f"it_s_{{turn_counter}}", "type": "agentMessage", "text": "Reply: " + (user_text or "image")}}}}}})
             emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": turn_id, "status": "completed"}}}}}})
             continue
 
@@ -495,6 +505,24 @@ class V2BackendTestBase(unittest.TestCase):
         parsed = json.loads(data.decode("utf-8")) if "application/json" in ctype else data.decode("utf-8", errors="replace")
         return resp.status, resp_headers, parsed
 
+    def request_bytes(
+        self,
+        method: str,
+        path: str,
+        headers: Optional[Dict[str, str]] = None,
+        auth: bool = True,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        req_headers = dict(headers or {})
+        if auth and "X-Orca-Token" not in req_headers:
+            req_headers["X-Orca-Token"] = self.auth_token
+        conn.request(method, path, headers=req_headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, resp_headers, data
+
     def drain_until(
         self,
         ws: RawWSClient,
@@ -592,7 +620,8 @@ class TestV2ClaudeChat(V2BackendTestBase):
             self.assertEqual(status, 200)
             self.assertEqual(len(msg_state["pending_approvals"]), 1)
             self.assertEqual(msg_state["session"]["provider_session_id"], "claude_sess_98765")
-            self.assertEqual(msg_state["session"]["model"], "claude-sonnet-4-6")
+            self.assertEqual(msg_state["session"]["model"], "")
+            self.assertEqual(msg_state["session"]["resolved_model"], "claude-sonnet-4-6")
 
             status, _, appr_resp = self.request(
                 "POST",
@@ -742,7 +771,8 @@ class TestV2CodexAppServerAndFallback(V2BackendTestBase):
 
             _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
             self.assertEqual(state["session"]["provider_session_id"], "thr_codex_01")
-            self.assertEqual(state["session"]["model"], "gpt-5.4")
+            self.assertEqual(state["session"]["model"], "")
+            self.assertEqual(state["session"]["resolved_model"], "gpt-5.4")
             texts = [m["content"] for m in state["messages"] if m["role"] == "assistant" and m["kind"] == "text"]
             self.assertIn("All tests passed!", texts)
             tool_msg = next(m for m in state["messages"] if m["kind"] == "tool_use")
@@ -1424,7 +1454,7 @@ sys.exit(1)
                 body={"text": "Concurrent turn"},
             )
             self.assertEqual(status_conflict, 409)
-            self.assertIn("already running", conflict_body["error"].lower())
+            self.assertIn("already in progress", conflict_body["error"].lower())
 
             self.drain_until(
                 ws_chat,
@@ -2178,6 +2208,537 @@ for raw in sys.stdin:
         finally:
             ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
+
+
+class TestV4AttachmentsAndReviewFixes(V2BackendTestBase):
+    _SAMPLE_PNG = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    _SAMPLE_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    _SAMPLE_WEBP = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x000\x01\x00\x9d\x01*\x01\x00\x01\x00\x00"
+    _SAMPLE_GIF = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+
+    def test_image_attachment_upload_validation_serving_and_cleanup(self) -> None:
+        _create_mock_claude(self.fake_bin, self.tmp_dir / "cl_att_crud.jsonl")
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        png_b64 = base64.b64encode(self._SAMPLE_PNG).decode("ascii")
+        st_up, _, up_body = self.request(
+            "POST",
+            f"/api/sessions/{sid}/attachments",
+            body={"filename": "../dir/shot.png", "media_type": "image/png", "data_base64": png_b64},
+        )
+        self.assertEqual(st_up, 201)
+        att = up_body["attachment"]
+        att_id = att["id"]
+        self.assertEqual(att["session_id"], sid)
+        self.assertEqual(att["filename"], "shot.png")
+        self.assertEqual(att["media_type"], "image/png")
+        self.assertEqual(att["size"], len(self._SAMPLE_PNG))
+        self.assertEqual(att["url"], f"/api/attachments/{att_id}")
+        self.assertNotIn("disk_path", att)
+
+        db_att = self.app.store.get_attachment(att_id)
+        self.assertIsNotNone(db_att)
+        assert db_att is not None
+        disk_file = Path(db_att.disk_path)
+        self.assertTrue(disk_file.is_file())
+        self.assertEqual(stat.S_IMODE(disk_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(disk_file.parent.stat().st_mode), 0o700)
+
+        st_unauth, _, _ = self.request_bytes("GET", f"/api/attachments/{att_id}", auth=False)
+        self.assertEqual(st_unauth, 401)
+
+        st_get, hdrs, raw_bytes = self.request_bytes("GET", f"/api/attachments/{att_id}", auth=True)
+        self.assertEqual(st_get, 200)
+        self.assertEqual(raw_bytes, self._SAMPLE_PNG)
+        self.assertEqual(hdrs.get("content-type"), "image/png")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(hdrs.get("cache-control"), "private, max-age=3600")
+
+        st_bad_mime, _, _ = self.request(
+            "POST",
+            f"/api/sessions/{sid}/attachments",
+            body={"media_type": "image/svg+xml", "data_base64": base64.b64encode(b"<svg/>").decode("ascii")},
+        )
+        self.assertEqual(st_bad_mime, 400)
+
+        st_bad_magic, _, _ = self.request(
+            "POST",
+            f"/api/sessions/{sid}/attachments",
+            body={
+                "media_type": "image/png",
+                "data_base64": base64.b64encode(self._SAMPLE_JPEG).decode("ascii"),
+            },
+        )
+        self.assertEqual(st_bad_magic, 400)
+
+        st_bad_b64, _, _ = self.request(
+            "POST",
+            f"/api/sessions/{sid}/attachments",
+            body={"media_type": "image/png", "data_base64": "%%%not-base64%%%"},
+        )
+        self.assertEqual(st_bad_b64, 400)
+
+        st_webp, _, webp_body = self.request(
+            "POST",
+            f"/api/sessions/{sid}/attachments",
+            body={"media_type": "image/webp", "data_base64": base64.b64encode(self._SAMPLE_WEBP).decode("ascii")},
+        )
+        self.assertEqual(st_webp, 201)
+        webp_id = webp_body["attachment"]["id"]
+        webp_path = Path(self.app.store.get_attachment(webp_id).disk_path)
+        self.assertTrue(webp_path.is_file())
+
+        st_del_att, _, del_att = self.request("DELETE", f"/api/attachments/{att_id}")
+        self.assertEqual(st_del_att, 200)
+        self.assertTrue(del_att["ok"])
+        self.assertFalse(disk_file.exists())
+        st_missing, _, _ = self.request_bytes("GET", f"/api/attachments/{att_id}")
+        self.assertEqual(st_missing, 404)
+
+        st_del_sess, _, _ = self.request("DELETE", f"/api/sessions/{sid}")
+        self.assertEqual(st_del_sess, 200)
+        self.assertFalse(webp_path.exists())
+        self.assertIsNone(self.app.store.get_attachment(webp_id))
+
+        mem_app = OrcaApp(db_path=":memory:", static_dir=str(self.static_dir), auth_required=False, quiet=True)
+        temp_att_dir = mem_app.attachments_dir
+        self.assertTrue(temp_att_dir.is_dir())
+        mem_app.close()
+        self.assertFalse(temp_att_dir.exists())
+
+    def test_claude_send_steer_and_image_only_with_attachments(self) -> None:
+        log_file = self.tmp_dir / "claude_img_log.jsonl"
+        _create_mock_claude(self.fake_bin, log_file)
+
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        status, _, other = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
+        )
+        self.assertEqual(status, 201)
+        other_sid = other["session"]["id"]
+
+        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws_chat.recv_json(timeout=3.0)
+            png_b64 = base64.b64encode(self._SAMPLE_PNG).decode("ascii")
+            gif_b64 = base64.b64encode(self._SAMPLE_GIF).decode("ascii")
+
+            _, _, up1 = self.request(
+                "POST",
+                f"/api/sessions/{sid}/attachments",
+                body={"filename": "dashboard.png", "media_type": "image/png", "data_base64": png_b64},
+            )
+            att1_id = up1["attachment"]["id"]
+
+            _, _, up2 = self.request(
+                "POST",
+                f"/api/sessions/{sid}/attachments",
+                body={"filename": "spinner.gif", "media_type": "image/gif", "data_base64": gif_b64},
+            )
+            att2_id = up2["attachment"]["id"]
+
+            _, _, up_other = self.request(
+                "POST",
+                f"/api/sessions/{other_sid}/attachments",
+                body={"filename": "other.png", "media_type": "image/png", "data_base64": png_b64},
+            )
+            other_att_id = up_other["attachment"]["id"]
+
+            st_cross, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "Cross session", "attachment_ids": [other_att_id]},
+            )
+            self.assertEqual(st_cross, 400)
+
+            st_too_many, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "Too many", "attachment_ids": [att1_id] * 7},
+            )
+            self.assertEqual(st_too_many, 400)
+
+            st_img_only, _, sent_img_only = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "", "attachment_ids": [att1_id]},
+            )
+            self.assertEqual(st_img_only, 202)
+            self.assertEqual(sent_img_only["session"]["title"], "Image: dashboard.png")
+            self.assertEqual(len(sent_img_only["message"]["metadata"]["attachments"]), 1)
+            self.assertNotIn("disk_path", sent_img_only["message"]["metadata"]["attachments"][0])
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            st_steer_wait, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "STEER_WAIT inspect screenshot", "attachment_ids": [att1_id]},
+            )
+            self.assertEqual(st_steer_wait, 202)
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "message_delta" and "Working on:" in msg.get("delta", ""),
+                timeout=5.0,
+            )
+
+            st_steer, _, steered = self.request(
+                "POST",
+                f"/api/sessions/{sid}/steer",
+                body={"text": "Check animation", "attachment_ids": [att2_id]},
+            )
+            self.assertEqual(st_steer, 202)
+            self.assertTrue(steered["message"]["metadata"]["steered"])
+            self.assertEqual(steered["message"]["metadata"]["attachments"][0]["id"], att2_id)
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            log_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            user_stdins = [e["msg"] for e in log_entries if e["kind"] == "stdin" and e["msg"].get("type") == "user"]
+            self.assertEqual(
+                user_stdins[0]["message"]["content"],
+                [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": png_b64},
+                    }
+                ],
+            )
+            self.assertEqual(
+                user_stdins[1]["message"]["content"],
+                [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": png_b64},
+                    },
+                    {"type": "text", "text": "STEER_WAIT inspect screenshot"},
+                ],
+            )
+            steer_entry = next(e["msg"] for e in log_entries if e["kind"] == "steer_stdin")
+            self.assertEqual(
+                steer_entry["message"]["content"],
+                [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/gif", "data": gif_b64},
+                    },
+                    {"type": "text", "text": "Check animation"},
+                ],
+            )
+        finally:
+            ws_chat.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+            self.request("DELETE", f"/api/sessions/{other_sid}")
+
+    def test_codex_app_server_and_exec_image_attachments(self) -> None:
+        log_file = self.tmp_dir / "codex_img_log.jsonl"
+        _create_mock_codex_app_server(self.fake_bin, log_file)
+
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws_chat.recv_json(timeout=3.0)
+            png_b64 = base64.b64encode(self._SAMPLE_PNG).decode("ascii")
+            _, _, up1 = self.request(
+                "POST",
+                f"/api/sessions/{sid}/attachments",
+                body={"filename": "diagram.png", "media_type": "image/png", "data_base64": png_b64},
+            )
+            att1_id = up1["attachment"]["id"]
+            att1_record = self.app.store.get_attachment(att1_id)
+            assert att1_record is not None
+
+            st_img, _, sent_img = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "", "attachment_ids": [att1_id]},
+            )
+            self.assertEqual(st_img, 202)
+            self.assertEqual(sent_img["session"]["title"], "Image: diagram.png")
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            st_wait, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "STEER_WAIT review diagram", "attachment_ids": [att1_id]},
+            )
+            self.assertEqual(st_wait, 202)
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "message_delta" and "Running long task" in msg.get("delta", ""),
+                timeout=5.0,
+            )
+
+            ws_chat.send_json({"type": "steer", "text": "Check colors", "attachment_ids": [att1_id]})
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            log_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            turn_starts = [e["msg"] for e in log_entries if e["kind"] == "rpc" and e["msg"].get("method") == "turn/start"]
+            self.assertEqual(
+                turn_starts[0]["params"]["input"],
+                [{"type": "localImage", "path": att1_record.disk_path}],
+            )
+            self.assertEqual(
+                turn_starts[1]["params"]["input"],
+                [
+                    {"type": "text", "text": "STEER_WAIT review diagram"},
+                    {"type": "localImage", "path": att1_record.disk_path},
+                ],
+            )
+            steer_rpc = next(e["msg"] for e in log_entries if e["kind"] == "rpc" and e["msg"].get("method") == "turn/steer")
+            self.assertEqual(
+                steer_rpc["params"]["input"],
+                [
+                    {"type": "text", "text": "Check colors"},
+                    {"type": "localImage", "path": att1_record.disk_path},
+                ],
+            )
+
+            live = self.app.chat_manager.get(sid)
+            assert live is not None
+            exec_adapter = CodexExecAdapter(live)
+            exec_argv = exec_adapter._build_argv(attachments=[att1_record])
+            self.assertIn("--image", exec_argv)
+            img_idx = exec_argv.index("--image")
+            self.assertEqual(exec_argv[img_idx + 1], att1_record.disk_path)
+        finally:
+            ws_chat.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_review_regressions_concurrency_rollback_resolved_model_interrupt_and_refresh(self) -> None:
+        log_file = self.tmp_dir / "claude_review_log.jsonl"
+        _create_mock_claude(self.fake_bin, log_file)
+
+        status, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
+        )
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws_chat.recv_json(timeout=3.0)
+            st_send, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "NEED_APPROVAL refactor"},
+            )
+            self.assertEqual(st_send, 202)
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "needs_input",
+                timeout=6.0,
+            )
+
+            msgs_before = self.app.store.list_chat_messages(sid)
+            st_409, _, err_409 = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "Concurrent while needs_input"},
+            )
+            self.assertEqual(st_409, 409)
+            self.assertIn("already in progress", err_409["error"].lower())
+            self.assertEqual(
+                [m.id for m in self.app.store.list_chat_messages(sid)],
+                [m.id for m in msgs_before],
+            )
+
+            st_intr, _, _ = self.request("POST", f"/api/sessions/{sid}/interrupt", body={})
+            self.assertEqual(st_intr, 200)
+            after_intr_evs = self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+            self.assertTrue(
+                any(e.get("type") == "approval_resolved" and e.get("decision") == "deny" for e in after_intr_evs)
+            )
+
+            log_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            appr_reply = next(e for e in log_entries if e["kind"] == "approval_reply")
+            self.assertEqual(appr_reply["msg"]["response"]["response"]["behavior"], "deny")
+            self.assertEqual(appr_reply["msg"]["response"]["response"]["message"], "Interrupted by user")
+
+            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
+            self.assertEqual(state["session"]["model"], "")
+            self.assertEqual(state["session"]["resolved_model"], "claude-sonnet-4-6")
+            self.assertEqual(state["pending_approvals"], [])
+
+            st_git_upper, _, _ = self.request("GET", f"/api/worktrees/{self.wt_id}/file?path=.GIT/config")
+            self.assertEqual(st_git_upper, 403)
+            st_git_put, _, _ = self.request(
+                "PUT",
+                f"/api/worktrees/{self.wt_id}/file",
+                body={"path": ".GiT/config", "content": "x"},
+            )
+            self.assertEqual(st_git_put, 403)
+        finally:
+            ws_chat.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+        class _FailingAdapter(_BaseChatAdapter):
+            def is_alive(self) -> bool:
+                return True
+
+            def start(self) -> None:
+                pass
+
+            def send_user_message(
+                self,
+                text: str,
+                user_msg_id: Optional[str] = None,
+                attachments: Optional[List[Any]] = None,
+            ) -> None:
+                raise RuntimeError("boom write failed")
+
+        fail_sess = self.app.chat_manager.create_session(
+            worktree_id=self.wt_id,
+            cwd=str(self.repo_dir),
+            agent_type="claude",
+            check_binary=False,
+        )
+        self.app.store.create_session(fail_sess.record)
+        try:
+            fail_sess._adapter = _FailingAdapter()
+            with self.assertRaises(RuntimeError):
+                fail_sess.send_user_message("Should rollback completely")
+            self.assertEqual(self.app.store.list_chat_messages(fail_sess.record.id), [])
+            self.assertEqual(fail_sess.status, SessionStatus.IDLE)
+        finally:
+            self.app.chat_manager.terminate_session(fail_sess.record.id)
+            self.app.store.delete_session(fail_sess.record.id)
+
+        _write_executable(
+            self.fake_bin / "claude",
+            """#!/usr/bin/python3
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("2.1.400 (Claude Code)", flush=True)
+    sys.exit(0)
+sys.exit(1)
+""",
+        )
+        st_h1, _, h1 = self.request("GET", "/api/health?refresh=1")
+        self.assertEqual(st_h1, 200)
+        self.assertEqual(h1["available_models"]["claude"], [])
+
+        _write_executable(
+            self.fake_bin / "claude",
+            """#!/usr/bin/python3
+import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("2.1.401 (Claude Code)", flush=True)
+    sys.exit(0)
+raw = sys.stdin.readline()
+req = json.loads(raw)
+payload = json.dumps({
+    "type": "control_response",
+    "response": {
+        "subtype": "success",
+        "request_id": req.get("request_id", ""),
+        "response": {
+            "models": [
+                {
+                    "value": "opus",
+                    "displayName": "Opus",
+                    "resolvedModel": "claude-opus-5-5",
+                    "supportedEffortLevels": ["high"],
+                }
+            ]
+        },
+    },
+}) + "\\n"
+os.write(1, payload.encode("utf-8"))
+sys.stdin.read()
+""",
+        )
+        dup_sess = self.app.chat_manager.create_session(
+            worktree_id=self.wt_id,
+            cwd=str(self.repo_dir),
+            agent_type="claude",
+            model="claude-opus-5-5",
+            check_binary=False,
+        )
+        self.app.store.create_session(dup_sess.record)
+        try:
+            st_h2, _, h2 = self.request("GET", "/api/health?refresh=1")
+            self.assertEqual(st_h2, 200)
+            claude_ids = [m["id"] for m in h2["available_models"]["claude"]]
+            self.assertIn("opus", claude_ids)
+            self.assertNotIn("claude-opus-5-5", claude_ids)
+            self.assertIn("2.1.401", h2["cli_capabilities"]["claude"]["version"])
+        finally:
+            self.app.chat_manager.terminate_session(dup_sess.record.id)
+            self.app.store.delete_session(dup_sess.record.id)
+
+        st_wt, _, wt_body = self.request(
+            "POST",
+            f"/api/repos/{self.repo_id}/worktrees",
+            body={"branch": "stale-wt-branch"},
+        )
+        self.assertEqual(st_wt, 201)
+        stale_wt = wt_body["worktree"]
+        st_stale_s, _, stale_s_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": stale_wt["id"], "agent_type": "claude"},
+        )
+        self.assertEqual(st_stale_s, 201)
+        stale_sid = stale_s_body["session"]["id"]
+        stale_live = self.app.chat_manager.get(stale_sid)
+        assert stale_live is not None
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", stale_wt["path"]],
+            cwd=str(self.repo_dir),
+            check=True,
+            capture_output=True,
+        )
+        st_repos, _, _ = self.request("GET", "/api/repos")
+        self.assertEqual(st_repos, 200)
+        self.assertEqual(stale_live.status, SessionStatus.EXITED)
+        self.assertIsNone(self.app.chat_manager.get(stale_sid))
 
 
 if __name__ == "__main__":

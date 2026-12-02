@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,8 +12,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
+import uuid
 
 from . import __version__, file_service, git_service
 from .chat import (
@@ -22,6 +27,7 @@ from .chat import (
 )
 from .models import (
     AgentType,
+    Attachment,
     NotFoundError,
     OrcaError,
     PermissionMode,
@@ -29,12 +35,22 @@ from .models import (
     SessionRecord,
     SessionStatus,
     ValidationError,
+    utc_now_iso,
 )
 from .pty_manager import DEFAULT_IDLE_THRESHOLD, PtyManager, detect_agents, format_pty_input
 from .store import Store
 from .websocket import EventHub, WebSocketError, accept_websocket, verify_origin
 
-_MAX_BODY_BYTES = 2 * 1024 * 1024
+_MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+_MAX_ATTACHMENT_BODY_BYTES = 15 * 1024 * 1024
+_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+_MAX_ATTACHMENTS_PER_MESSAGE = 6
+_ALLOWED_IMAGE_TYPES: Dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 _MUTATING_METHODS = frozenset({"POST", "DELETE", "PUT", "PATCH"})
 _TOKEN_LOG_RE = re.compile(r"([?&]token=)[^&\s\"']+", re.IGNORECASE)
 _VALID_SESSION_MODES = {m.value for m in SessionMode}
@@ -102,6 +118,44 @@ def _parse_bool(value: Optional[str], default: bool = False) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _matches_image_magic(media_type: str, data: bytes) -> bool:
+    if media_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if media_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if media_type == "image/gif":
+        return data.startswith(b"GIF87a") or data.startswith(b"GIF89a")
+    if media_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _sanitize_attachment_filename(raw: Optional[str], ext: str) -> str:
+    fallback = f"image{ext}"
+    if not isinstance(raw, str):
+        return fallback
+    cleaned = raw.replace("\\", "/").split("/")[-1]
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", cleaned).strip()
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned[:128]
+
+
+def _validate_attachment_ids(raw: Any) -> Optional[List[str]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValidationError("attachment_ids must be a list")
+    if len(raw) > _MAX_ATTACHMENTS_PER_MESSAGE:
+        raise ValidationError(f"At most {_MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message")
+    result: List[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValidationError("attachment_ids must contain non-empty strings")
+        result.append(item.strip())
+    return result
+
+
 class OrcaApp:
     def __init__(
         self,
@@ -114,6 +168,16 @@ class OrcaApp:
         quiet: bool = False,
     ) -> None:
         self.store = Store(db_path)
+        self._temp_attachments_dir: Optional[Path] = None
+        if db_path == ":memory:":
+            self._temp_attachments_dir = Path(tempfile.mkdtemp(prefix="orca_att_"))
+            try:
+                os.chmod(self._temp_attachments_dir, 0o700)
+            except OSError:
+                pass
+            self.attachments_dir = self._temp_attachments_dir
+        else:
+            self.attachments_dir = Path(db_path).expanduser().resolve().parent / "attachments"
         self.static_dir = Path(static_dir).resolve()
         self.auth_required = auth_required
         if auth_required:
@@ -168,6 +232,104 @@ class OrcaApp:
             return False
         return hmac.compare_digest(candidate, self.auth_token)
 
+    def create_attachment(
+        self,
+        session_id: str,
+        media_type: str,
+        data_base64: str,
+        filename: Optional[str] = None,
+    ) -> Attachment:
+        if self.store.get_session(session_id) is None:
+            raise NotFoundError(f"Session not found: {session_id}")
+        clean_type = media_type.strip().lower() if isinstance(media_type, str) else ""
+        ext = _ALLOWED_IMAGE_TYPES.get(clean_type)
+        if ext is None:
+            raise ValidationError(
+                "Unsupported image media_type; allowed: image/png, image/jpeg, image/webp, image/gif"
+            )
+        if not isinstance(data_base64, str) or not data_base64.strip():
+            raise ValidationError("data_base64 is required")
+        compact_b64 = "".join(data_base64.split())
+        try:
+            raw_bytes = base64.b64decode(compact_b64, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValidationError("Invalid base64 image data") from exc
+        if not raw_bytes:
+            raise ValidationError("Attachment data cannot be empty")
+        if len(raw_bytes) > _MAX_ATTACHMENT_BYTES:
+            raise ValidationError("Attachment exceeds maximum size of 10MB")
+        if not _matches_image_magic(clean_type, raw_bytes):
+            raise ValidationError("Image bytes do not match declared media_type")
+
+        safe_name = _sanitize_attachment_filename(filename, ext)
+        att_id = uuid.uuid4().hex[:12]
+        session_dir = self.attachments_dir / session_id
+        self.attachments_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.attachments_dir, 0o700)
+        except OSError:
+            pass
+        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(session_dir, 0o700)
+        except OSError:
+            pass
+
+        disk_path = session_dir / f"{att_id}{ext}"
+        fd = os.open(str(disk_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+                fh.flush()
+        except Exception:
+            try:
+                os.unlink(disk_path)
+            except OSError:
+                pass
+            raise
+        try:
+            os.chmod(disk_path, 0o600)
+        except OSError:
+            pass
+
+        att = Attachment(
+            id=att_id,
+            session_id=session_id,
+            filename=safe_name,
+            media_type=clean_type,
+            size=len(raw_bytes),
+            disk_path=str(disk_path),
+            created_at=utc_now_iso(),
+        )
+        try:
+            return self.store.create_attachment(att)
+        except Exception:
+            self.cleanup_attachment_file(str(disk_path))
+            raise
+
+    def cleanup_attachment_file(self, disk_path: str) -> None:
+        if not disk_path:
+            return
+        target = Path(disk_path)
+        try:
+            if target.exists():
+                target.unlink()
+        except OSError:
+            pass
+        parent = target.parent
+        if parent != self.attachments_dir:
+            try:
+                parent.rmdir()
+            except OSError:
+                pass
+
+    def cleanup_session_attachments(self, session_id: str) -> None:
+        for att in self.store.list_attachments_for_session(session_id):
+            self.cleanup_attachment_file(att.disk_path)
+        session_dir = self.attachments_dir / session_id
+        if session_dir.is_dir():
+            shutil.rmtree(session_dir, ignore_errors=True)
+
     def hydrate_repo(self, repo_id: str) -> Dict[str, Any]:
         repo = self.store.get_repo(repo_id)
         if repo is None:
@@ -175,6 +337,17 @@ class OrcaApp:
         if Path(repo.path).is_dir():
             try:
                 live_wts = git_service.list_worktrees(repo.path)
+                live_paths = {item["path"] for item in live_wts}
+                for existing_wt in self.store.list_worktrees(repo.id):
+                    if existing_wt.path not in live_paths:
+                        for rec in self.store.list_sessions(existing_wt.id):
+                            self.chat_manager.terminate_session(rec.id)
+                            self.pty_manager.terminate_session(
+                                rec.id, kill_tmux=True, tmux_session=rec.tmux_session
+                            )
+                            self.cleanup_session_attachments(rec.id)
+                        self.chat_manager.terminate_for_worktree(existing_wt.id)
+                        self.pty_manager.terminate_for_worktree(existing_wt.id, kill_tmux=True)
                 worktrees = self.store.sync_worktrees(repo.id, live_wts)
             except OrcaError:
                 worktrees = self.store.list_worktrees(repo.id)
@@ -201,6 +374,8 @@ class OrcaApp:
         self.chat_manager.shutdown_all()
         self.pty_manager.shutdown_all()
         self.store.close()
+        if self._temp_attachments_dir is not None:
+            shutil.rmtree(self._temp_attachments_dir, ignore_errors=True)
 
 
 class OrcaHTTPServer(ThreadingHTTPServer):
@@ -294,7 +469,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self) -> Dict[str, Any]:
+    def _read_json_body(self, max_bytes: int = _MAX_JSON_BODY_BYTES) -> Dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
             self._request_body_consumed = True
@@ -303,7 +478,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             length = int(raw_len)
         except ValueError as exc:
             raise ValidationError("Invalid Content-Length header") from exc
-        if length < 0 or length > _MAX_BODY_BYTES:
+        if length < 0 or length > max_bytes:
             raise ValidationError("Request body size out of bounds")
         if length == 0:
             self._request_body_consumed = True
@@ -466,8 +641,12 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 msg_type = msg.get("type")
                 try:
                     if msg_type == "send":
-                        text = msg.get("text")
-                        if not isinstance(text, str) or not text.strip():
+                        raw_text = msg.get("text")
+                        text = "" if raw_text is None else raw_text
+                        if not isinstance(text, str):
+                            raise ValidationError("text must be a string")
+                        attachment_ids = _validate_attachment_ids(msg.get("attachment_ids"))
+                        if not text.strip() and not attachment_ids:
                             continue
                         perm = msg.get("permission_mode")
                         model = msg.get("model")
@@ -476,12 +655,17 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                             text,
                             permission_mode=perm if isinstance(perm, str) else None,
                             model=model if isinstance(model, str) else None,
+                            attachment_ids=attachment_ids,
                         )
                     elif msg_type == "steer":
-                        text = msg.get("text")
-                        if not isinstance(text, str) or not text.strip():
+                        raw_text = msg.get("text")
+                        text = "" if raw_text is None else raw_text
+                        if not isinstance(text, str):
+                            raise ValidationError("text must be a string")
+                        attachment_ids = _validate_attachment_ids(msg.get("attachment_ids"))
+                        if not text.strip() and not attachment_ids:
                             continue
-                        app.chat_manager.steer_message(session_id, text)
+                        app.chat_manager.steer_message(session_id, text, attachment_ids=attachment_ids)
                     elif msg_type == "rewind":
                         message_id = msg.get("message_id")
                         if not isinstance(message_id, str) or not message_id.strip():
@@ -608,6 +792,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         app = self._app()
 
         if parts == ["api", "health"] and method == "GET":
+            refresh = _parse_bool(query.get("refresh", [None])[0], default=False)
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -615,8 +800,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     "version": __version__,
                     "tmux_available": bool(app.pty_manager.use_tmux),
                     "detected_agents": [a.to_dict() for a in detect_agents()],
-                    "cli_capabilities": probe_cli_capabilities(),
-                    "available_models": discover_available_models(app.store),
+                    "cli_capabilities": probe_cli_capabilities(force_refresh=refresh),
+                    "available_models": discover_available_models(app.store, force_refresh=refresh),
                     "gateway_env": inspect_gateway_env(),
                 },
             )
@@ -650,6 +835,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     app.pty_manager.terminate_session(
                         rec.id, kill_tmux=True, tmux_session=rec.tmux_session
                     )
+                    app.cleanup_session_attachments(rec.id)
                 app.chat_manager.terminate_for_worktree(wt.id)
                 app.pty_manager.terminate_for_worktree(wt.id, kill_tmux=True)
             app.store.delete_repo(repo_id)
@@ -696,6 +882,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             if not force and Path(wt.path).is_dir():
                 if git_service.get_status(wt.path)["files"]:
                     raise ValidationError("Worktree has uncommitted changes; pass force=true to remove")
+            wt_session_ids = [rec.id for rec in app.store.list_sessions(wt.id)]
             for rec in app.store.list_sessions(wt.id):
                 app.chat_manager.terminate_session(rec.id)
                 app.pty_manager.terminate_session(
@@ -704,6 +891,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             app.chat_manager.terminate_for_worktree(wt.id)
             app.pty_manager.terminate_for_worktree(wt.id, kill_tmux=True)
             git_service.remove_worktree(repo.path, wt.path, force=force)
+            for rec_id in wt_session_ids:
+                app.cleanup_session_attachments(rec_id)
             app.store.delete_worktree(wt.id)
             app.broadcast_sessions_changed()
             self._send_json(HTTPStatus.OK, {"ok": True})
@@ -929,16 +1118,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
 
             chat_live = app.chat_manager.get(sid)
             if chat_live is not None:
-                settings_changed = (
-                    ("permission_mode" in fields and fields["permission_mode"] != chat_live.record.permission_mode)
-                    or ("model" in fields and fields["model"] != chat_live.record.model)
-                    or ("reasoning_effort" in fields and fields["reasoning_effort"] != chat_live.record.reasoning_effort)
-                )
-                if fields:
-                    chat_live.update_record_fields(**fields)
-                if settings_changed and chat_live.status == SessionStatus.IDLE:
-                    chat_live.pause_adapter()
-                summary = chat_live.summary()
+                summary = chat_live.update_settings(**fields) if fields else chat_live.summary()
             else:
                 updated = app.store.update_session(sid, **fields) if fields else existing
                 if updated is None:
@@ -966,10 +1146,62 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 kill_tmux=kill_tmux,
                 tmux_session=db_rec.tmux_session if db_rec is not None else None,
             )
+            app.cleanup_session_attachments(sid)
             app.store.delete_session(sid)
             app.broadcast_sessions_changed()
             self._send_json(HTTPStatus.OK, {"ok": True})
             return
+
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "attachments" and method == "POST":
+            sid = parts[2]
+            if app.store.get_session(sid) is None:
+                raise NotFoundError(f"Session not found: {sid}")
+            body = self._read_json_body(max_bytes=_MAX_ATTACHMENT_BODY_BYTES)
+            media_type = body.get("media_type")
+            data_base64 = body.get("data_base64")
+            filename = body.get("filename")
+            if not isinstance(media_type, str) or not media_type.strip():
+                raise ValidationError("media_type is required")
+            if not isinstance(data_base64, str) or not data_base64.strip():
+                raise ValidationError("data_base64 is required")
+            if filename is not None and not isinstance(filename, str):
+                raise ValidationError("filename must be a string")
+            att = app.create_attachment(
+                session_id=sid,
+                media_type=media_type,
+                data_base64=data_base64,
+                filename=filename,
+            )
+            self._send_json(HTTPStatus.CREATED, {"attachment": att.to_public_dict()})
+            return
+
+        if len(parts) == 3 and parts[:2] == ["api", "attachments"]:
+            att_id = parts[2]
+            att = app.store.get_attachment(att_id)
+            if att is None:
+                raise NotFoundError(f"Attachment not found: {att_id}")
+            if method == "GET":
+                file_path = Path(att.disk_path)
+                if not file_path.is_file():
+                    raise NotFoundError(f"Attachment file not found: {att_id}")
+                raw = file_path.read_bytes()
+                if self._has_unread_request_body():
+                    self.close_connection = True
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", att.media_type)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "private, max-age=3600")
+                if self.close_connection:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if method == "DELETE":
+                app.store.delete_attachment(att_id)
+                app.cleanup_attachment_file(att.disk_path)
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
 
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "messages":
             sid = parts[2]
@@ -991,9 +1223,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 return
             if method == "POST":
                 body = self._read_json_body()
-                text = body.get("text")
-                if not isinstance(text, str) or not text.strip():
-                    raise ValidationError("text is required")
+                raw_text = body.get("text")
+                text = "" if raw_text is None else raw_text
+                if not isinstance(text, str):
+                    raise ValidationError("text must be a string")
+                attachment_ids = _validate_attachment_ids(body.get("attachment_ids"))
+                if not text.strip() and not attachment_ids:
+                    raise ValidationError("text or attachment_ids is required")
                 perm = body.get("permission_mode")
                 if perm is not None and not isinstance(perm, str):
                     raise ValidationError("permission_mode must be a string")
@@ -1005,6 +1241,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     text,
                     permission_mode=perm,
                     model=model_val,
+                    attachment_ids=attachment_ids,
                 )
                 self._send_json(
                     HTTPStatus.ACCEPTED,
@@ -1015,10 +1252,18 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "steer" and method == "POST":
             sid = parts[2]
             body = self._read_json_body()
-            text = body.get("text")
-            if not isinstance(text, str) or not text.strip():
-                raise ValidationError("text is required")
-            user_msg, summary = app.chat_manager.steer_message(sid, text)
+            raw_text = body.get("text")
+            text = "" if raw_text is None else raw_text
+            if not isinstance(text, str):
+                raise ValidationError("text must be a string")
+            attachment_ids = _validate_attachment_ids(body.get("attachment_ids"))
+            if not text.strip() and not attachment_ids:
+                raise ValidationError("text or attachment_ids is required")
+            user_msg, summary = app.chat_manager.steer_message(
+                sid,
+                text,
+                attachment_ids=attachment_ids,
+            )
             self._send_json(
                 HTTPStatus.ACCEPTED,
                 {"message": user_msg.to_dict(), "session": summary},
