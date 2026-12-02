@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
+from .. import __version__
 from ..models import AgentType, NotFoundError, ValidationError, resolve_binary, utc_now_iso
 from ..store import Store
 from .common import (
@@ -280,7 +281,7 @@ def _probe_codex_models(codex_bin: Optional[str]) -> List[Dict[str, Any]]:
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": "0.2.0"},
+                    "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
                     "capabilities": {"experimentalApi": True},
                 },
             }
@@ -558,7 +559,7 @@ def _probe_codex_skills(codex_bin: Optional[str], cwd: Optional[str]) -> List[Di
             "id": 1,
             "method": "initialize",
             "params": {
-                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": "0.2.0"},
+                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
                 "capabilities": {"experimentalApi": True},
             },
         }

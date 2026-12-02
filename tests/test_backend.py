@@ -258,7 +258,7 @@ class TestAuthAndSecurity(BackendTestBase):
 
         status, _, body = self.request("GET", "/api/health", auth=True)
         self.assertEqual(status, 200)
-        self.assertEqual(body["version"], "0.2.0")
+        self.assertEqual(body["version"], "0.3.0")
 
         ws_rejected = RawWSClient(self.host, self.port, "/ws/events")
         self.assertEqual(ws_rejected.status_code, 401)

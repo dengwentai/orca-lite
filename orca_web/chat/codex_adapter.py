@@ -7,6 +7,7 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from .. import __version__
 from ..models import (
     Attachment,
     ConflictError,
@@ -145,7 +146,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
 
         try:
             init_params = {
-                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": "0.2.0"},
+                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
                 "capabilities": {"experimentalApi": True},
             }
             self._rpc_call("initialize", init_params, timeout=6.0)
