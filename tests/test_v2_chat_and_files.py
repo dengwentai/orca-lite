@@ -555,7 +555,7 @@ class TestV2ClaudeChat(V2BackendTestBase):
 
         status, _, health = self.request("GET", "/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["version"], "0.3.1")
+        self.assertEqual(health["version"], "0.3.2")
         self.assertTrue(health["cli_capabilities"]["claude"]["available"])
         self.assertTrue(health["cli_capabilities"]["claude"]["stream_json"])
         self.assertIn("2.1.302", health["cli_capabilities"]["claude"]["version"])
