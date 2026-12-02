@@ -20,6 +20,7 @@ from .common import (
     _build_agent_env,
     _build_tool_metadata,
     _close_proc_pipes,
+    _extract_subagent_tool_meta,
     _extract_text_blocks,
     _kill_process_group,
     _summarize_tool_call,
@@ -873,10 +874,19 @@ def _parse_claude_transcript_entry(
     rec_type = obj.get("type")
     msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else {}
     content = msg_obj.get("content", obj.get("content"))
+    raw_parent = obj.get("parent_tool_use_id") or obj.get("parentToolUseID")
+    parent_id = raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else ""
+    is_sidechain = bool(obj.get("isSidechain") or parent_id)
     raw_uuid = obj.get("uuid") or msg_obj.get("uuid")
-    uuid_str = raw_uuid.strip() if isinstance(raw_uuid, str) and raw_uuid.strip() else ""
-    base_meta = {"provider_uuid": uuid_str} if uuid_str else {}
+    uuid_str = "" if is_sidechain else (raw_uuid.strip() if isinstance(raw_uuid, str) and raw_uuid.strip() else "")
+    base_meta: Dict[str, Any] = {}
+    if parent_id:
+        base_meta["parent_tool_use_id"] = parent_id
+    elif uuid_str:
+        base_meta["provider_uuid"] = uuid_str
     if rec_type == "user":
+        if is_sidechain:
+            return
         text = _extract_text_blocks(content).strip()
         if text:
             messages.append(
@@ -912,8 +922,14 @@ def _parse_claude_transcript_entry(
                     tname = str(blk.get("name") or "tool")
                     tinput = blk.get("input") if isinstance(blk.get("input"), dict) else {}
                     summary = _summarize_tool_call(tname, tinput, cwd=worktree_path)
-                    extra = dict(base_meta) if base_meta else None
-                    tmeta = _build_tool_metadata(tname, tinput, worktree_path, summary=summary, extra=extra)
+                    extra: Dict[str, Any] = dict(base_meta)
+                    tid = blk.get("id")
+                    if isinstance(tid, str) and tid.strip():
+                        extra["tool_use_id"] = tid.strip()
+                    sub_meta = _extract_subagent_tool_meta(tname, tinput)
+                    if sub_meta:
+                        extra.update(sub_meta)
+                    tmeta = _build_tool_metadata(tname, tinput, worktree_path, summary=summary, extra=extra or None)
                     messages.append(
                         {"role": "assistant", "kind": "tool_use", "content": summary, "metadata": tmeta, "created_at": ts}
                     )

@@ -8,6 +8,18 @@ export function isSteeredUserMessage(msg) {
   );
 }
 
+export function isSubagentToolMessage(msg) {
+  if (!msg || msg.kind !== "tool_use") {
+    return false;
+  }
+  const meta = msg.metadata || {};
+  if (meta.is_subagent) {
+    return true;
+  }
+  const name = String(meta.tool_name || meta.name || "").trim().toLowerCase();
+  return name === "agent" || name === "task" || name === "collabagenttoolcall";
+}
+
 export function extractTurnAnchorLabel(turn) {
   const index = turn && Number.isFinite(turn.index) ? turn.index : 1;
   const userMsg = turn ? turn.userMessage : null;
@@ -35,6 +47,7 @@ export function extractTurnAnchorLabel(turn) {
 }
 
 export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isActive = false } = {}) {
+  let subagents = 0;
   let tools = 0;
   let thoughts = 0;
   let updates = 0;
@@ -44,7 +57,9 @@ export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isAc
     if (!item) {
       continue;
     }
-    if (item.kind === "tool_use" || item.kind === "tool_result") {
+    if (isSubagentToolMessage(item)) {
+      subagents += 1;
+    } else if (item.kind === "tool_use" || item.kind === "tool_result") {
       tools += 1;
     } else if (item.kind === "thinking") {
       thoughts += 1;
@@ -76,6 +91,9 @@ export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isAc
   }
 
   const countParts = [];
+  if (subagents > 0) {
+    countParts.push(`${subagents} ${subagents === 1 ? "subagent" : "subagents"}`);
+  }
   if (tools > 0) {
     countParts.push(`${tools} ${tools === 1 ? "tool" : "tools"}`);
   }
@@ -106,6 +124,7 @@ export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isAc
   return {
     label: labelParts.join(" · "),
     totalSteps: (items || []).length,
+    subagents,
     tools,
     thoughts,
     updates,
@@ -121,12 +140,23 @@ export function groupMessagesIntoTurns(
   const list = Array.isArray(messages) ? messages : [];
   const resultByToolUseId = new Map();
   const pairedResultIds = new Set();
+  const toolUseIds = new Set();
+  const subagentChildrenByParentId = new Map();
+  const nestedChildIds = new Set();
 
   for (const msg of list) {
-    if (msg && msg.kind === "tool_result") {
+    if (!msg) {
+      continue;
+    }
+    if (msg.kind === "tool_result") {
       const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
       if (key) {
         resultByToolUseId.set(String(key), msg);
+      }
+    } else if (isSubagentToolMessage(msg)) {
+      const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
+      if (key) {
+        toolUseIds.add(String(key));
       }
     }
   }
@@ -143,9 +173,39 @@ export function groupMessagesIntoTurns(
     }
   }
 
+  for (const msg of list) {
+    if (!msg) {
+      continue;
+    }
+    if (msg.kind === "tool_result" && pairedResultIds.has(msg.id)) {
+      continue;
+    }
+    const parentKey =
+      msg.metadata && typeof msg.metadata.parent_tool_use_id === "string"
+        ? msg.metadata.parent_tool_use_id.trim()
+        : "";
+    if (!parentKey || !toolUseIds.has(parentKey)) {
+      continue;
+    }
+    if (msg.role === "assistant" && msg.kind === "text" && msg.status !== "streaming" && !String(msg.content || "").trim()) {
+      nestedChildIds.add(msg.id);
+      continue;
+    }
+    let bucket = subagentChildrenByParentId.get(parentKey);
+    if (!bucket) {
+      bucket = [];
+      subagentChildrenByParentId.set(parentKey, bucket);
+    }
+    bucket.push(msg);
+    nestedChildIds.add(msg.id);
+  }
+
   const rawTurns = [];
   for (const msg of list) {
     if (!msg) {
+      continue;
+    }
+    if (nestedChildIds.has(msg.id)) {
       continue;
     }
     if (msg.kind === "tool_result" && pairedResultIds.has(msg.id)) {
@@ -157,8 +217,14 @@ export function groupMessagesIntoTurns(
         continue;
       }
     }
+    if (msg.role === "assistant" && msg.kind === "text" && msg.status !== "streaming" && !String(msg.content || "").trim()) {
+      continue;
+    }
 
-    if (msg.role === "user" && msg.kind === "text" && !isSteeredUserMessage(msg)) {
+    const hasParentSubagent = Boolean(
+      msg.metadata && typeof msg.metadata.parent_tool_use_id === "string" && msg.metadata.parent_tool_use_id.trim()
+    );
+    if (msg.role === "user" && msg.kind === "text" && !isSteeredUserMessage(msg) && !hasParentSubagent) {
       rawTurns.push({
         id: String(msg.id),
         index: rawTurns.length + 1,
@@ -222,7 +288,10 @@ export function groupMessagesIntoTurns(
         let lastActivityIdx = -1;
         for (let i = 0; i < workItems.length; i += 1) {
           const w = workItems[i];
-          if (!(w.role === "assistant" && w.kind === "text")) {
+          const isSubagentChild = Boolean(
+            w.metadata && typeof w.metadata.parent_tool_use_id === "string" && w.metadata.parent_tool_use_id.trim()
+          );
+          if (isSubagentChild || !(w.role === "assistant" && w.kind === "text")) {
             lastActivityIdx = i;
           }
         }
@@ -279,5 +348,5 @@ export function groupMessagesIntoTurns(
     };
   });
 
-  return { turns, resultByToolUseId };
+  return { turns, resultByToolUseId, subagentChildrenByParentId };
 }

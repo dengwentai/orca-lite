@@ -126,8 +126,53 @@ def _display_tool_path(raw_path: Any, cwd: str) -> str:
     return str(raw_path or "")
 
 
+def _compact_single_line(value: Any, limit: int = 100) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
+def _extract_subagent_tool_meta(tool_name: str, tool_input: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    lower = tool_name.strip().lower()
+    if lower not in ("agent", "task"):
+        return None
+    role = str(
+        tool_input.get("subagent_type")
+        or tool_input.get("role")
+        or tool_input.get("name")
+        or ""
+    ).strip()
+    desc = _compact_single_line(
+        tool_input.get("description") or tool_input.get("title") or "",
+        limit=100,
+    )
+    prompt = str(tool_input.get("prompt") or "").strip()
+    if not desc and prompt:
+        desc = _compact_single_line(prompt, limit=90)
+    model = str(tool_input.get("model") or "").strip()
+    meta: Dict[str, Any] = {
+        "is_subagent": True,
+        "subagent_action": "spawn",
+        "subagent_role": role or "Subagent",
+        "subagent_title": desc or (role or "Subagent task"),
+    }
+    if model:
+        meta["subagent_model"] = model
+    if prompt:
+        meta["subagent_prompt"] = prompt
+    return meta
+
+
 def _summarize_tool_call(tool_name: str, tool_input: Dict[str, Any], cwd: str = "") -> str:
     lower = tool_name.lower()
+    if lower in ("agent", "task"):
+        sub_meta = _extract_subagent_tool_meta(tool_name, tool_input) or {}
+        role = str(sub_meta.get("subagent_role") or "").strip()
+        title = str(sub_meta.get("subagent_title") or "").strip()
+        if role and title and title.lower() != role.lower():
+            return f"{role}: {title}"
+        return title or role or "Subagent"
     if lower in ("read", "view", "read_file"):
         raw_target = tool_input.get("file_path") or tool_input.get("path") or ""
         return f"Read {_display_tool_path(raw_target, cwd)}".strip()

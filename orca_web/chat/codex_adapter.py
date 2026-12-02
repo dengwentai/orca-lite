@@ -27,6 +27,7 @@ from .common import (
     _build_agent_env,
     _build_tool_metadata,
     _close_proc_pipes,
+    _compact_single_line,
     _drain_stderr_stream,
     _extract_text_blocks,
     _iter_json_stream,
@@ -49,6 +50,18 @@ _DECISION_MAP = {
     "cancel": "cancel",
 }
 
+_COLLAB_ACTION_LABELS = {
+    "spawnAgent": ("spawn", "Spawn"),
+    "sendInput": ("send", "Message"),
+    "sendMessage": ("send", "Message"),
+    "followupTask": ("send", "Follow-up"),
+    "resumeAgent": ("resume", "Resume"),
+    "wait": ("wait", "Wait"),
+    "closeAgent": ("close", "Close"),
+    "interruptAgent": ("interrupt", "Interrupt"),
+    "listAgents": ("list", "List"),
+}
+
 
 class CodexAppServerAdapter(_BaseChatAdapter):
     def __init__(
@@ -69,6 +82,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self._turn_id: Optional[str] = None
         self._active_user_msg_id: Optional[str] = None
         self._item_msgs: Dict[str, Dict[str, Any]] = {}
+        self._subagent_thread_to_call_id: Dict[str, str] = {}
+        self._subagent_call_msg_ids: Dict[str, str] = {}
         self._approval_rpc_ids: Dict[str, Any] = {}
         self._reader_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
@@ -285,6 +300,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self._rpc_call("thread/revert", {"threadId": thread_id, "beforeTurnId": anchor}, timeout=10.0)
         with self._state_lock:
             self._item_msgs.clear()
+            self._subagent_thread_to_call_id.clear()
+            self._subagent_call_msg_ids.clear()
             self._turn_id = None
             self._active_user_msg_id = None
         return True
@@ -364,7 +381,39 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             self._item_msgs[item_id] = entry
         return entry
 
-    def _summarize_codex_item(self, item: Dict[str, Any]) -> Tuple[str, str, Dict[str, Any]]:
+    def _update_subagent_activity(self, item: Dict[str, Any]) -> None:
+        agent_tid = str(item.get("agentThreadId") or "").strip()
+        if not agent_tid:
+            return
+        with self._state_lock:
+            call_id = self._subagent_thread_to_call_id.get(agent_tid)
+            msg_id = self._subagent_call_msg_ids.get(call_id) if call_id else None
+        if not msg_id:
+            return
+        existing = self._session.store.get_chat_message(msg_id)
+        if existing is None:
+            return
+        meta = dict(existing.metadata)
+        act_kind = str(item.get("kind") or "").strip()
+        agent_path = str(item.get("agentPath") or "").strip()
+        model = str(item.get("model") or "").strip()
+        if act_kind:
+            meta["subagent_activity"] = act_kind
+        if agent_path and meta.get("subagent_role") in ("", "Spawn", "Subagent"):
+            meta["subagent_role"] = agent_path.split("/")[-1]
+        if model and not meta.get("subagent_model"):
+            meta["subagent_model"] = model
+        with self._state_lock:
+            live_entry = self._item_msgs.get(call_id) if call_id else None
+            if live_entry is not None:
+                live_entry["metadata"] = dict(meta)
+        self._session.update_message(msg_id, metadata=meta)
+
+    def _summarize_codex_item(
+        self,
+        item: Dict[str, Any],
+        item_id: str = "",
+    ) -> Tuple[str, str, Dict[str, Any]]:
         itype = str(item.get("type") or "")
         cwd = self._session.record.cwd
         if itype == "commandExecution":
@@ -383,20 +432,135 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             summary = _summarize_tool_call("fileChange", {"changes": changes}, cwd=cwd)
             extra = {"output": item["output"]} if isinstance(item.get("output"), str) else None
             return "tool_use", summary, _build_tool_metadata("fileChange", {"changes": changes}, cwd, summary, extra)
-        if itype == "mcpToolCall":
-            tool_name = str(item.get("tool") or item.get("name") or "mcpToolCall")
+        if itype in ("mcpToolCall", "dynamicToolCall"):
+            tool_name = str(item.get("tool") or item.get("name") or itype)
             args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
-            summary = _summarize_tool_call(tool_name, args)
-            extra = {"server": item.get("server", "")}
+            summary = _summarize_tool_call(tool_name, args, cwd=cwd)
+            extra = {"server": item.get("server", "")} if itype == "mcpToolCall" else {}
             if "result" in item:
                 res = item["result"]
                 extra["output"] = res if isinstance(res, str) else json.dumps(res, separators=(",", ":"))
+            elif isinstance(item.get("contentItems"), list):
+                extra["output"] = _extract_text_blocks(item.get("contentItems"))
             return "tool_use", summary, _build_tool_metadata(tool_name, args, cwd, summary, extra)
+        if itype == "collabAgentToolCall":
+            tool_raw = str(item.get("tool") or "spawnAgent")
+            action_key, action_label = _COLLAB_ACTION_LABELS.get(tool_raw, ("spawn", tool_raw))
+            prompt = str(item.get("prompt") or "").strip()
+            model = str(item.get("model") or "").strip()
+            effort = str(item.get("reasoningEffort") or "").strip()
+            receivers = [
+                str(r).strip()
+                for r in (item.get("receiverThreadIds") or [])
+                if isinstance(r, str) and r.strip()
+            ]
+            if item_id and receivers:
+                with self._state_lock:
+                    for tid in receivers:
+                        self._subagent_thread_to_call_id.setdefault(tid, item_id)
+            raw_states = item.get("agentsStates") if isinstance(item.get("agentsStates"), dict) else {}
+            states_list: List[Dict[str, str]] = []
+            output_lines: List[str] = []
+            for tid, st in raw_states.items():
+                if not isinstance(st, dict):
+                    continue
+                st_status = str(st.get("status") or "").strip()
+                st_msg = str(st.get("message") or "").strip()
+                states_list.append({"thread_id": str(tid), "status": st_status, "message": st_msg})
+                if st_msg:
+                    output_lines.append(f"[{st_status or 'done'}] {st_msg}")
+                elif st_status:
+                    output_lines.append(f"[{st_status}] {tid}")
+            if prompt:
+                title_text = _compact_single_line(prompt, limit=90)
+            elif action_key == "wait" and receivers:
+                noun = "subagent" if len(receivers) == 1 else "subagents"
+                title_text = f"Waiting for {len(receivers)} {noun}"
+            elif receivers:
+                noun = "subagent" if len(receivers) == 1 else "subagents"
+                title_text = f"{action_label} {len(receivers)} {noun}"
+            else:
+                title_text = f"{action_label} subagent"
+            summary = f"{action_label}: {title_text}" if prompt else title_text
+            tool_input: Dict[str, Any] = {"tool": tool_raw}
+            if prompt:
+                tool_input["prompt"] = prompt
+            if model:
+                tool_input["model"] = model
+            if receivers:
+                tool_input["receiverThreadIds"] = receivers
+            extra_sub: Dict[str, Any] = {
+                "tool_use_id": item_id,
+                "item_id": item_id,
+                "is_subagent": True,
+                "subagent_action": action_key,
+                "subagent_role": action_label,
+                "subagent_title": title_text,
+            }
+            if model:
+                extra_sub["subagent_model"] = model
+            if effort:
+                extra_sub["subagent_effort"] = effort
+            if prompt:
+                extra_sub["subagent_prompt"] = prompt
+            if receivers:
+                extra_sub["receiver_thread_ids"] = receivers
+            if states_list:
+                extra_sub["subagent_states"] = states_list
+            if output_lines:
+                extra_sub["output"] = "\n\n".join(output_lines)
+            return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra_sub)
+        if itype == "subAgentActivity":
+            self._update_subagent_activity(item)
+            return "skip", "", {}
+        if itype == "webSearch":
+            query = str(item.get("query") or "").strip()
+            summary = f"Web search: {_compact_single_line(query, limit=80)}" if query else "Web search"
+            return "tool_use", summary, _build_tool_metadata("webSearch", {"query": query}, cwd, summary)
+        if itype == "imageView":
+            path = str(item.get("path") or "").strip()
+            summary = _summarize_tool_call("Read", {"path": path}, cwd=cwd)
+            return "tool_use", summary, _build_tool_metadata("imageView", {"path": path}, cwd, summary)
         if itype == "reasoning":
             return "thinking", _extract_text_blocks(item.get("summary") or item.get("text") or item.get("content")), {}
-        return "text", _extract_text_blocks(item.get("text") or item.get("content")), {}
+        if itype == "plan":
+            plan_text = _extract_text_blocks(item.get("text") or item.get("content"))
+            return ("thinking", plan_text, {}) if plan_text.strip() else ("skip", "", {})
+        if itype == "agentMessage":
+            return "text", _extract_text_blocks(item.get("text") or item.get("content")), {}
+        fallback_text = _extract_text_blocks(item.get("text") or item.get("content"))
+        if not fallback_text.strip():
+            return "skip", "", {}
+        return "text", fallback_text, {}
 
     def _handle_notification(self, method: str, params: Dict[str, Any]) -> None:
+        raw_tid = params.get("threadId")
+        if not isinstance(raw_tid, str) and isinstance(params.get("thread"), dict):
+            raw_tid = params["thread"].get("id")
+        notif_tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
+        is_child_thread = bool(notif_tid and self._thread_id and notif_tid != self._thread_id)
+        child_parent_call_id = ""
+        if is_child_thread:
+            if method == "turn/completed":
+                prefix = f"{notif_tid}:"
+                with self._state_lock:
+                    child_keys = [k for k in self._item_msgs if k.startswith(prefix)]
+                    child_entries = [self._item_msgs.pop(k) for k in child_keys]
+                for entry in child_entries:
+                    self._session.update_message(
+                        entry["msg_id"],
+                        content=entry["content"],
+                        metadata=entry["metadata"],
+                        status="done",
+                    )
+                return
+            with self._state_lock:
+                child_parent_call_id = self._subagent_thread_to_call_id.get(notif_tid, "")
+            if method in ("turn/started", "thread/name/updated", "error"):
+                return
+            if not child_parent_call_id:
+                return
+
         if method == "turn/started":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             tid = turn.get("id") or params.get("turnId")
@@ -417,38 +581,52 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
             if item.get("type") == "userMessage":
                 return
-            item_id = str(item.get("id") or params.get("itemId") or _new_id())
-            kind, content, meta = self._summarize_codex_item(item)
-            self._ensure_item_message(
-                item_id, kind, content, meta, status="running" if kind == "tool_use" else "streaming"
+            raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
+            scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
+            kind, content, meta = self._summarize_codex_item(item, item_id=scoped_id)
+            if kind == "skip":
+                return
+            if is_child_thread:
+                meta["parent_tool_use_id"] = child_parent_call_id
+            entry = self._ensure_item_message(
+                scoped_id, kind, content, meta, status="running" if kind == "tool_use" else "streaming"
             )
+            if meta.get("is_subagent"):
+                with self._state_lock:
+                    self._subagent_call_msg_ids[scoped_id] = entry["msg_id"]
             return
 
         if method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
             is_reasoning = "reasoning" in method
             default_id = "reasoning_default" if is_reasoning else "agent_default"
-            item_id = str(params.get("itemId") or params.get("id") or default_id)
+            raw_item_id = str(params.get("itemId") or params.get("id") or default_id)
+            scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
             delta = str(params.get("delta") or params.get("text") or "")
             if not delta:
                 return
+            child_meta = {"parent_tool_use_id": child_parent_call_id} if is_child_thread else None
             entry = self._ensure_item_message(
-                item_id, "thinking" if is_reasoning else "text", "", status="streaming"
+                scoped_id, "thinking" if is_reasoning else "text", "", metadata=child_meta, status="streaming"
             )
             entry["content"] += delta
             self._session.emit_message_delta(entry["msg_id"], "content", delta, entry["content"])
             return
 
         if method in ("item/commandExecution/outputDelta", "item/fileChange/outputDelta"):
-            item_id = str(params.get("itemId") or params.get("id") or "")
+            raw_item_id = str(params.get("itemId") or params.get("id") or "")
             delta = str(params.get("delta") or params.get("output") or "")
-            if not item_id or not delta:
+            if not raw_item_id or not delta:
                 return
+            scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
             is_cmd = "command" in method
+            meta: Dict[str, Any] = {"tool_name": "commandExecution" if is_cmd else "fileChange"}
+            if is_child_thread:
+                meta["parent_tool_use_id"] = child_parent_call_id
             entry = self._ensure_item_message(
-                item_id,
+                scoped_id,
                 "tool_use",
                 "Run command" if is_cmd else "Edit files",
-                metadata={"tool_name": "commandExecution" if is_cmd else "fileChange"},
+                metadata=meta,
                 status="running",
             )
             entry["metadata"]["output"] = str(entry["metadata"].get("output") or "") + delta
@@ -459,16 +637,24 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
             if item.get("type") == "userMessage":
                 return
-            item_id = str(item.get("id") or params.get("itemId") or _new_id())
-            kind, content, meta = self._summarize_codex_item(item)
+            raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
+            scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
+            kind, content, meta = self._summarize_codex_item(item, item_id=scoped_id)
+            if kind == "skip":
+                return
+            if is_child_thread:
+                meta["parent_tool_use_id"] = child_parent_call_id
             failed = item.get("status") == "failed" or (
                 isinstance(item.get("exitCode"), int) and item.get("exitCode") != 0
             )
             final_status = "error" if failed else "done"
             with self._state_lock:
-                existing = self._item_msgs.pop(item_id, None)
+                existing = self._item_msgs.pop(scoped_id, None)
             if existing is not None:
                 merged_meta = {**existing["metadata"], **meta}
+                prev_role = str(existing["metadata"].get("subagent_role") or "")
+                if prev_role and prev_role not in ("Spawn", "Subagent") and merged_meta.get("subagent_role") in ("Spawn", "Subagent"):
+                    merged_meta["subagent_role"] = prev_role
                 self._session.update_message(
                     existing["msg_id"],
                     content=content or existing["content"],
@@ -476,9 +662,12 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                     status=final_status,
                 )
             else:
-                self._session.append_message(
+                msg = self._session.append_message(
                     role="assistant", kind=kind, content=content, metadata=meta, status=final_status
                 )
+                if meta.get("is_subagent"):
+                    with self._state_lock:
+                        self._subagent_call_msg_ids[scoped_id] = msg.id
             return
 
         if method == "turn/completed":
