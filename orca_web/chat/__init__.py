@@ -6,6 +6,7 @@ from .common import derive_session_title
 from .discovery import (
     discover_available_models,
     discover_native_sessions,
+    discover_slash_commands,
     load_native_transcript,
     probe_cli_capabilities,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "derive_session_title",
     "discover_available_models",
     "discover_native_sessions",
+    "discover_slash_commands",
     "load_native_transcript",
     "probe_cli_capabilities",
 ]

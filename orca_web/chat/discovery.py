@@ -33,6 +33,11 @@ _TOML_MODEL_RE = re.compile(r'^\s*model\s*=\s*["\']([^"\']+)["\']', re.MULTILINE
 _EMPTY_MODEL_CACHE_TTL = 15.0
 _MODEL_CATALOG_CACHE_LOCK = threading.Lock()
 _MODEL_CATALOG_CACHE: Dict[str, Tuple[Tuple[str, str], List[Dict[str, Any]], Optional[float]]] = {}
+_SLASH_CACHE_TTL = 120.0
+_EMPTY_SLASH_CACHE_TTL = 15.0
+_SLASH_CACHE_MAX = 64
+_SLASH_CATALOG_CACHE_LOCK = threading.Lock()
+_SLASH_CATALOG_CACHE: Dict[Tuple[str, str, str, str], Tuple[List[Dict[str, Any]], float]] = {}
 
 
 def _run_probe(argv: List[str], timeout: float = 2.0) -> Tuple[int, str]:
@@ -376,6 +381,256 @@ def _get_cached_or_probe_models(
     expires_at = None if items else (time.monotonic() + _EMPTY_MODEL_CACHE_TTL)
     with _MODEL_CATALOG_CACHE_LOCK:
         _MODEL_CATALOG_CACHE[provider] = (key, copy.deepcopy(items), expires_at)
+    return items
+
+
+def _short_command_description(raw: Any, limit: int = 140) -> str:
+    if not isinstance(raw, str):
+        return ""
+    clean = " ".join(raw.split()).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
+
+
+def _parse_claude_commands(raw_entries: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_entries, list):
+        return []
+    items: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for entry in raw_entries:
+        if isinstance(entry, str):
+            name = entry.strip().lstrip("/")
+            desc = ""
+            hint = ""
+            aliases: List[str] = []
+            scope = "builtin"
+        elif isinstance(entry, dict):
+            name = str(entry.get("name") or "").strip().lstrip("/")
+            desc = str(entry.get("description") or "").strip()
+            hint = str(entry.get("argumentHint") or entry.get("argument_hint") or "").strip()
+            raw_aliases = entry.get("aliases")
+            aliases = (
+                [str(a).strip().lstrip("/") for a in raw_aliases if isinstance(a, str) and a.strip()]
+                if isinstance(raw_aliases, list)
+                else []
+            )
+            scope = "builtin" if entry.get("builtin", True) else "custom"
+        else:
+            continue
+        if not name or name.startswith("__") or name in seen:
+            continue
+        if desc.lower().startswith("(removed)"):
+            continue
+        seen.add(name)
+        items.append(
+            {
+                "name": name,
+                "prefix": "/",
+                "insert_text": f"/{name}",
+                "description": _short_command_description(desc),
+                "argument_hint": hint,
+                "aliases": aliases,
+                "scope": scope,
+            }
+        )
+    return items
+
+
+def _probe_claude_commands(claude_bin: Optional[str], cwd: Optional[str]) -> List[Dict[str, Any]]:
+    if not claude_bin:
+        return []
+    proc = None
+    run_cwd = cwd if cwd and Path(cwd).is_dir() else None
+    try:
+        proc = subprocess.Popen(
+            [
+                claude_bin,
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+            cwd=run_cwd,
+            env=_build_agent_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=False,
+            bufsize=0,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        req = {
+            "type": "control_request",
+            "request_id": "orca_commands_init",
+            "request": {"subtype": "initialize"},
+        }
+        proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        deadline = time.monotonic() + 3.0
+        obj = _read_matching_json(
+            proc.stdout,
+            deadline,
+            lambda o: (
+                o.get("type") == "control_response"
+                and isinstance(o.get("response"), dict)
+                and o["response"].get("request_id") == "orca_commands_init"
+            ),
+        )
+        if obj is None:
+            return []
+        inner = obj["response"].get("response")
+        raw_commands = inner.get("commands") if isinstance(inner, dict) else None
+        return _parse_claude_commands(raw_commands)
+    except (OSError, ValueError):
+        return []
+    finally:
+        if proc is not None:
+            _kill_process_group(proc, timeout=0.5)
+            _close_proc_pipes(proc)
+
+
+def _parse_codex_skills(raw_result: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_result, dict):
+        return []
+    buckets = raw_result.get("data")
+    if not isinstance(buckets, list):
+        return []
+    items: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            continue
+        skills = bucket.get("skills")
+        if not isinstance(skills, list):
+            continue
+        for entry in skills:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("enabled") is False:
+                continue
+            name = str(entry.get("name") or "").strip().lstrip("$/")
+            if not name or name.startswith("__") or name in seen:
+                continue
+            iface = entry.get("interface") if isinstance(entry.get("interface"), dict) else {}
+            desc = str(iface.get("shortDescription") or entry.get("description") or "").strip()
+            display_name = str(iface.get("displayName") or "").strip()
+            aliases = [display_name] if display_name and display_name.lower() != name.lower() else []
+            scope = str(entry.get("scope") or "skill").strip() or "skill"
+            seen.add(name)
+            items.append(
+                {
+                    "name": name,
+                    "prefix": "$",
+                    "insert_text": f"${name}",
+                    "description": _short_command_description(desc),
+                    "argument_hint": "",
+                    "aliases": aliases,
+                    "scope": scope,
+                }
+            )
+    return items
+
+
+def _probe_codex_skills(codex_bin: Optional[str], cwd: Optional[str]) -> List[Dict[str, Any]]:
+    if not codex_bin:
+        return []
+    proc = None
+    run_cwd = cwd if cwd and Path(cwd).is_dir() else None
+    try:
+        proc = subprocess.Popen(
+            [codex_bin, "app-server"],
+            cwd=run_cwd,
+            env=_build_agent_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=False,
+            bufsize=0,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": "0.2.0"},
+                "capabilities": {"experimentalApi": True},
+            },
+        }
+        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        deadline = time.monotonic() + 3.0
+        stdout_buf = bytearray()
+        init_resp = _read_matching_json(
+            proc.stdout,
+            deadline,
+            lambda o: o.get("id") == 1 and "result" in o,
+            buf=stdout_buf,
+        )
+        if init_resp is None:
+            return []
+        proc.stdin.write(
+            (json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8")
+        )
+        skills_params: Dict[str, Any] = {"cwds": [run_cwd]} if run_cwd else {}
+        proc.stdin.write(
+            (
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": skills_params})
+                + "\n"
+            ).encode("utf-8")
+        )
+        proc.stdin.flush()
+        list_resp = _read_matching_json(
+            proc.stdout,
+            deadline,
+            lambda o: o.get("id") == 2,
+            buf=stdout_buf,
+        )
+        if list_resp is None:
+            return []
+        return _parse_codex_skills(list_resp.get("result"))
+    except (OSError, ValueError):
+        return []
+    finally:
+        if proc is not None:
+            _kill_process_group(proc, timeout=0.5)
+            _close_proc_pipes(proc)
+
+
+def discover_slash_commands(
+    agent_type: str,
+    cwd: Optional[str] = None,
+    force_refresh: bool = False,
+) -> List[Dict[str, Any]]:
+    if agent_type not in _CHAT_AGENT_TYPES:
+        return []
+    bin_path = resolve_binary(agent_type) or ""
+    norm_cwd = str(Path(cwd).resolve()) if cwd and Path(cwd).is_dir() else ""
+    cache_key = (agent_type, os.environ.get("PATH", ""), bin_path, norm_cwd)
+    now = time.monotonic()
+    with _SLASH_CATALOG_CACHE_LOCK:
+        cached = _SLASH_CATALOG_CACHE.get(cache_key)
+        if not force_refresh and cached is not None:
+            cached_items, expires_at = cached
+            if now < expires_at:
+                return copy.deepcopy(cached_items)
+
+    if agent_type == AgentType.CLAUDE.value:
+        items = _probe_claude_commands(bin_path or None, norm_cwd or None)
+    else:
+        items = _probe_codex_skills(bin_path or None, norm_cwd or None)
+
+    ttl = _SLASH_CACHE_TTL if items else _EMPTY_SLASH_CACHE_TTL
+    with _SLASH_CATALOG_CACHE_LOCK:
+        if len(_SLASH_CATALOG_CACHE) >= _SLASH_CACHE_MAX and cache_key not in _SLASH_CATALOG_CACHE:
+            oldest_key = next(iter(_SLASH_CATALOG_CACHE))
+            _SLASH_CATALOG_CACHE.pop(oldest_key, None)
+        _SLASH_CATALOG_CACHE[cache_key] = (copy.deepcopy(items), time.monotonic() + ttl)
     return items
 
 

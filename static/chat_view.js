@@ -399,6 +399,21 @@ export class ChatPane {
       requestSeq: 0,
     };
 
+    this.slashState = {
+      open: false,
+      trigger: "/",
+      query: "",
+      startIdx: -1,
+      endIdx: -1,
+      items: [],
+      selectedIndex: 0,
+      loading: false,
+      loaded: false,
+      allCommands: [],
+      inFlightPromise: null,
+      emptyRetryAfter: 0,
+    };
+
     this.hostEl = document.createElement("div");
     this.hostEl.className = "chat-pane-root";
     this.hostEl.dataset.sessionId = this.sessionId;
@@ -409,6 +424,8 @@ export class ChatPane {
     this.turnPopoverEl = this.hostEl.querySelector('[data-role="turn-popover"]');
     this.timelineEl = this.hostEl.querySelector('[data-role="timeline"]');
     this.mentionMenuEl = this.hostEl.querySelector('[data-role="mention-menu"]');
+    this.slashMenuEl = this.hostEl.querySelector('[data-role="slash-menu"]');
+    this.slashBtn = this.hostEl.querySelector('[data-testid="chat-slash-btn"]');
     this.composerCardEl = this.hostEl.querySelector('[data-role="composer-card"]');
     this.attachmentStripEl = this.hostEl.querySelector('[data-role="attachment-strip"]');
     this.attachImageBtn = this.hostEl.querySelector('[data-testid="chat-attach-image-btn"]');
@@ -422,6 +439,9 @@ export class ChatPane {
     this.boundOutsideClick = (event) => {
       if (this.modelMenuOpen && !this.hostEl.contains(event.target)) {
         this.closeModelMenu();
+      }
+      if (this.slashState.open && !this.hostEl.contains(event.target)) {
+        this.closeSlashMenu();
       }
     };
     document.addEventListener("mousedown", this.boundOutsideClick);
@@ -451,6 +471,7 @@ export class ChatPane {
       </div>
       <div class="chat-composer-dock">
         <div class="chat-mention-menu hidden" data-role="mention-menu" data-testid="chat-mention-menu"></div>
+        <div class="chat-slash-menu hidden" data-role="slash-menu" data-testid="chat-slash-menu"></div>
         <div class="chat-composer-card" data-role="composer-card">
           <div class="chat-attachment-strip hidden" data-role="attachment-strip" data-testid="chat-attachment-strip"></div>
           <textarea
@@ -468,6 +489,14 @@ export class ChatPane {
                 title="Mention file (@)"
                 aria-label="Mention file"
               >+</button>
+              <button
+                type="button"
+                class="chat-tool-btn chat-slash-trigger-btn mono"
+                data-action="trigger-slash"
+                data-testid="chat-slash-btn"
+                title="Available commands (/)"
+                aria-label="Available commands"
+              >/</button>
               <button
                 type="button"
                 class="chat-tool-btn"
@@ -774,6 +803,9 @@ export class ChatPane {
     if (this.attachImageBtn) {
       this.attachImageBtn.disabled = this.rewinding;
     }
+    if (this.slashBtn) {
+      this.slashBtn.disabled = this.rewinding;
+    }
     if (this.modelBtnEl) {
       this.modelBtnEl.disabled = isBusy;
       const effortNote = this.session.reasoning_effort ? ` · effort: ${this.session.reasoning_effort}` : "";
@@ -917,6 +949,7 @@ export class ChatPane {
       return false;
     }
     this.closeMentionMenu();
+    this.closeSlashMenu();
     this.pinnedToBottom = true;
     const permission_mode = this.permissionSelect ? this.permissionSelect.value : this.session.permission_mode;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -970,6 +1003,7 @@ export class ChatPane {
       return false;
     }
     this.closeMentionMenu();
+    this.closeSlashMenu();
     this.pinnedToBottom = true;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
@@ -1211,6 +1245,11 @@ export class ChatPane {
     this.composerInput.addEventListener("input", () => {
       this.autoResizeInput();
       this.detectMentionTrigger();
+      if (this.mentionState.open) {
+        this.closeSlashMenu();
+      } else {
+        this.detectSlashTrigger();
+      }
     });
 
     this.composerInput.addEventListener("paste", (event) => {
@@ -1337,6 +1376,40 @@ export class ChatPane {
         }
       }
 
+      if (this.slashState.open) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          const count = this.slashState.items.length;
+          if (count > 0) {
+            this.slashState.selectedIndex = (this.slashState.selectedIndex + 1) % count;
+            this.renderSlashMenu();
+          }
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          const count = this.slashState.items.length;
+          if (count > 0) {
+            this.slashState.selectedIndex = (this.slashState.selectedIndex - 1 + count) % count;
+            this.renderSlashMenu();
+          }
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          const picked = this.slashState.items[this.slashState.selectedIndex];
+          if (picked) {
+            event.preventDefault();
+            this.applySlashSelection(picked);
+            return;
+          }
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          this.closeSlashMenu();
+          return;
+        }
+      }
+
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         this.submitFromComposer(this.session.status === "running" ? "steer" : "send");
@@ -1350,6 +1423,20 @@ export class ChatPane {
         this.applyMentionSelection(item.dataset.path);
       }
     });
+
+    if (this.slashMenuEl) {
+      this.slashMenuEl.addEventListener("mousedown", (event) => {
+        const item = event.target.closest('[data-action="pick-slash"]');
+        if (item) {
+          event.preventDefault();
+          const idx = Number(item.dataset.index);
+          const picked = this.slashState.items[idx];
+          if (picked) {
+            this.applySlashSelection(picked);
+          }
+        }
+      });
+    }
 
     this.hostEl.addEventListener("click", async (event) => {
       const jumpTurnBtn = event.target.closest('[data-action="jump-turn"]');
@@ -1399,6 +1486,37 @@ export class ChatPane {
         if (!this.rewinding && this.attachmentInputEl) {
           this.attachmentInputEl.click();
         }
+        return;
+      }
+
+      const slashTriggerBtn = event.target.closest('[data-action="trigger-slash"]');
+      if (slashTriggerBtn) {
+        if (this.rewinding) {
+          return;
+        }
+        this.closeMentionMenu();
+        this.composerInput.focus();
+        const current = this.composerInput.value;
+        const triggerChar = this.session.agent_type === "codex" && current.trim() ? "$" : "/";
+        if (triggerChar === "/") {
+          if (!/^\s*\//.test(current)) {
+            this.composerInput.value = `/${current.replace(/^\s+/, "")}`;
+          }
+          const slashPos = this.composerInput.value.indexOf("/") + 1;
+          this.composerInput.selectionStart = slashPos;
+          this.composerInput.selectionEnd = slashPos;
+        } else {
+          const start = this.composerInput.selectionStart ?? current.length;
+          const before = current.slice(0, start);
+          const after = current.slice(start);
+          const prefix = before && !/\s$/.test(before) ? " $" : "$";
+          this.composerInput.value = `${before}${prefix}${after}`;
+          const caret = before.length + prefix.length;
+          this.composerInput.selectionStart = caret;
+          this.composerInput.selectionEnd = caret;
+        }
+        this.autoResizeInput();
+        this.detectSlashTrigger();
         return;
       }
 
@@ -1628,6 +1746,227 @@ export class ChatPane {
     if (this.mentionMenuEl) {
       this.mentionMenuEl.classList.add("hidden");
       this.mentionMenuEl.innerHTML = "";
+    }
+  }
+
+  detectSlashTrigger() {
+    if (!this.composerInput || !this.slashMenuEl) {
+      return;
+    }
+    const val = this.composerInput.value;
+    const caret = this.composerInput.selectionStart ?? val.length;
+    const beforeCaret = val.slice(0, caret);
+    const slashMatch = beforeCaret.match(/^\s*\/([^\s/]*)$/);
+    const dollarMatch =
+      !slashMatch && this.session.agent_type === "codex"
+        ? beforeCaret.match(/(?:^|\s)\$([^\s$]*)$/)
+        : null;
+
+    let trigger = "/";
+    let query = "";
+    if (slashMatch) {
+      trigger = "/";
+      query = slashMatch[1];
+    } else if (dollarMatch) {
+      trigger = "$";
+      query = dollarMatch[1];
+    } else {
+      this.closeSlashMenu();
+      return;
+    }
+
+    const startIdx = caret - query.length - 1;
+    this.slashState.open = true;
+    this.slashState.trigger = trigger;
+    this.slashState.query = query;
+    this.slashState.startIdx = startIdx;
+    this.slashState.endIdx = caret;
+    this.slashState.selectedIndex = 0;
+    this.ensureSlashCommandsLoaded();
+    this.updateSlashMatches();
+  }
+
+  ensureSlashCommandsLoaded() {
+    const now = Date.now();
+    if (
+      this.slashState.loaded &&
+      (this.slashState.allCommands.length > 0 || now < this.slashState.emptyRetryAfter)
+    ) {
+      return;
+    }
+    if (this.slashState.inFlightPromise) {
+      return;
+    }
+    this.slashState.loading = true;
+    const req = api
+      .listSessionCommands(this.sessionId)
+      .then((res) => {
+        if (this.disposed) {
+          return;
+        }
+        const list = res && Array.isArray(res.commands) ? res.commands : [];
+        this.slashState.allCommands = list;
+        this.slashState.loaded = true;
+        this.slashState.emptyRetryAfter = list.length > 0 ? 0 : Date.now() + 15000;
+      })
+      .catch(() => {
+        if (this.disposed) {
+          return;
+        }
+        this.slashState.allCommands = [];
+        this.slashState.loaded = true;
+        this.slashState.emptyRetryAfter = Date.now() + 15000;
+      })
+      .finally(() => {
+        this.slashState.inFlightPromise = null;
+        this.slashState.loading = false;
+        if (!this.disposed && this.slashState.open) {
+          this.updateSlashMatches();
+        }
+      });
+    this.slashState.inFlightPromise = req;
+  }
+
+  updateSlashMatches() {
+    const needle = String(this.slashState.query || "").trim().toLowerCase();
+    const all = this.slashState.allCommands || [];
+    let matched = [];
+    if (!needle) {
+      matched = all.slice(0, 48);
+    } else {
+      const scored = [];
+      for (const cmd of all) {
+        const name = String(cmd.name || "").toLowerCase();
+        const aliases = Array.isArray(cmd.aliases)
+          ? cmd.aliases.map((a) => String(a || "").toLowerCase())
+          : [];
+        const desc = String(cmd.description || "").toLowerCase();
+        let rank = -1;
+        if (name.startsWith(needle) || aliases.some((a) => a.startsWith(needle))) {
+          rank = 0;
+        } else if (name.includes(needle) || aliases.some((a) => a.includes(needle))) {
+          rank = 1;
+        } else if (desc.includes(needle)) {
+          rank = 2;
+        }
+        if (rank >= 0) {
+          scored.push({ rank, cmd });
+        }
+      }
+      scored.sort((a, b) => a.rank - b.rank || String(a.cmd.name).localeCompare(String(b.cmd.name)));
+      matched = scored.slice(0, 24).map((s) => s.cmd);
+    }
+    this.slashState.items = matched;
+    if (this.slashState.selectedIndex >= matched.length) {
+      this.slashState.selectedIndex = 0;
+    }
+    this.renderSlashMenu();
+  }
+
+  renderSlashMenu() {
+    if (!this.slashMenuEl) {
+      return;
+    }
+    if (!this.slashState.open) {
+      this.slashMenuEl.classList.add("hidden");
+      this.slashMenuEl.innerHTML = "";
+      return;
+    }
+    this.slashMenuEl.classList.remove("hidden");
+    const agentLabel =
+      this.session.agent_type === "claude"
+        ? "Claude"
+        : this.session.agent_type === "codex"
+          ? "Codex"
+          : this.session.agent_type || "Agent";
+
+    if (this.slashState.loading && !this.slashState.loaded) {
+      this.slashMenuEl.innerHTML = `<div class="chat-mention-empty">Loading available ${escapeHtml(agentLabel)} commands...</div>`;
+      return;
+    }
+    if (this.slashState.items.length === 0) {
+      const typed = `${this.slashState.trigger}${this.slashState.query || ""}`;
+      const noun = this.session.agent_type === "codex" ? "skill" : "command";
+      this.slashMenuEl.innerHTML = `<div class="chat-mention-empty" data-testid="chat-slash-empty">No matching ${escapeHtml(noun)} for "${escapeHtml(typed)}" in this ${escapeHtml(agentLabel)} environment</div>`;
+      return;
+    }
+
+    const heading =
+      this.session.agent_type === "codex"
+        ? `Codex Skills (${this.slashState.items.length})`
+        : `Claude Commands (${this.slashState.items.length})`;
+    const itemsHtml = this.slashState.items
+      .map((cmd, idx) => {
+        const active = idx === this.slashState.selectedIndex ? " active" : "";
+        const token = cmd.insert_text || `${cmd.prefix || "/"}${cmd.name}`;
+        const hintHtml = cmd.argument_hint
+          ? `<span class="chat-slash-hint">${escapeHtml(cmd.argument_hint)}</span>`
+          : "";
+        const scopeHtml =
+          cmd.scope && cmd.scope !== "builtin"
+            ? `<span class="chat-slash-scope">${escapeHtml(cmd.scope)}</span>`
+            : "";
+        const descHtml = cmd.description
+          ? `<div class="chat-slash-desc">${escapeHtml(cmd.description)}</div>`
+          : "";
+        return `
+          <button
+            type="button"
+            class="chat-slash-item${active}"
+            data-action="pick-slash"
+            data-index="${idx}"
+            data-command="${escapeHtml(cmd.name)}"
+            data-testid="chat-slash-item"
+          >
+            <div class="chat-slash-item-top">
+              <span class="chat-slash-cmd">${escapeHtml(token)}</span>
+              ${hintHtml}
+              ${scopeHtml}
+            </div>
+            ${descHtml}
+          </button>
+        `;
+      })
+      .join("");
+
+    this.slashMenuEl.innerHTML = `
+      <div class="chat-slash-header">
+        <span>${escapeHtml(heading)}</span>
+        <span class="mono">Tab / Enter</span>
+      </div>
+      ${itemsHtml}
+    `;
+
+    const activeEl = this.slashMenuEl.querySelector(".chat-slash-item.active");
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  applySlashSelection(cmd) {
+    if (!cmd || !this.composerInput) {
+      return;
+    }
+    const val = this.composerInput.value;
+    const before = val.slice(0, this.slashState.startIdx);
+    const after = val.slice(this.slashState.endIdx);
+    const token = cmd.insert_text || `${cmd.prefix || "/"}${cmd.name}`;
+    const inserted = `${token} `;
+    this.composerInput.value = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    this.composerInput.focus();
+    this.composerInput.selectionStart = nextCaret;
+    this.composerInput.selectionEnd = nextCaret;
+    this.autoResizeInput();
+    this.closeSlashMenu();
+  }
+
+  closeSlashMenu() {
+    this.slashState.open = false;
+    this.slashState.items = [];
+    if (this.slashMenuEl) {
+      this.slashMenuEl.classList.add("hidden");
+      this.slashMenuEl.innerHTML = "";
     }
   }
 
@@ -2822,6 +3161,7 @@ export class ChatPane {
       return;
     }
     this.closeMentionMenu();
+    this.closeSlashMenu();
     this.modelMenuOpen = true;
     this.renderModelMenu();
     this.modelMenuEl.classList.remove("hidden");
@@ -2911,6 +3251,7 @@ export class ChatPane {
   dispose() {
     this.disposed = true;
     this.closeMentionMenu();
+    this.closeSlashMenu();
     this.closeModelMenu();
     if (this.boundOutsideClick) {
       document.removeEventListener("mousedown", this.boundOutsideClick);
