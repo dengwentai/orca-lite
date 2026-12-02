@@ -1330,6 +1330,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 pending = live_chat.pending_approvals_list() if live_chat is not None else []
                 context_usage = live_chat.context_usage_snapshot() if live_chat is not None else None
                 todos = live_chat.todos_snapshot() if live_chat is not None else []
+                activity = live_chat.activity_snapshot() if live_chat is not None else ""
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -1338,6 +1339,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                         "pending_approvals": pending,
                         "context_usage": context_usage,
                         "todos": todos,
+                        "activity": activity,
                     },
                 )
                 return

@@ -6,6 +6,7 @@ import {
   SPINNER_SVG,
   buildQuestionAnswers,
   compactModelLabel,
+  renderGroupedIntermediateItemsHtml,
   renderMessageItemHtml,
   renderPendingCardHtml,
   renderSubagentBodyHtml,
@@ -251,6 +252,7 @@ export class ChatPane {
     this.questionDrafts = new Map();
     this.approvalFeedbackDrafts = new Map();
     this.contextUsage = null;
+    this.activity = typeof session.activity === "string" ? session.activity.trim() : "";
     this.todos = [];
     this.todosExplanation = "";
     this.todoDockExpanded = false;
@@ -503,12 +505,19 @@ export class ChatPane {
     }
     const prevStatus = this.session.status;
     this.session = { ...this.session, ...nextSession };
+    if (this.session.status === "idle" || this.session.status === "exited") {
+      this.activity = "";
+    } else if (typeof nextSession.activity === "string") {
+      this.activity = nextSession.activity.trim();
+    }
     if (this.isTurnActive()) {
       this.clearArmedRewind();
     }
     this.syncComposerControls();
     if (prevStatus !== this.session.status) {
       this.renderTimeline();
+    } else {
+      this.patchWorkingActivityInPlace();
     }
   }
 
@@ -1079,6 +1088,7 @@ export class ChatPane {
       return;
     }
     this.rewinding = true;
+    this.activity = "";
     this.syncComposerControls();
     this.renderTimeline();
     let rewoundText = null;
@@ -1307,6 +1317,23 @@ export class ChatPane {
   }
 
   toggleCardCollapseLocal(id, toggleBtn) {
+    const groupEl = toggleBtn ? toggleBtn.closest(".chat-subagent-group") : null;
+    if (groupEl && toggleBtn.closest(".chat-subagent-group-header")) {
+      const wasOpen = groupEl.classList.contains("open");
+      const nextOpen = !wasOpen;
+      this.collapseState.set(id, nextOpen);
+      groupEl.classList.toggle("open", nextOpen);
+      toggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      const bodyEl = groupEl.querySelector(":scope > .chat-subagent-group-body");
+      if (bodyEl) {
+        bodyEl.classList.toggle("hidden", !nextOpen);
+        if (nextOpen) {
+          this.renderMermaidBlocks(bodyEl);
+        }
+      }
+      return;
+    }
+
     const cardEl = toggleBtn ? toggleBtn.closest("[data-msg-id]") : null;
     if (!cardEl) {
       return;
@@ -2497,11 +2524,23 @@ export class ChatPane {
         }
       }
       this.contextUsage = normalizeContextUsage(event.context_usage);
+      this.activity =
+        this.session.status === "idle" || this.session.status === "exited"
+          ? ""
+          : typeof event.activity === "string"
+            ? event.activity.trim()
+            : "";
       this.todos = Array.isArray(event.todos) ? event.todos : [];
       this.todosExplanation = typeof event.todos_explanation === "string" ? event.todos_explanation : "";
       this.renderContextUsage();
       this.renderTodoDock();
       this.renderTimeline();
+      return;
+    }
+
+    if (event.type === "activity") {
+      this.activity = String(event.activity || "").trim();
+      this.patchWorkingActivityInPlace();
       return;
     }
 
@@ -2592,6 +2631,9 @@ export class ChatPane {
     if (event.type === "status") {
       this.session.status = event.status || "idle";
       this.session.exit_code = event.exit_code ?? null;
+      if (this.session.status === "idle" || this.session.status === "exited") {
+        this.activity = "";
+      }
       if (this.isTurnActive()) {
         this.clearArmedRewind();
       }
@@ -2614,6 +2656,16 @@ export class ChatPane {
 
     if (event.type === "error" && event.error && this.callbacks.onToast) {
       this.callbacks.onToast(String(event.error), "error");
+    }
+  }
+
+  patchWorkingActivityInPlace() {
+    if (!this.timelineEl) {
+      return;
+    }
+    const labelEl = this.timelineEl.querySelector('.chat-working-row [data-role="working-label"]');
+    if (labelEl) {
+      labelEl.textContent = this.activity || "Working...";
     }
   }
 
@@ -2746,14 +2798,15 @@ export class ChatPane {
   renderFoldBodyHtml(seg, foldInfo) {
     const cardState = this.createCardRenderState();
     return `<div class="chat-turn-steps-body" data-testid="chat-turn-steps-body">
-      ${seg.intermediateItems
-        .map((item) =>
-          renderMessageItemHtml(item, this.lastResultByToolUseId, cardState, {
-            isIntermediate: true,
-            subagentChildrenByParentId: this.lastSubagentChildrenByParentId,
-          })
-        )
-        .join("")}
+      ${renderGroupedIntermediateItemsHtml(
+        seg.intermediateItems,
+        this.lastResultByToolUseId,
+        cardState,
+        {
+          subagentChildrenByParentId: this.lastSubagentChildrenByParentId,
+          groupPrefix: seg.foldId,
+        }
+      )}
       ${
         foldInfo.details.length > 0
           ? `<div class="chat-summary-details">${foldInfo.details.map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>`
@@ -2787,7 +2840,7 @@ export class ChatPane {
             : this.session.agent_type || "Agent";
       const runningHtml =
         this.session.status === "running"
-          ? `<div class="chat-working-row">${SPINNER_SVG}<span>Working...</span></div>`
+          ? `<div class="chat-working-row" data-testid="chat-working-indicator">${SPINNER_SVG}<span data-role="working-label">${escapeHtml(this.activity || "Working...")}</span></div>`
           : "";
       this.timelineEl.innerHTML = `
         <div class="chat-empty-state">
@@ -2953,7 +3006,9 @@ export class ChatPane {
     }
 
     if (this.session.status === "running" && approvalsList.length === 0) {
-      parts.push(`<div class="chat-working-row" data-testid="chat-working-indicator">${SPINNER_SVG}<span>Working...</span></div>`);
+      parts.push(
+        `<div class="chat-working-row" data-testid="chat-working-indicator">${SPINNER_SVG}<span data-role="working-label">${escapeHtml(this.activity || "Working...")}</span></div>`
+      );
     }
 
     this.timelineEl.innerHTML = `<div class="chat-timeline-inner">${parts.join("")}</div>`;

@@ -23,7 +23,12 @@ from orca_web.chat import (
     derive_session_title,
     probe_cli_capabilities,
 )
-from orca_web.chat.common import _BaseChatAdapter, _truncate_tool_output
+from orca_web.chat.common import (
+    _BaseChatAdapter,
+    _build_tool_metadata,
+    _summarize_codex_item_data,
+    _truncate_tool_output,
+)
 from orca_web.chat.discovery import (
     _probe_claude_models,
     _probe_codex_models,
@@ -4559,6 +4564,803 @@ for raw in sys.stdin:
             self.assertEqual([m["content"] for m in cl_thinkings], ["Kept thought"])
             cl_texts = [m for m in cl_msgs if m["role"] == "assistant" and m["kind"] == "text"]
             self.assertEqual([m["content"] for m in cl_texts], ["Claude answer"])
+        finally:
+            ws_cl.close()
+            self.request("DELETE", f"/api/sessions/{cl_sid}")
+
+    def test_codex_v2_subagent_activity_wait_separation_and_child_isolation(self) -> None:
+        _write_executable(
+            self.fake_bin / "codex",
+            """#!/usr/bin/python3
+import json, sys
+
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.190.0", flush=True)
+    sys.exit(0)
+if sys.argv[1:] == ["app-server", "--help"]:
+    print("Usage: codex app-server", flush=True)
+    sys.exit(0)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"serverInfo": {"name": "codex"}}})
+    elif method == "thread/start":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": "thr_main_v2", "model": "gpt-5.4"}}})
+    elif method == "turn/start":
+        inp = params.get("input") or []
+        user_text = inp[0].get("text", "") if inp else ""
+        if "START_SUBAGENTS" in user_text:
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"turn": {"id": "turn_v2_1"}}})
+            evts = [
+                {"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr_main_v2", "turn": {"id": "turn_v2_1"}}},
+                {"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_main_v2", "item": {"id": "rs_v2_1", "type": "reasoning", "summary": []}}},
+                {"jsonrpc": "2.0", "method": "item/reasoning/summaryTextDelta", "params": {"threadId": "thr_main_v2", "itemId": "rs_v2_1", "delta": "**Planning subagent work**\\nSpawning explorer..."}},
+                {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_main_v2", "item": {"id": "rs_v2_1", "type": "reasoning", "summary": [{"text": "**Planning subagent work**\\nSpawning explorer..."}]}}},
+                {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_main_v2", "item": {"id": "sa_start_1", "type": "subAgentActivity", "kind": "started", "agentThreadId": "thr_child_1", "agentPath": "/root/explorer", "model": "gpt-5.4", "reasoningEffort": "high"}}},
+                {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_main_v2", "item": {"id": "sa_root_1", "type": "subAgentActivity", "kind": "interacted", "agentThreadId": "thr_main_v2", "agentPath": "/root"}}},
+                {"jsonrpc": "2.0", "method": "thread/started", "params": {"thread": {"id": "thr_child_2", "model": "gpt-5.4", "source": {"subAgent": {"thread_spawn": {"agent_path": "/root/tester", "agent_nickname": "Tester"}}}}}},
+                {"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_child_1", "item": {"id": "child_cmd_1", "type": "commandExecution", "command": ["git", "status"], "exitCode": None}}},
+                {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_child_1", "item": {"id": "child_cmd_1", "type": "commandExecution", "command": ["git", "status"], "exitCode": 0, "aggregatedOutput": "clean"}}},
+                {"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_child_1", "item": {"id": "child_stream_1", "type": "agentMessage"}}},
+                {"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": "thr_child_1", "itemId": "child_stream_1", "delta": "Working on audit..."}},
+                {"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_main_v2", "item": {"id": "call_wait_1", "type": "collabAgentToolCall", "tool": "wait", "receiverThreadIds": ["thr_child_1"], "status": "inProgress"}}},
+                {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_main_v2", "item": {"id": "call_wait_1", "type": "collabAgentToolCall", "tool": "wait", "receiverThreadIds": ["thr_child_1"], "agentsStates": {}, "status": "completed"}}},
+                {"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr_main_v2", "turn": {"id": "turn_v2_1", "status": "completed"}}},
+            ]
+            for ev in evts:
+                emit(ev)
+        else:
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"turn": {"id": "turn_v2_2"}}})
+            evts = [
+                {"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr_main_v2", "turn": {"id": "turn_v2_2"}}},
+                {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_child_1", "item": {"id": "child_stream_1", "type": "agentMessage", "text": "Audit complete: 0 bugs."}}},
+                {"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr_child_1", "turn": {"id": "turn_c1", "status": "completed"}}},
+                {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_main_v2", "item": {"id": "subagent-completed-1", "type": "subAgentActivity", "kind": "completed", "agentThreadId": "thr_child_1", "agentPath": "/root/explorer"}}},
+                {"jsonrpc": "2.0", "method": "thread/closed", "params": {"threadId": "thr_child_2"}},
+                {"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr_main_v2", "turn": {"id": "turn_v2_2", "status": "completed"}}},
+            ]
+            for ev in evts:
+                emit(ev)
+""",
+        )
+
+        st, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(st, 201)
+        sid = created["session"]["id"]
+        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            snap = ws.recv_json(timeout=3.0)
+            self.assertEqual(snap.get("activity"), "")
+
+            st1, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "START_SUBAGENTS"})
+            self.assertEqual(st1, 202)
+            evs1 = self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            activities = [e["activity"] for e in evs1 if e.get("type") == "activity"]
+            self.assertIn("Thinking...", activities)
+            self.assertIn("Planning subagent work", activities)
+            self.assertIn("Coordinating with subagents", activities)
+            self.assertIn("Waiting for subagents", activities)
+            self.assertEqual(activities[-1], "")
+
+            _, _, state1 = self.request("GET", f"/api/sessions/{sid}/messages")
+            self.assertEqual(state1["activity"], "")
+            msgs1 = state1["messages"]
+
+            sub_cards = [m for m in msgs1 if m["kind"] == "tool_use" and m["metadata"].get("is_subagent") is True]
+            self.assertEqual(len(sub_cards), 2)
+            explorer_card = next(m for m in sub_cards if m["metadata"].get("tool_use_id") == "sa_start_1")
+            self.assertEqual(explorer_card["status"], "running")
+            self.assertEqual(explorer_card["metadata"]["subagent_role"], "explorer")
+            self.assertEqual(explorer_card["metadata"]["subagent_path"], "/root/explorer")
+            self.assertEqual(explorer_card["metadata"]["subagent_model"], "gpt-5.4")
+            self.assertEqual(explorer_card["metadata"]["subagent_effort"], "high")
+            self.assertEqual(explorer_card["metadata"]["subagent_activity"], "started")
+            self.assertEqual(explorer_card["metadata"]["subagent_current_op"], "Run: git status")
+
+            tester_card = next(m for m in sub_cards if m["metadata"].get("subagent_role") == "Tester")
+            self.assertEqual(tester_card["status"], "running")
+
+            self.assertFalse(any(m["metadata"].get("subagent_path") == "/root" for m in msgs1))
+
+            wait_card = next(
+                m for m in msgs1 if m["kind"] == "tool_use" and m["metadata"].get("tool_use_id") == "call_wait_1"
+            )
+            self.assertFalse(wait_card["metadata"].get("is_subagent"))
+            self.assertEqual(wait_card["metadata"].get("output"), "Finished waiting")
+            self.assertEqual(wait_card["content"], "Wait for subagents")
+
+            child_stream_msg = next(
+                m
+                for m in msgs1
+                if m["kind"] == "text" and m["metadata"].get("parent_tool_use_id") == "sa_start_1"
+            )
+            self.assertEqual(child_stream_msg["status"], "streaming")
+            self.assertEqual(child_stream_msg["content"], "Working on audit...")
+
+            st2, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "FINISH_SUBAGENTS"})
+            self.assertEqual(st2, 202)
+            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+
+            _, _, state2 = self.request("GET", f"/api/sessions/{sid}/messages")
+            msgs2 = state2["messages"]
+            explorer_done = next(m for m in msgs2 if m["metadata"].get("tool_use_id") == "sa_start_1")
+            self.assertEqual(explorer_done["status"], "done")
+            self.assertEqual(explorer_done["metadata"]["subagent_activity"], "completed")
+            self.assertEqual(explorer_done["metadata"]["subagent_current_op"], "")
+            self.assertEqual(explorer_done["metadata"]["subagent_last_message"], "Audit complete: 0 bugs.")
+
+            child_done = next(
+                m
+                for m in msgs2
+                if m["kind"] == "text" and m["metadata"].get("parent_tool_use_id") == "sa_start_1"
+            )
+            self.assertEqual(child_done["status"], "done")
+            self.assertEqual(child_done["content"], "Audit complete: 0 bugs.")
+
+            tester_done = next(m for m in msgs2 if m["metadata"].get("subagent_role") == "Tester")
+            self.assertEqual(tester_done["status"], "done")
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_claude_primary_context_usage_background_subagent_and_activity(self) -> None:
+        _write_executable(
+            self.fake_bin / "claude",
+            """#!/usr/bin/python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg.get("request_id", ""), "response": {}}})
+        continue
+    if msg.get("type") != "user":
+        continue
+    emit({"type": "system", "subtype": "init", "session_id": "cl_bg_sid_1", "model": "claude-sonnet-4-6"})
+    emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "**Checking background tasks**\\nPreparing scan"}}})
+    emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+    emit({
+        "type": "stream_event",
+        "event": {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_bg_1",
+                "name": "Agent",
+                "input": {
+                    "subagent_type": "Explore",
+                    "description": "Scan repo",
+                    "run_in_background": True,
+                },
+            },
+        },
+    })
+    emit({
+        "type": "assistant",
+        "uuid": "u_main_bg_1",
+        "message": {
+            "role": "assistant",
+            "usage": {
+                "input_tokens": 2000,
+                "cache_creation_input_tokens": 500,
+                "cache_read_input_tokens": 3000,
+                "output_tokens": 400,
+            },
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_bg_1",
+                    "name": "Agent",
+                    "input": {
+                        "subagent_type": "Explore",
+                        "description": "Scan repo",
+                        "run_in_background": True,
+                    },
+                }
+            ],
+        },
+    })
+    emit({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_bg_1", "content": "Launched background task task_bg_99", "is_error": False}
+            ],
+        },
+    })
+    emit({"type": "system", "subtype": "task_started", "task_id": "task_bg_99", "tool_use_id": "toolu_bg_1"})
+    emit({"type": "system", "subtype": "task_progress", "task_id": "task_bg_99", "description": "Searching Python files"})
+    emit({
+        "type": "assistant",
+        "parent_tool_use_id": "toolu_bg_1",
+        "isSidechain": True,
+        "message": {
+            "role": "assistant",
+            "usage": {"input_tokens": 80000, "output_tokens": 10000},
+            "content": [{"type": "text", "text": "Scanning..."}],
+        },
+    })
+    emit({"type": "tool_progress", "tool_name": "Grep"})
+    emit({"type": "system", "subtype": "status", "status": "compacting"})
+    emit({"type": "system", "subtype": "status", "status": ""})
+    emit({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "task_bg_99",
+        "status": "completed",
+        "summary": "Found 12 modules",
+        "result": "Module list complete",
+    })
+    emit({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "duration_ms": 600,
+        "usage": {
+            "input_tokens": 130000,
+            "output_tokens": 15000,
+        },
+        "modelUsage": {
+            "claude-sonnet-4-6": {
+                "inputTokens": 80000,
+                "outputTokens": 10000,
+                "contextWindow": 200000,
+            },
+            "claude-haiku-4-5": {
+                "inputTokens": 50000,
+                "outputTokens": 5000,
+                "contextWindow": 200000,
+            },
+        },
+        "session_id": "cl_bg_sid_1",
+    })
+""",
+        )
+
+        st, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
+        )
+        self.assertEqual(st, 201)
+        sid = created["session"]["id"]
+        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            snap = ws.recv_json(timeout=3.0)
+            self.assertEqual(snap.get("activity"), "")
+
+            st_send, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Run bg scan"})
+            self.assertEqual(st_send, 202)
+            evs = self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+
+            activities = [e["activity"] for e in evs if e.get("type") == "activity"]
+            self.assertIn("Thinking...", activities)
+            self.assertIn("Checking background tasks", activities)
+            self.assertIn("Running subagent", activities)
+            self.assertIn("Running Grep...", activities)
+            self.assertIn("Compacting context...", activities)
+            self.assertEqual(activities[-1], "")
+
+            bg_updates = [
+                e["message"]
+                for e in evs
+                if e.get("type") == "message_updated"
+                and e["message"]["metadata"].get("tool_use_id") == "toolu_bg_1"
+            ]
+            self.assertTrue(
+                any(
+                    u["status"] == "running"
+                    and u["metadata"].get("subagent_launch_note") == "Launched background task task_bg_99"
+                    for u in bg_updates
+                )
+            )
+            self.assertTrue(
+                any(
+                    u["status"] == "running"
+                    and u["metadata"].get("subagent_current_op") == "Searching Python files"
+                    for u in bg_updates
+                )
+            )
+
+            ctx_evs = [e for e in evs if e.get("type") == "context_usage"]
+            self.assertEqual(len(ctx_evs), 1)
+            self.assertEqual(ctx_evs[0]["context_usage"]["used_tokens"], 5900)
+            self.assertEqual(ctx_evs[0]["context_usage"]["context_window"], 200000)
+            self.assertEqual(ctx_evs[0]["context_usage"]["percent"], 2.9)
+
+            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
+            self.assertEqual(state["activity"], "")
+            self.assertEqual(state["context_usage"]["used_tokens"], 5900)
+            bg_final = next(m for m in state["messages"] if m["metadata"].get("tool_use_id") == "toolu_bg_1")
+            self.assertEqual(bg_final["status"], "done")
+            self.assertEqual(bg_final["metadata"]["subagent_task_id"], "task_bg_99")
+            self.assertEqual(bg_final["metadata"]["subagent_current_op"], "")
+            self.assertEqual(bg_final["metadata"]["subagent_last_message"], "Found 12 modules")
+            self.assertEqual(bg_final["metadata"]["output"], "Module list complete")
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_codex_file_change_diff_synthesis_list_command_actions_and_native_rollout_import(self) -> None:
+        cwd = str(self.repo_dir)
+        _, cmd_summary, cmd_meta = _summarize_codex_item_data(
+            {
+                "type": "commandExecution",
+                "command": ["rg", "-n", "needle"],
+                "exitCode": None,
+                "commandActions": [{"type": "search"}, {"type": "read"}],
+            },
+            cwd=cwd,
+        )
+        self.assertEqual(cmd_summary, "Run: rg -n needle")
+        self.assertNotIn("exit_code", cmd_meta)
+        self.assertEqual(cmd_meta["command_actions"], ["search", "read"])
+
+        fc_meta = _build_tool_metadata(
+            "fileChange",
+            {
+                "changes": [
+                    {"path": "created.py", "kind": "add", "diff": "a = 1\nb = 2\n"},
+                    {"path": "removed.py", "kind": {"type": "delete"}, "diff": "old_line\n"},
+                ]
+            },
+            cwd=cwd,
+        )
+        self.assertEqual(fc_meta["additions"], 2)
+        self.assertEqual(fc_meta["deletions"], 1)
+        self.assertIn("+a = 1", fc_meta["diff"])
+        self.assertIn("-old_line", fc_meta["diff"])
+
+        codex_dir = self.fake_home / ".codex" / "sessions" / "2026" / "12" / "02"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        rollout_path = codex_dir / "rollout-v5-import.jsonl"
+        rollout_lines = [
+            {
+                "type": "session_meta",
+                "timestamp": "2026-12-02T10:00:00Z",
+                "payload": {"id": "cx_rollout_v5", "cwd": cwd},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-02T10:00:00Z",
+                "payload": {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "<environment_context><cwd>/repo</cwd></environment_context>"},
+                        {"type": "input_text", "text": "<AGENTS.md>rules</AGENTS.md>"},
+                    ],
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:01Z",
+                "payload": {"type": "task_started", "turn_id": "turn_rollout_1"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:01Z",
+                "payload": {"type": "user_message", "message": "Fix rollout import"},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-02T10:00:01Z",
+                "payload": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Fix rollout import"}],
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:02Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "Reasoning", "id": "rs_r1", "summary": [{"text": "Checking files"}]},
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:03Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "CommandExecution",
+                        "id": "cmd_r1",
+                        "command": ["ls", "-la"],
+                        "aggregated_output": "ok",
+                        "exit_code": 0,
+                        "command_actions": [{"type": "listFiles"}],
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:04Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "FileChange",
+                        "id": "fc_r1",
+                        "changes": [{"path": "new.txt", "kind": {"type": "add"}, "diff": "alpha\nbeta\n"}],
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:05Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "SubAgentActivity",
+                        "id": "sa_r_start",
+                        "kind": "started",
+                        "agent_thread_id": "thr_sub_r1",
+                        "agent_path": "/root/reviewer",
+                        "model": "gpt-5.4",
+                        "reasoning_effort": "high",
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:06Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "SubAgentActivity",
+                        "id": "sa_r_root",
+                        "kind": "interacted",
+                        "agent_path": "/root",
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:07Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "SubAgentActivity",
+                        "id": "sa_r_done",
+                        "kind": "completed",
+                        "agent_thread_id": "thr_sub_r1",
+                        "agent_path": "/root/reviewer",
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T10:00:08Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "AgentMessage", "id": "am_r1", "text": "All fixed."},
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-02T10:00:08Z",
+                "payload": {
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "All fixed."}],
+                },
+            },
+        ]
+        rollout_path.write_text("\n".join(json.dumps(line) for line in rollout_lines) + "\n", encoding="utf-8")
+
+        st, _, imported = self.request(
+            "POST",
+            f"/api/worktrees/{self.wt_id}/native-sessions/import",
+            body={"agent_type": "codex", "provider_session_id": "cx_rollout_v5"},
+        )
+        self.assertEqual(st, 201)
+        sid = imported["session"]["id"]
+        self.assertEqual(imported["session"]["title"], "Fix rollout import")
+        try:
+            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
+            msgs = state["messages"]
+
+            user_msgs = [m for m in msgs if m["role"] == "user"]
+            self.assertEqual(len(user_msgs), 1)
+            self.assertEqual(user_msgs[0]["content"], "Fix rollout import")
+            self.assertEqual(user_msgs[0]["metadata"].get("turn_id"), "turn_rollout_1")
+
+            thinkings = [m for m in msgs if m["kind"] == "thinking"]
+            self.assertEqual([m["content"] for m in thinkings], ["Checking files"])
+
+            cmd_msg = next(
+                m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("tool_name") == "commandExecution"
+            )
+            self.assertEqual(cmd_msg["metadata"]["command_actions"], ["listFiles"])
+            self.assertEqual(cmd_msg["metadata"]["exit_code"], 0)
+            self.assertEqual(cmd_msg["metadata"]["output"], "ok")
+
+            fc_msg = next(
+                m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("tool_name") == "fileChange"
+            )
+            self.assertEqual(fc_msg["metadata"]["additions"], 2)
+            self.assertEqual(fc_msg["metadata"]["deletions"], 0)
+            self.assertIn("+alpha", fc_msg["metadata"]["diff"])
+
+            sub_msgs = [m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("is_subagent") is True]
+            self.assertEqual(len(sub_msgs), 1)
+            self.assertEqual(sub_msgs[0]["metadata"]["subagent_role"], "reviewer")
+            self.assertEqual(sub_msgs[0]["metadata"]["subagent_activity"], "completed")
+            self.assertEqual(sub_msgs[0]["status"], "done")
+
+            asst_texts = [m for m in msgs if m["role"] == "assistant" and m["kind"] == "text"]
+            self.assertEqual([m["content"] for m in asst_texts], ["All fixed."])
+        finally:
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+    def test_parity_adversarial_fixes_subagent_races_context_window_and_markdown_add_diff(self) -> None:
+        cwd = str(self.repo_dir)
+        md_meta = _build_tool_metadata(
+            "fileChange",
+            {
+                "changes": [
+                    {
+                        "path": "NOTES.md",
+                        "kind": {"type": "add"},
+                        "diff": "# Notes\n- first item\n- second item\n",
+                    }
+                ]
+            },
+            cwd=cwd,
+        )
+        self.assertEqual(md_meta["additions"], 3)
+        self.assertEqual(md_meta["deletions"], 0)
+        self.assertIn("+- first item", md_meta["diff"])
+
+        codex_dir = self.fake_home / ".codex" / "sessions" / "2026" / "12" / "02"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        rollout_path = codex_dir / "rollout-v5-interacted.jsonl"
+        rollout_lines = [
+            {
+                "type": "session_meta",
+                "timestamp": "2026-12-02T11:00:00Z",
+                "payload": {"id": "cx_rollout_interacted", "cwd": cwd},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-02T11:00:00Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /repo\nRules"}],
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-02T11:00:00Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "<skill>\n<name>verify</name>\n</skill>"}],
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T11:00:01Z",
+                "payload": {"type": "user_message", "message": "Follow up with researcher"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T11:00:02Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "SubAgentActivity",
+                        "id": "call_interacted_1",
+                        "kind": "interacted",
+                        "agent_thread_id": "thr_reused_1",
+                        "agent_path": "/root/orca_research",
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-02T11:00:03Z",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "SubAgentActivity",
+                        "id": "sa_done_reused_1",
+                        "kind": "completed",
+                        "agent_thread_id": "thr_reused_1",
+                        "agent_path": "/root/orca_research",
+                    },
+                },
+            },
+        ]
+        rollout_path.write_text("\n".join(json.dumps(x) for x in rollout_lines) + "\n", encoding="utf-8")
+        st_imp, _, imported = self.request(
+            "POST",
+            f"/api/worktrees/{self.wt_id}/native-sessions/import",
+            body={"agent_type": "codex", "provider_session_id": "cx_rollout_interacted"},
+        )
+        self.assertEqual(st_imp, 201)
+        imp_sid = imported["session"]["id"]
+        try:
+            self.assertEqual(imported["session"]["title"], "Follow up with researcher")
+            _, _, imp_state = self.request("GET", f"/api/sessions/{imp_sid}/messages")
+            user_msgs = [m for m in imp_state["messages"] if m["role"] == "user"]
+            self.assertEqual([m["content"] for m in user_msgs], ["Follow up with researcher"])
+            sub_cards = [
+                m for m in imp_state["messages"] if m["kind"] == "tool_use" and m["metadata"].get("is_subagent") is True
+            ]
+            self.assertEqual(len(sub_cards), 1)
+            self.assertEqual(sub_cards[0]["metadata"]["subagent_role"], "orca_research")
+            self.assertEqual(sub_cards[0]["status"], "done")
+        finally:
+            self.request("DELETE", f"/api/sessions/{imp_sid}")
+
+        _write_executable(
+            self.fake_bin / "codex",
+            """#!/usr/bin/python3
+import json, sys
+
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.180.0", flush=True)
+    sys.exit(0)
+if sys.argv[1:] == ["app-server", "--help"]:
+    print("Usage: codex app-server", flush=True)
+    sys.exit(0)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"serverInfo": {"name": "codex"}}})
+    elif method == "thread/start":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": "thr_race_main", "model": "gpt-6-luna"}}})
+    elif method == "turn/start":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"turn": {"id": "turn_race_1"}}})
+        emit({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr_race_main", "turn": {"id": "turn_race_1"}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_race_main", "item": {"id": "call_sp_empty", "type": "collabAgentToolCall", "tool": "spawnAgent", "prompt": "Audit auth", "receiverThreadIds": []}}})
+        emit({"jsonrpc": "2.0", "method": "thread/started", "params": {"thread": {"id": "thr_race_child", "agentNickname": "auth_audit", "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "thr_race_main", "agent_path": "/root/auth_audit"}}}}}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_race_main", "item": {"id": "call_sp_empty", "type": "collabAgentToolCall", "tool": "spawnAgent", "prompt": "Audit auth", "status": "completed", "receiverThreadIds": ["thr_race_child"], "agentsStates": {"thr_race_child": {"status": "running"}}}}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_race_main", "item": {"id": "sa_done_race", "type": "subAgentActivity", "kind": "completed", "agentThreadId": "thr_race_child", "agentPath": "/root/auth_audit"}}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_race_main", "item": {"id": "sa_late_start", "type": "subAgentActivity", "kind": "started", "agentThreadId": "thr_race_child", "agentPath": "/root/auth_audit"}}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_race_main", "item": {"id": "sa_int_1", "type": "subAgentActivity", "kind": "interacted", "agentThreadId": "thr_race_reused", "agentPath": "/root/reused_worker"}}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_race_reused", "item": {"id": "c_reused_cmd", "type": "commandExecution", "command": "ls", "exitCode": 0, "status": "completed"}}})
+        emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr_race_main", "turn": {"id": "turn_race_1", "status": "interrupted"}}})
+""",
+        )
+        st_cx, _, created_cx = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(st_cx, 201)
+        cx_sid = created_cx["session"]["id"]
+        ws_cx = RawWSClient(self.host, self.port, f"/ws/chat/{cx_sid}?token={self.auth_token}")
+        try:
+            ws_cx.recv_json(timeout=3.0)
+            self.request("POST", f"/api/sessions/{cx_sid}/messages", body={"text": "Test subagent races"})
+            self.drain_until(ws_cx, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, cx_state = self.request("GET", f"/api/sessions/{cx_sid}/messages")
+            subs = [
+                m for m in cx_state["messages"] if m["kind"] == "tool_use" and m["metadata"].get("is_subagent") is True
+            ]
+            self.assertEqual(len(subs), 2)
+            self.assertTrue(all(m["status"] == "done" for m in subs))
+            reused = next(m for m in subs if m["metadata"].get("subagent_role") == "reused_worker")
+            reused_children = [
+                m for m in cx_state["messages"] if m["metadata"].get("parent_tool_use_id") == reused["metadata"]["tool_use_id"]
+            ]
+            self.assertEqual(len(reused_children), 1)
+        finally:
+            ws_cx.close()
+            self.request("DELETE", f"/api/sessions/{cx_sid}")
+
+        _write_executable(
+            self.fake_bin / "claude",
+            """#!/usr/bin/python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg.get("request_id", ""), "response": {}}})
+        continue
+    if msg.get("type") == "user":
+        emit({"type": "system", "subtype": "init", "session_id": "cl_race_1", "model": "claude-sonnet-4-6[1m]"})
+        emit({
+            "type": "assistant",
+            "uuid": "u_cl_race_1",
+            "message": {
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 100000, "output_tokens": 0},
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_bg_race",
+                        "name": "Agent",
+                        "input": {"description": "Bg job", "run_in_background": True},
+                    }
+                ],
+            },
+        })
+        emit({"type": "system", "subtype": "task_started", "task_id": "task_race_1", "tool_use_id": "toolu_bg_race"})
+        emit({"type": "system", "subtype": "task_notification", "task_id": "task_race_1", "status": "failed", "result": "Real boom"})
+        emit({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_bg_race", "content": "Async agent launched"}],
+            },
+        })
+        emit({"type": "system", "subtype": "task_progress", "task_id": "task_race_1", "description": "Late progress"})
+        emit({
+            "type": "result",
+            "session_id": "cl_race_1",
+            "is_error": False,
+            "modelUsage": {
+                "claude-haiku-4-5-20251001": {"contextWindow": 200000, "inputTokens": 50000},
+                "claude-sonnet-4-6": {"contextWindow": 1000000, "inputTokens": 100000},
+            },
+        })
+""",
+        )
+        st_cl, _, created_cl = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "model": "sonnet"},
+        )
+        self.assertEqual(st_cl, 201)
+        cl_sid = created_cl["session"]["id"]
+        ws_cl = RawWSClient(self.host, self.port, f"/ws/chat/{cl_sid}?token={self.auth_token}")
+        try:
+            ws_cl.recv_json(timeout=3.0)
+            self.request("POST", f"/api/sessions/{cl_sid}/messages", body={"text": "Test claude races"})
+            self.drain_until(ws_cl, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, cl_state = self.request("GET", f"/api/sessions/{cl_sid}/messages")
+            self.assertEqual(cl_state["context_usage"]["context_window"], 1000000)
+            self.assertEqual(cl_state["context_usage"]["percent"], 10.0)
+            bg_card = next(m for m in cl_state["messages"] if m["metadata"].get("tool_use_id") == "toolu_bg_race")
+            self.assertEqual(bg_card["status"], "error")
+            self.assertTrue(bg_card["metadata"]["is_error"])
+            self.assertEqual(bg_card["metadata"]["output"], "Real boom")
+            self.assertEqual(bg_card["metadata"]["subagent_launch_note"], "Async agent launched")
         finally:
             ws_cl.close()
             self.request("DELETE", f"/api/sessions/{cl_sid}")
