@@ -1,5 +1,5 @@
 import { api, buildWsUrl } from "./api.js";
-import { groupMessagesIntoTurns, summarizeFoldItems } from "./chat_turns.js";
+import { groupMessagesIntoTurns, isSubagentToolMessage, summarizeFoldItems } from "./chat_turns.js";
 import { escapeHtml, renderMarkdown, renderUserPrompt } from "./markdown.js";
 
 const MAX_CONSECUTIVE_FAILED_OPENS = 3;
@@ -43,6 +43,7 @@ function saveCustomModel(agentType, model) {
 }
 
 const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
+const SUBAGENT_ICON_SVG = `<svg class="tool-svg subagent-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><path d="M4.5 6.2v2.2c0 1.9 1.5 3.4 3.4 3.4h1.6M6.5 4.2h3"></path></svg>`;
 const STOP_SQUARE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"></rect></svg>`;
 const SHIELD_SVG = `<svg class="perm-shield-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8z"></path><path d="M8 5.5v3M8 10.6h.01"></path></svg>`;
 const CHEVRON_SVG = `<svg class="chat-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
@@ -2711,9 +2712,192 @@ export class ChatPane {
     `;
   }
 
-  renderMessageItemHtml(msg, resultByToolUseId, { isIntermediate = false } = {}) {
+  collectNestedHiddenIds(msg, subagentChildrenByParentId, depth = 0) {
+    if (!msg) {
+      return;
+    }
+    this.hiddenMessageIds.add(msg.id);
+    if (!subagentChildrenByParentId || depth >= 4) {
+      return;
+    }
+    const meta = msg.metadata || {};
+    const key = meta.tool_use_id || meta.item_id;
+    if (!key) {
+      return;
+    }
+    const children = subagentChildrenByParentId.get(String(key));
+    if (!Array.isArray(children)) {
+      return;
+    }
+    for (const child of children) {
+      this.collectNestedHiddenIds(child, subagentChildrenByParentId, depth + 1);
+    }
+  }
+
+  renderSubagentCardHtml(msg, resultByToolUseId, subagentChildrenByParentId, { depth = 0 } = {}) {
+    const meta = msg.metadata || {};
+    const input = meta.input && typeof meta.input === "object" ? meta.input : {};
+    const key = meta.tool_use_id || meta.item_id;
+    const keyStr = key ? String(key) : "";
+    const pairedResult = keyStr ? resultByToolUseId.get(keyStr) : null;
+    const children =
+      keyStr && subagentChildrenByParentId && depth < 4
+        ? subagentChildrenByParentId.get(keyStr) || []
+        : [];
+    const isOpen = this.expandedIds.has(msg.id);
+    if (!isOpen) {
+      for (const child of children) {
+        this.collectNestedHiddenIds(child, subagentChildrenByParentId, depth + 1);
+      }
+    }
+
+    const roleLabel = String(
+      meta.subagent_role ||
+        input.subagent_type ||
+        input.role ||
+        input.name ||
+        meta.subagent_action ||
+        "Subagent"
+    ).trim();
+    const rawTitle = String(
+      meta.subagent_title || input.description || input.title || msg.content || "Subagent task"
+    ).trim();
+    const cleanTitle =
+      roleLabel && rawTitle.toLowerCase().startsWith(`${roleLabel.toLowerCase()}:`)
+        ? rawTitle.slice(roleLabel.length + 1).trim() || rawTitle
+        : rawTitle;
+    const modelLabel = compactModelLabel(meta.subagent_model || input.model || "");
+    const promptText = String(meta.subagent_prompt || input.prompt || "").trim();
+    const resultText = pairedResult
+      ? String(pairedResult.content || "").trim()
+      : String(meta.output || "").trim();
+    const states = Array.isArray(meta.subagent_states) ? meta.subagent_states : [];
+    const activity = String(meta.subagent_activity || "").trim();
+    const isErrorResult = Boolean(
+      (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
+        meta.is_error ||
+        msg.status === "error"
+    );
+    const isRunning = msg.status === "running";
+
+    const stepCount = children.length;
+    const statusParts = [];
+    if (isRunning) {
+      statusParts.push(activity ? activity : "Running");
+    } else if (isErrorResult) {
+      statusParts.push("Failed");
+    } else {
+      statusParts.push("Done");
+    }
+    if (stepCount > 0) {
+      statusParts.push(`${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
+    } else if (states.length > 0) {
+      statusParts.push(`${states.length} ${states.length === 1 ? "agent" : "agents"}`);
+    }
+    const statusText = statusParts.join(" · ");
+    const hasBody = Boolean(promptText || states.length > 0 || children.length > 0 || resultText);
+
+    let bodyHtml = "";
+    if (isOpen && hasBody) {
+      const sections = [];
+      if (promptText) {
+        sections.push(`
+          <div class="chat-subagent-section">
+            <div class="chat-tool-section-label">Task</div>
+            <div class="chat-subagent-prompt">${escapeHtml(promptText)}</div>
+          </div>
+        `);
+      }
+      if (states.length > 0) {
+        const stateRows = states
+          .map((st) => {
+            const stStatus = String(st.status || "done");
+            const stMsg = String(st.message || st.thread_id || "").trim();
+            return `
+              <div class="chat-subagent-state-row">
+                <span class="chat-subagent-state-pill status-${escapeHtml(stStatus.toLowerCase())}">${escapeHtml(stStatus)}</span>
+                <span class="chat-subagent-state-msg">${escapeHtml(stMsg)}</span>
+              </div>
+            `;
+          })
+          .join("");
+        sections.push(`
+          <div class="chat-subagent-section">
+            <div class="chat-tool-section-label">Agents</div>
+            <div class="chat-subagent-states">${stateRows}</div>
+          </div>
+        `);
+      }
+      if (children.length > 0) {
+        const childHtml = children
+          .map((child) =>
+            this.renderMessageItemHtml(child, resultByToolUseId, {
+              isIntermediate: true,
+              subagentChildrenByParentId,
+              depth: depth + 1,
+            })
+          )
+          .join("");
+        sections.push(`
+          <div class="chat-subagent-section">
+            <div class="chat-tool-section-label">Steps (${children.length})</div>
+            <div class="chat-subagent-steps" data-testid="chat-subagent-steps">${childHtml}</div>
+          </div>
+        `);
+      }
+      if (resultText) {
+        sections.push(`
+          <div class="chat-subagent-section">
+            <div class="chat-tool-section-label">Result</div>
+            <div class="md-prose chat-subagent-result" data-testid="chat-subagent-result">${renderMarkdown(resultText)}</div>
+          </div>
+        `);
+      }
+      bodyHtml = `<div class="chat-subagent-body" data-testid="chat-subagent-body">${sections.join("")}</div>`;
+    }
+
+    return `
+      <div
+        class="chat-subagent-card${isOpen ? " open" : ""}${isRunning ? " is-running" : ""}${isErrorResult ? " tool-error" : ""}"
+        data-msg-id="${escapeHtml(msg.id)}"
+        data-testid="chat-subagent-card"
+      >
+        <button
+          type="button"
+          class="chat-subagent-row"
+          data-action="toggle-collapse"
+          data-collapse-id="${escapeHtml(msg.id)}"
+          data-testid="chat-subagent-toggle"
+          aria-expanded="${isOpen ? "true" : "false"}"
+        >
+          <span class="chat-subagent-main">
+            ${SUBAGENT_ICON_SVG}
+            <span class="chat-subagent-badge">${escapeHtml(roleLabel)}</span>
+            <span class="chat-subagent-title" title="${escapeHtml(cleanTitle)}">${escapeHtml(cleanTitle)}</span>
+            ${modelLabel ? `<span class="chat-subagent-model">${escapeHtml(modelLabel)}</span>` : ""}
+          </span>
+          <span class="chat-subagent-right">
+            ${isRunning ? SPINNER_SVG : ""}
+            <span class="chat-subagent-status${isRunning ? " is-running" : ""}${isErrorResult ? " is-error" : ""}">${escapeHtml(statusText)}</span>
+            ${hasBody ? CHEVRON_SVG : ""}
+          </span>
+        </button>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
+  renderMessageItemHtml(
+    msg,
+    resultByToolUseId,
+    { isIntermediate = false, subagentChildrenByParentId = null, depth = 0 } = {}
+  ) {
     if (msg.role === "user" && msg.kind === "text") {
       return this.renderUserMessageHtml(msg);
+    }
+
+    if (isSubagentToolMessage(msg) && depth < 4) {
+      return this.renderSubagentCardHtml(msg, resultByToolUseId, subagentChildrenByParentId, { depth });
     }
 
     if (msg.kind === "thinking") {
@@ -2895,10 +3079,13 @@ export class ChatPane {
       return;
     }
 
-    const { turns, resultByToolUseId } = groupMessagesIntoTurns(this.messages, {
-      isActiveSession: this.isTurnActive(),
-      pendingApprovalIds: new Set(this.pendingApprovals.keys()),
-    });
+    const { turns, resultByToolUseId, subagentChildrenByParentId } = groupMessagesIntoTurns(
+      this.messages,
+      {
+        isActiveSession: this.isTurnActive(),
+        pendingApprovalIds: new Set(this.pendingApprovals.keys()),
+      }
+    );
 
     const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
     const nowLastTurnActive = Boolean(lastTurn && lastTurn.isActiveTurn);
@@ -2957,13 +3144,18 @@ export class ChatPane {
           );
           if (!isOpen) {
             for (const item of seg.intermediateItems) {
-              this.hiddenMessageIds.add(item.id);
+              this.collectNestedHiddenIds(item, subagentChildrenByParentId, 0);
             }
           }
           const bodyHtml = isOpen
             ? `<div class="chat-turn-steps-body" data-testid="chat-turn-steps-body">
                 ${seg.intermediateItems
-                  .map((item) => this.renderMessageItemHtml(item, resultByToolUseId, { isIntermediate: true }))
+                  .map((item) =>
+                    this.renderMessageItemHtml(item, resultByToolUseId, {
+                      isIntermediate: true,
+                      subagentChildrenByParentId,
+                    })
+                  )
                   .join("")}
                 ${
                   foldInfo.details.length > 0
@@ -2992,7 +3184,9 @@ export class ChatPane {
         }
 
         for (const finalMsg of seg.finalMessages) {
-          turnParts.push(this.renderMessageItemHtml(finalMsg, resultByToolUseId));
+          turnParts.push(
+            this.renderMessageItemHtml(finalMsg, resultByToolUseId, { subagentChildrenByParentId })
+          );
         }
         for (const errMsg of seg.errors) {
           turnParts.push(this.renderMessageItemHtml(errMsg, resultByToolUseId));

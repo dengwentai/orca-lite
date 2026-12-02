@@ -3296,6 +3296,195 @@ for line in sys.stdin:
             ws_events.close()
             self.request("DELETE", f"/api/sessions/{sid}")
 
+    def test_claude_and_codex_subagent_stream_isolation_and_metadata(self) -> None:
+        _write_executable(
+            self.fake_bin / "claude",
+            """#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    sys.stdout.write(json.dumps({"type": "system", "subtype": "init", "session_id": "cl-sub-sid", "model": "claude-sonnet-4-6"}) + "\\n")
+    sys.stdout.write(json.dumps({
+        "type": "assistant",
+        "uuid": "main-uuid-call",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_sub_a", "name": "Agent", "input": {"subagent_type": "Explore", "description": "Inspect auth flow", "model": "claude-haiku-4-5", "prompt": "Check auth"}},
+                {"type": "tool_use", "id": "toolu_sub_b", "name": "Task", "input": {"subagent_type": "Reviewer", "description": "Audit store SQL", "prompt": "Audit SQL"}},
+            ],
+        },
+    }) + "\\n")
+    sys.stdout.write(json.dumps({"type": "stream_event", "parent_tool_use_id": "toolu_sub_a", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}}) + "\\n")
+    sys.stdout.write(json.dumps({"type": "stream_event", "parent_tool_use_id": "toolu_sub_b", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}}) + "\\n")
+    sys.stdout.write(json.dumps({"type": "stream_event", "parent_tool_use_id": "toolu_sub_a", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Alpha "}}}) + "\\n")
+    sys.stdout.write(json.dumps({"type": "stream_event", "parent_tool_use_id": "toolu_sub_b", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Beta "}}}) + "\\n")
+    sys.stdout.write(json.dumps({"type": "stream_event", "parent_tool_use_id": "toolu_sub_a", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done."}}}) + "\\n")
+    sys.stdout.write(json.dumps({"type": "stream_event", "parent_tool_use_id": "toolu_sub_b", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done."}}}) + "\\n")
+    sys.stdout.write(json.dumps({
+        "type": "assistant",
+        "parent_tool_use_id": "toolu_sub_a",
+        "uuid": "sub-uuid-a-should-not-leak",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Alpha done."},
+                {"type": "tool_use", "id": "toolu_child_read", "name": "Read", "input": {"file_path": "orca_web/server.py"}},
+            ],
+        },
+    }) + "\\n")
+    sys.stdout.write(json.dumps({
+        "type": "user",
+        "parent_tool_use_id": "toolu_sub_a",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_child_read", "content": "ok"}]},
+    }) + "\\n")
+    sys.stdout.write(json.dumps({
+        "type": "assistant",
+        "parent_tool_use_id": "toolu_sub_b",
+        "uuid": "sub-uuid-b-should-not-leak",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "Beta done."}]},
+    }) + "\\n")
+    sys.stdout.write(json.dumps({
+        "type": "user",
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_sub_a", "content": "Auth looks solid."},
+            {"type": "tool_result", "tool_use_id": "toolu_sub_b", "content": "SQL uses parameters."},
+        ]},
+    }) + "\\n")
+    sys.stdout.write(json.dumps({
+        "type": "assistant",
+        "uuid": "main-uuid-final",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "Both subagents completed cleanly."}]},
+    }) + "\\n")
+    sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "session_id": "cl-sub-sid", "duration_ms": 1200}) + "\\n")
+    sys.stdout.flush()
+    break
+""",
+        )
+
+        st_cl, _, cl_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "title": "Claude Subagents"},
+        )
+        self.assertEqual(st_cl, 201)
+        cl_sid = cl_body["session"]["id"]
+        ws_cl = RawWSClient(self.host, self.port, f"/ws/chat/{cl_sid}?token={self.auth_token}")
+        try:
+            self.drain_until(ws_cl, lambda m, _: m.get("type") == "snapshot")
+            st_m, _, _ = self.request("POST", f"/api/sessions/{cl_sid}/messages", body={"text": "Run two subagents"})
+            self.assertEqual(st_m, 202)
+            self.drain_until(ws_cl, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, state_cl = self.request("GET", f"/api/sessions/{cl_sid}/messages")
+            msgs = state_cl["messages"]
+
+            sub_cards = [m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("is_subagent")]
+            self.assertEqual(len(sub_cards), 2)
+            card_a = next(m for m in sub_cards if m["metadata"].get("tool_use_id") == "toolu_sub_a")
+            self.assertEqual(card_a["metadata"]["subagent_role"], "Explore")
+            self.assertEqual(card_a["metadata"]["subagent_title"], "Inspect auth flow")
+            self.assertEqual(card_a["metadata"]["subagent_model"], "claude-haiku-4-5")
+            self.assertEqual(card_a["metadata"]["output"], "Auth looks solid.")
+
+            children_a = [m for m in msgs if m["metadata"].get("parent_tool_use_id") == "toolu_sub_a"]
+            children_b = [m for m in msgs if m["metadata"].get("parent_tool_use_id") == "toolu_sub_b"]
+            self.assertTrue(any(m["kind"] == "text" and m["content"] == "Alpha done." for m in children_a))
+            self.assertTrue(any(m["kind"] == "tool_use" and m["metadata"].get("tool_name") == "Read" for m in children_a))
+            self.assertTrue(any(m["kind"] == "text" and m["content"] == "Beta done." for m in children_b))
+            for ch in children_a + children_b:
+                self.assertNotIn("provider_uuid", ch["metadata"])
+
+            main_texts = [
+                m for m in msgs
+                if m["role"] == "assistant" and m["kind"] == "text" and not m["metadata"].get("parent_tool_use_id")
+            ]
+            self.assertEqual(len(main_texts), 1)
+            self.assertEqual(main_texts[0]["content"], "Both subagents completed cleanly.")
+            self.assertEqual(main_texts[0]["metadata"].get("provider_uuid"), "main-uuid-final")
+        finally:
+            ws_cl.close()
+            self.request("DELETE", f"/api/sessions/{cl_sid}")
+
+        _write_executable(
+            self.fake_bin / "codex",
+            """#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "thread/start":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"thread": {"id": "thr_main_1"}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "turn/start":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"turn": {"id": "turn_main_1"}}}) + "\\n")
+        evts = [
+            {"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr_main_1", "turn": {"id": "turn_main_1"}}},
+            {"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_main_1", "item": {"id": "call_spawn_1", "type": "collabAgentToolCall", "tool": "spawnAgent", "prompt": "Audit auth module", "model": "gpt-5", "receiverThreadIds": ["thr_sub_1"], "status": "inProgress"}}},
+            {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_main_1", "item": {"id": "act_1", "type": "subAgentActivity", "agentThreadId": "thr_sub_1", "agentPath": "agents/auditor", "kind": "exploring", "model": "gpt-5"}}},
+            {"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr_sub_1", "turn": {"id": "turn_sub_1"}}},
+            {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_sub_1", "item": {"id": "cmd_1", "type": "commandExecution", "command": "pytest -q", "exitCode": 0, "aggregatedOutput": "ok"}}},
+            {"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr_sub_1", "turn": {"id": "turn_sub_1", "status": "completed"}}},
+            {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_main_1", "item": {"id": "call_spawn_1", "type": "collabAgentToolCall", "tool": "spawnAgent", "prompt": "Audit auth module", "model": "gpt-5", "receiverThreadIds": ["thr_sub_1"], "agentsStates": {"thr_sub_1": {"status": "completed", "message": "No auth flaws found."}}, "status": "completed"}}},
+            {"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_main_1", "item": {"id": "msg_final", "type": "agentMessage", "text": "Codex coordinator summary."}}},
+            {"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr_main_1", "turn": {"id": "turn_main_1", "status": "completed"}}},
+        ]
+        for ev in evts:
+            sys.stdout.write(json.dumps(ev) + "\\n")
+        sys.stdout.flush()
+""",
+        )
+
+        st_cx, _, cx_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex", "title": "Codex Subagents"},
+        )
+        self.assertEqual(st_cx, 201)
+        cx_sid = cx_body["session"]["id"]
+        ws_cx = RawWSClient(self.host, self.port, f"/ws/chat/{cx_sid}?token={self.auth_token}")
+        try:
+            self.drain_until(ws_cx, lambda m, _: m.get("type") == "snapshot")
+            st_m, _, _ = self.request("POST", f"/api/sessions/{cx_sid}/messages", body={"text": "Spawn auditor"})
+            self.assertEqual(st_m, 202)
+            self.drain_until(ws_cx, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, state_cx = self.request("GET", f"/api/sessions/{cx_sid}/messages")
+            msgs = state_cx["messages"]
+
+            empty_texts = [m for m in msgs if m["role"] == "assistant" and m["kind"] == "text" and not m["content"].strip()]
+            self.assertEqual(empty_texts, [])
+
+            turn_summaries = [m for m in msgs if m["kind"] == "turn_summary"]
+            self.assertEqual(len(turn_summaries), 1)
+
+            spawn_card = next(m for m in msgs if m["kind"] == "tool_use" and m["metadata"].get("is_subagent"))
+            self.assertEqual(spawn_card["metadata"]["subagent_role"], "auditor")
+            self.assertEqual(spawn_card["metadata"]["subagent_activity"], "exploring")
+            self.assertEqual(spawn_card["metadata"]["subagent_model"], "gpt-5")
+            self.assertEqual(len(spawn_card["metadata"]["subagent_states"]), 1)
+            self.assertIn("No auth flaws found.", spawn_card["metadata"]["output"])
+
+            child_cmds = [m for m in msgs if m["metadata"].get("parent_tool_use_id") == "call_spawn_1"]
+            self.assertEqual(len(child_cmds), 1)
+            self.assertEqual(child_cmds[0]["metadata"].get("tool_name"), "commandExecution")
+
+            main_texts = [
+                m for m in msgs
+                if m["role"] == "assistant" and m["kind"] == "text" and not m["metadata"].get("parent_tool_use_id")
+            ]
+            self.assertEqual([m["content"] for m in main_texts], ["Codex coordinator summary."])
+        finally:
+            ws_cx.close()
+            self.request("DELETE", f"/api/sessions/{cx_sid}")
+
 
 if __name__ == "__main__":
     unittest.main()
