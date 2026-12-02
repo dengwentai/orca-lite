@@ -1,4 +1,5 @@
 import { api, buildWsUrl } from "./api.js";
+import { groupMessagesIntoTurns, summarizeFoldItems } from "./chat_turns.js";
 import { escapeHtml, renderMarkdown, renderUserPrompt } from "./markdown.js";
 
 const MAX_CONSECUTIVE_FAILED_OPENS = 3;
@@ -366,6 +367,16 @@ export class ChatPane {
     this.pendingAttachments = [];
     this.dragDepth = 0;
     this.expandedIds = new Set();
+    this.turnFoldOverrides = new Map();
+    this.hiddenMessageIds = new Set();
+    this.lastTurns = [];
+    this.activeTurnId = "";
+    this.lastRailSignature = "";
+    this.programmaticScrollUntil = 0;
+    this.wasLastTurnActive = false;
+    this.lastActiveTurnId = "";
+    this.scrollSpyRaf = null;
+    this.highlightTimer = null;
     this.connectionState = "connecting";
     this.theme = getDocumentTheme();
     this.rewinding = false;
@@ -393,6 +404,9 @@ export class ChatPane {
     this.hostEl.dataset.sessionId = this.sessionId;
     this.hostEl.innerHTML = this.buildShellHtml();
 
+    this.turnRailEl = this.hostEl.querySelector('[data-role="turn-rail"]');
+    this.turnTicksEl = this.hostEl.querySelector('[data-role="turn-ticks"]');
+    this.turnPopoverEl = this.hostEl.querySelector('[data-role="turn-popover"]');
     this.timelineEl = this.hostEl.querySelector('[data-role="timeline"]');
     this.mentionMenuEl = this.hostEl.querySelector('[data-role="mention-menu"]');
     this.composerCardEl = this.hostEl.querySelector('[data-role="composer-card"]');
@@ -426,7 +440,15 @@ export class ChatPane {
     ).join("");
 
     return `
-      <div class="chat-timeline" data-role="timeline" data-testid="chat-timeline"></div>
+      <div class="chat-body">
+        <nav class="chat-turn-rail hidden" data-role="turn-rail" data-testid="chat-turn-rail" aria-label="Conversation turns">
+          <div class="chat-turn-rail-inner">
+            <div class="chat-turn-ticks" data-role="turn-ticks"></div>
+            <div class="chat-turn-popover" data-role="turn-popover" data-testid="chat-turn-popover"></div>
+          </div>
+        </nav>
+        <div class="chat-timeline" data-role="timeline" data-testid="chat-timeline"></div>
+      </div>
       <div class="chat-composer-dock">
         <div class="chat-mention-menu hidden" data-role="mention-menu" data-testid="chat-mention-menu"></div>
         <div class="chat-composer-card" data-role="composer-card">
@@ -518,6 +540,7 @@ export class ChatPane {
     if (this.pinnedToBottom) {
       this.scrollToBottom();
     }
+    this.scheduleScrollSpy();
   }
 
   focus() {
@@ -1076,8 +1099,19 @@ export class ChatPane {
   }
 
   bindEvents() {
+    const cancelProgrammaticScroll = () => {
+      this.programmaticScrollUntil = 0;
+    };
+    this.timelineEl.addEventListener("wheel", cancelProgrammaticScroll, { passive: true });
+    this.timelineEl.addEventListener("touchstart", cancelProgrammaticScroll, { passive: true });
+    this.timelineEl.addEventListener("pointerdown", cancelProgrammaticScroll, { passive: true });
+
     this.timelineEl.addEventListener("scroll", () => {
+      if (performance.now() < this.programmaticScrollUntil) {
+        return;
+      }
       this.pinnedToBottom = this.checkNearBottom();
+      this.scheduleScrollSpy();
     });
 
     this.timelineEl.addEventListener("click", (event) => {
@@ -1139,6 +1173,17 @@ export class ChatPane {
         return;
       }
 
+      const turnStepsToggle = event.target.closest('[data-action="toggle-turn-steps"]');
+      if (turnStepsToggle) {
+        const foldId = turnStepsToggle.dataset.foldId;
+        if (foldId) {
+          const wasOpen = turnStepsToggle.getAttribute("aria-expanded") === "true";
+          this.turnFoldOverrides.set(foldId, !wasOpen);
+          this.renderTimeline({ preserveScroll: true });
+        }
+        return;
+      }
+
       const toggleBtn = event.target.closest('[data-action="toggle-collapse"]');
       if (toggleBtn) {
         const id = toggleBtn.dataset.collapseId;
@@ -1148,7 +1193,7 @@ export class ChatPane {
           } else {
             this.expandedIds.add(id);
           }
-          this.renderTimeline();
+          this.renderTimeline({ preserveScroll: true });
         }
         return;
       }
@@ -1307,6 +1352,27 @@ export class ChatPane {
     });
 
     this.hostEl.addEventListener("click", async (event) => {
+      const jumpTurnBtn = event.target.closest('[data-action="jump-turn"]');
+      if (jumpTurnBtn) {
+        event.stopPropagation();
+        const turnId = jumpTurnBtn.dataset.turnId;
+        if (turnId) {
+          this.jumpToTurn(turnId);
+          if (typeof jumpTurnBtn.blur === "function") {
+            jumpTurnBtn.blur();
+          }
+        }
+        return;
+      }
+
+      const toggleAllBtn = event.target.closest('[data-action="toggle-all-turn-steps"]');
+      if (toggleAllBtn) {
+        event.stopPropagation();
+        const shouldExpand = toggleAllBtn.dataset.expand === "1";
+        this.toggleAllTurnSteps(shouldExpand);
+        return;
+      }
+
       const previewImg = event.target.closest('[data-action="preview-image"]');
       if (previewImg) {
         event.stopPropagation();
@@ -1783,6 +1849,9 @@ export class ChatPane {
     if (!this.timelineEl) {
       return false;
     }
+    if (this.hiddenMessageIds.has(msg.id)) {
+      return true;
+    }
     const selector = `[data-msg-id="${CSS.escape(msg.id)}"]`;
     const el = this.timelineEl.querySelector(selector);
     if (!el) {
@@ -1856,14 +1925,460 @@ export class ChatPane {
     `;
   }
 
-  renderTimeline() {
+  isFoldOpen(foldId, isActiveTurn) {
+    if (this.turnFoldOverrides.has(foldId)) {
+      return Boolean(this.turnFoldOverrides.get(foldId));
+    }
+    return Boolean(isActiveTurn);
+  }
+
+  toggleAllTurnSteps(shouldExpand) {
+    for (const turn of this.lastTurns) {
+      for (const fid of turn.foldableIds) {
+        this.turnFoldOverrides.set(fid, Boolean(shouldExpand));
+      }
+    }
+    this.renderTimeline({ preserveScroll: true });
+  }
+
+  setActiveTurnHighlight(turnId) {
+    this.activeTurnId = turnId || "";
+    if (!this.turnRailEl) {
+      return;
+    }
+    const ticks = this.turnRailEl.querySelectorAll(".chat-turn-tick");
+    for (const tick of ticks) {
+      const isActive = tick.dataset.turnId === this.activeTurnId;
+      tick.classList.toggle("active", isActive);
+      tick.setAttribute("aria-current", isActive ? "true" : "false");
+    }
+    const items = this.turnRailEl.querySelectorAll(".chat-turn-anchor-item");
+    for (const item of items) {
+      const isActive = item.dataset.turnId === this.activeTurnId;
+      item.classList.toggle("active", isActive);
+      item.setAttribute("aria-current", isActive ? "true" : "false");
+    }
+  }
+
+  scheduleScrollSpy() {
+    if (this.disposed || this.scrollSpyRaf !== null) {
+      return;
+    }
+    this.scrollSpyRaf = window.requestAnimationFrame(() => {
+      this.scrollSpyRaf = null;
+      this.syncActiveTurnFromScroll();
+    });
+  }
+
+  syncActiveTurnFromScroll() {
+    if (this.disposed || !this.timelineEl || this.lastTurns.length === 0) {
+      return;
+    }
+    if (performance.now() < this.programmaticScrollUntil) {
+      return;
+    }
+    const turnEls = this.timelineEl.querySelectorAll(".chat-turn[data-turn-id]");
+    if (turnEls.length === 0) {
+      return;
+    }
+    const distanceFromBottom =
+      this.timelineEl.scrollHeight - this.timelineEl.scrollTop - this.timelineEl.clientHeight;
+    let activeId = turnEls[0].dataset.turnId || "";
+    if (distanceFromBottom <= 16 && this.timelineEl.scrollTop > 0) {
+      activeId = turnEls[turnEls.length - 1].dataset.turnId || activeId;
+    } else {
+      const timelineTop = this.timelineEl.getBoundingClientRect().top;
+      for (const el of turnEls) {
+        const topDelta = el.getBoundingClientRect().top - timelineTop;
+        if (topDelta <= 56) {
+          activeId = el.dataset.turnId || activeId;
+        } else {
+          break;
+        }
+      }
+    }
+    if (activeId !== this.activeTurnId) {
+      this.setActiveTurnHighlight(activeId);
+    }
+  }
+
+  jumpToTurn(turnId) {
+    if (!this.timelineEl || !turnId) {
+      return;
+    }
+    const targetEl = this.timelineEl.querySelector(`.chat-turn[data-turn-id="${CSS.escape(turnId)}"]`);
+    if (!targetEl) {
+      return;
+    }
+    const timelineRect = this.timelineEl.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    const maxScroll = Math.max(0, this.timelineEl.scrollHeight - this.timelineEl.clientHeight);
+    const targetTop = Math.min(
+      maxScroll,
+      Math.max(0, this.timelineEl.scrollTop + (targetRect.top - timelineRect.top) - 12)
+    );
+    this.pinnedToBottom = maxScroll - targetTop < 24;
+    this.programmaticScrollUntil = performance.now() + 700;
+    this.timelineEl.scrollTo({ top: targetTop, behavior: "smooth" });
+    this.setActiveTurnHighlight(turnId);
+
+    for (const prev of this.timelineEl.querySelectorAll(".chat-turn.is-turn-highlight")) {
+      prev.classList.remove("is-turn-highlight");
+    }
+    targetEl.classList.add("is-turn-highlight");
+    if (this.highlightTimer) {
+      window.clearTimeout(this.highlightTimer);
+    }
+    this.highlightTimer = window.setTimeout(() => {
+      this.highlightTimer = null;
+      targetEl.classList.remove("is-turn-highlight");
+    }, 950);
+  }
+
+  renderTurnRail(turns) {
+    if (!this.turnRailEl || !this.turnTicksEl || !this.turnPopoverEl) {
+      return;
+    }
+    if (!Array.isArray(turns) || turns.length === 0) {
+      this.turnRailEl.classList.add("hidden");
+      this.turnTicksEl.innerHTML = "";
+      this.turnPopoverEl.innerHTML = "";
+      this.activeTurnId = "";
+      this.lastRailSignature = "";
+      return;
+    }
+
+    this.turnRailEl.classList.remove("hidden");
+    const validIds = new Set(turns.map((t) => t.id));
+    if (!this.activeTurnId || !validIds.has(this.activeTurnId)) {
+      this.activeTurnId = turns[turns.length - 1].id;
+    }
+
+    let totalFoldable = 0;
+    let expandedFoldable = 0;
+    for (const turn of turns) {
+      for (const fid of turn.foldableIds) {
+        totalFoldable += 1;
+        if (this.isFoldOpen(fid, turn.isActiveTurn)) {
+          expandedFoldable += 1;
+        }
+      }
+    }
+
+    const railSignature = [
+      totalFoldable > 0 ? (expandedFoldable > 0 ? "c" : "e") : "n",
+      ...turns.map(
+        (t) => `${t.id}\x1f${t.index}\x1f${t.anchorLabel}\x1f${t.isActiveTurn ? 1 : 0}\x1f${t.totalIntermediateSteps}`
+      ),
+    ].join("\x1e");
+
+    if (railSignature === this.lastRailSignature) {
+      this.setActiveTurnHighlight(this.activeTurnId);
+      return;
+    }
+    this.lastRailSignature = railSignature;
+
+    const prevListEl = this.turnPopoverEl.querySelector(".chat-turn-popover-list");
+    const prevListScrollTop = prevListEl ? prevListEl.scrollTop : 0;
+    const prevTicksScrollTop = this.turnTicksEl.scrollTop;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const restoreToggleAllFocus = Boolean(
+      activeEl &&
+        this.turnPopoverEl.contains(activeEl) &&
+        activeEl.matches('[data-action="toggle-all-turn-steps"]')
+    );
+
+    const toggleAllBtnHtml =
+      totalFoldable > 0
+        ? `<button
+            type="button"
+            class="chat-turn-popover-action"
+            data-action="toggle-all-turn-steps"
+            data-expand="${expandedFoldable > 0 ? "0" : "1"}"
+            data-testid="chat-turn-toggle-all-btn"
+          >${expandedFoldable > 0 ? "Collapse all" : "Expand all"}</button>`
+        : "";
+
+    this.turnTicksEl.innerHTML = turns
+      .map((turn) => {
+        const isActive = turn.id === this.activeTurnId;
+        const statusCls = turn.isActiveTurn ? " is-running" : "";
+        const title = `#${turn.index} ${turn.anchorLabel}`;
+        return `
+          <button
+            type="button"
+            class="chat-turn-tick${isActive ? " active" : ""}${statusCls}"
+            data-action="jump-turn"
+            data-turn-id="${escapeHtml(turn.id)}"
+            data-turn-index="${turn.index}"
+            data-testid="chat-turn-tick"
+            title="${escapeHtml(title)}"
+            aria-label="${escapeHtml(title)}"
+            aria-current="${isActive ? "true" : "false"}"
+          ><span class="chat-turn-tick-bar"></span></button>
+        `;
+      })
+      .join("");
+
+    const listHtml = turns
+      .map((turn) => {
+        const isActive = turn.id === this.activeTurnId;
+        const metaText = turn.isActiveTurn
+          ? "Running"
+          : turn.totalIntermediateSteps > 0
+            ? `${turn.totalIntermediateSteps} ${turn.totalIntermediateSteps === 1 ? "step" : "steps"}`
+            : "";
+        return `
+          <button
+            type="button"
+            class="chat-turn-anchor-item${isActive ? " active" : ""}${turn.isActiveTurn ? " is-running" : ""}"
+            data-action="jump-turn"
+            data-turn-id="${escapeHtml(turn.id)}"
+            data-turn-index="${turn.index}"
+            data-testid="chat-turn-anchor-item"
+            aria-current="${isActive ? "true" : "false"}"
+          >
+            <span class="chat-turn-anchor-num mono">${turn.index}</span>
+            <span class="chat-turn-anchor-label">${escapeHtml(turn.anchorLabel)}</span>
+            ${metaText ? `<span class="chat-turn-anchor-meta">${escapeHtml(metaText)}</span>` : ""}
+          </button>
+        `;
+      })
+      .join("");
+
+    this.turnPopoverEl.innerHTML = `
+      <div class="chat-turn-popover-header">
+        <span class="chat-turn-popover-title">Turns (${turns.length})</span>
+        ${toggleAllBtnHtml}
+      </div>
+      <div class="chat-turn-popover-list">${listHtml}</div>
+    `;
+
+    this.turnTicksEl.scrollTop = prevTicksScrollTop;
+    const nextListEl = this.turnPopoverEl.querySelector(".chat-turn-popover-list");
+    if (nextListEl && prevListScrollTop > 0) {
+      nextListEl.scrollTop = prevListScrollTop;
+    }
+    if (restoreToggleAllFocus) {
+      const nextBtn = this.turnPopoverEl.querySelector('[data-action="toggle-all-turn-steps"]');
+      if (nextBtn) {
+        nextBtn.focus();
+      }
+    }
+  }
+
+  renderUserMessageHtml(msg) {
+    const meta = msg.metadata || {};
+    const isSteered = Boolean(meta.steered || meta.is_steered || meta.steer);
+    const rewindDisabled = this.isBusy();
+    const rewindTitle = this.isTurnActive()
+      ? "Stop the current turn before rewinding"
+      : this.rewinding
+        ? "Rewinding conversation..."
+        : "Rewind conversation to this message";
+    const actionsHtml = isSteered
+      ? ""
+      : `<div class="chat-user-actions">
+          <button
+            type="button"
+            class="chat-rewind-btn"
+            data-action="rewind-message"
+            data-message-id="${escapeHtml(msg.id)}"
+            data-testid="chat-rewind-btn"
+            title="${escapeHtml(rewindTitle)}"
+            ${rewindDisabled ? "disabled" : ""}
+          >↺ Rewind</button>
+        </div>`;
+    const attachments = Array.isArray(meta.attachments) ? meta.attachments : [];
+    const attachmentsHtml =
+      attachments.length > 0
+        ? `<div class="chat-msg-attachments" data-testid="chat-msg-attachments">${attachments
+            .map((att) => {
+              const url = escapeHtml(att.url || "");
+              const filename = escapeHtml(att.filename || "image");
+              return `<button type="button" class="chat-msg-thumb-btn" data-action="preview-image" data-src="${url}" data-filename="${filename}" title="${filename}"><img src="${url}" alt="${filename}" class="chat-msg-thumb" data-action="preview-image" data-src="${url}" data-filename="${filename}" loading="lazy"></button>`;
+            })
+            .join("")}</div>`
+        : "";
+    const hasTextContent = Boolean(String(msg.content || "").trim());
+    const textHtml =
+      hasTextContent || attachments.length === 0
+        ? `<div class="chat-user-content">${renderUserPrompt(msg.content || "")}</div>`
+        : "";
+    return `
+      <div class="chat-msg chat-msg-user${isSteered ? " is-steered" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-user">
+        ${actionsHtml}
+        <div class="chat-user-bubble">
+          ${isSteered ? `<span class="chat-steered-tag" data-testid="chat-steered-tag">Steered</span>` : ""}
+          ${attachmentsHtml}
+          ${textHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  renderMessageItemHtml(msg, resultByToolUseId, { isIntermediate = false } = {}) {
+    if (msg.role === "user" && msg.kind === "text") {
+      return this.renderUserMessageHtml(msg);
+    }
+
+    if (msg.kind === "thinking") {
+      const isOpen = this.expandedIds.has(msg.id);
+      const heading = msg.status === "streaming" ? "Thinking..." : "Thought process";
+      return `
+        <div class="chat-activity-block${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+          <button
+            type="button"
+            class="chat-activity-toggle"
+            data-action="toggle-collapse"
+            data-collapse-id="${escapeHtml(msg.id)}"
+          >
+            <span>${escapeHtml(heading)}</span>
+            ${CHEVRON_SVG}
+          </button>
+          <div class="chat-thinking-body${isOpen ? "" : " hidden"}" data-role="thinking-body">${escapeHtml(msg.content || "")}</div>
+        </div>
+      `;
+    }
+
+    if (msg.kind === "turn_summary") {
+      const isOpen = this.expandedIds.has(msg.id);
+      const { label, details } = summarizeTurn(msg);
+      const hasDetails = details.length > 0;
+      return `
+        <div class="chat-turn-summary${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+          <button
+            type="button"
+            class="chat-activity-toggle"
+            data-action="toggle-collapse"
+            data-collapse-id="${escapeHtml(msg.id)}"
+          >
+            <span>${escapeHtml(label)}</span>
+            ${hasDetails ? CHEVRON_SVG : ""}
+          </button>
+          ${
+            hasDetails
+              ? `<div class="chat-summary-details${isOpen ? "" : " hidden"}">${details.map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>`
+              : ""
+          }
+        </div>
+      `;
+    }
+
+    if (msg.kind === "tool_use") {
+      const summary = summarizeToolCall(msg);
+      const meta = msg.metadata || {};
+      const key = meta.tool_use_id || meta.item_id;
+      const pairedResult = key ? resultByToolUseId.get(String(key)) : null;
+      const isOpen = this.expandedIds.has(msg.id);
+      const targetHtml = summary.isFileLink
+        ? `<button type="button" class="chat-tool-file-btn" data-action="open-file" data-path="${escapeHtml(summary.filePath)}">${escapeHtml(summary.target)}</button>`
+        : `<span class="chat-tool-target">${escapeHtml(summary.target)}</span>`;
+      const statsHtml =
+        summary.additions > 0 || summary.deletions > 0
+          ? `<span class="chat-tool-stats">${summary.additions > 0 ? `<span class="stat-add">+${summary.additions}</span>` : ""}${summary.deletions > 0 ? `<span class="stat-del">-${summary.deletions}</span>` : ""}</span>`
+          : "";
+      const inputText = safeJsonPretty(meta.input || (msg.content && msg.content !== summary.target ? msg.content : ""));
+      const resultText = pairedResult
+        ? String(pairedResult.content || "")
+        : String(meta.output || "");
+      const hasDetail = Boolean(inputText || resultText);
+      const isErrorResult = Boolean(
+        (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
+          meta.is_error ||
+          msg.status === "error"
+      );
+
+      return `
+        <div class="chat-tool-card${isOpen ? " open" : ""}${isErrorResult ? " tool-error" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-tool-card">
+          <div class="chat-tool-row" data-action="toggle-collapse" data-collapse-id="${escapeHtml(msg.id)}">
+            <div class="chat-tool-main">
+              ${summary.icon}
+              <span class="chat-tool-verb">${escapeHtml(summary.verb)}</span>
+              ${targetHtml}
+            </div>
+            <div class="chat-tool-right">
+              ${statsHtml}
+              ${hasDetail ? CHEVRON_SVG : ""}
+            </div>
+          </div>
+          ${
+            hasDetail
+              ? `<div class="chat-tool-detail${isOpen ? "" : " hidden"}">
+                  ${inputText ? `<div class="chat-tool-section"><div class="chat-tool-section-label">Input</div><pre class="chat-tool-pre">${escapeHtml(inputText)}</pre></div>` : ""}
+                  ${resultText ? `<div class="chat-tool-section"><div class="chat-tool-section-label">Output</div><pre class="chat-tool-pre">${escapeHtml(resultText)}</pre></div>` : ""}
+                </div>`
+              : ""
+          }
+        </div>
+      `;
+    }
+
+    if (msg.kind === "tool_result") {
+      const isOpen = this.expandedIds.has(msg.id);
+      const preview = String(msg.content || "").trim().split("\n")[0].slice(0, 80);
+      return `
+        <div class="chat-tool-card${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+          <div class="chat-tool-row" data-action="toggle-collapse" data-collapse-id="${escapeHtml(msg.id)}">
+            <div class="chat-tool-main">
+              ${BASH_ICON_SVG}
+              <span class="chat-tool-verb">Output</span>
+              <span class="chat-tool-target">${escapeHtml(preview || "(empty)")}</span>
+            </div>
+            <div class="chat-tool-right">${CHEVRON_SVG}</div>
+          </div>
+          <div class="chat-tool-detail${isOpen ? "" : " hidden"}">
+            <pre class="chat-tool-pre">${escapeHtml(msg.content || "")}</pre>
+          </div>
+        </div>
+      `;
+    }
+
+    if (msg.kind === "approval") {
+      const meta = msg.metadata || {};
+      const decision = meta.decision || msg.status || "";
+      return `
+        <div class="chat-approval-resolved" data-msg-id="${escapeHtml(msg.id)}">
+          <span class="chat-approval-resolved-label">${escapeHtml(meta.title || meta.tool_name || "Approval")}</span>
+          <span class="chat-approval-decision">${escapeHtml(decision || "resolved")}</span>
+        </div>
+      `;
+    }
+
+    if (msg.kind === "error") {
+      return `
+        <div class="chat-error-card" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-error-card">
+          ${escapeHtml(msg.content || "An error occurred.")}
+        </div>
+      `;
+    }
+
+    if (msg.role === "assistant" && msg.kind === "text") {
+      return `
+        <div class="chat-msg chat-msg-assistant${isIntermediate ? " is-intermediate" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-assistant">
+          <div class="md-prose" data-role="prose">${renderMarkdown(msg.content || "")}</div>
+        </div>
+      `;
+    }
+
+    return "";
+  }
+
+  renderTimeline({ preserveScroll = false } = {}) {
     if (!this.timelineEl) {
       return;
     }
-    const shouldStick = this.pinnedToBottom;
+    const prevScrollTop = this.timelineEl.scrollTop;
+    const shouldStick = !preserveScroll && this.pinnedToBottom;
     const approvalsList = Array.from(this.pendingApprovals.values());
 
     if (this.messages.length === 0 && approvalsList.length === 0) {
+      this.hiddenMessageIds.clear();
+      this.lastTurns = [];
+      this.wasLastTurnActive = false;
+      this.lastActiveTurnId = "";
+      this.turnFoldOverrides.clear();
+      this.renderTurnRail([]);
       const agentName =
         this.session.agent_type === "claude"
           ? "Claude Code"
@@ -1886,232 +2401,121 @@ export class ChatPane {
       return;
     }
 
-    const resultByToolUseId = new Map();
-    const consumedResultIds = new Set();
-    for (const msg of this.messages) {
-      if (msg.kind === "tool_result") {
-        const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
-        if (key) {
-          resultByToolUseId.set(String(key), msg);
+    const { turns, resultByToolUseId } = groupMessagesIntoTurns(this.messages, {
+      isActiveSession: this.isTurnActive(),
+      pendingApprovalIds: new Set(this.pendingApprovals.keys()),
+    });
+
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const nowLastTurnActive = Boolean(lastTurn && lastTurn.isActiveTurn);
+    if (
+      this.wasLastTurnActive &&
+      this.lastActiveTurnId &&
+      (!nowLastTurnActive || !lastTurn || lastTurn.id !== this.lastActiveTurnId)
+    ) {
+      const completedPrefix = `${this.lastActiveTurnId}:steps:`;
+      for (const [fid, val] of Array.from(this.turnFoldOverrides.entries())) {
+        if (fid.startsWith(completedPrefix) && val === true) {
+          this.turnFoldOverrides.delete(fid);
         }
       }
     }
+    this.wasLastTurnActive = nowLastTurnActive;
+    this.lastActiveTurnId = nowLastTurnActive && lastTurn ? lastTurn.id : "";
+
+    const validFoldIds = new Set();
+    for (const turn of turns) {
+      for (const fid of turn.foldableIds) {
+        validFoldIds.add(fid);
+      }
+    }
+    for (const fid of Array.from(this.turnFoldOverrides.keys())) {
+      if (!validFoldIds.has(fid)) {
+        this.turnFoldOverrides.delete(fid);
+      }
+    }
+
+    this.lastTurns = turns;
+    this.hiddenMessageIds.clear();
 
     const parts = [];
 
-    for (const msg of this.messages) {
-      if (msg.kind === "tool_result") {
-        const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
-        if (key && consumedResultIds.has(msg.id)) {
-          continue;
-        }
+    for (const turn of turns) {
+      const turnParts = [];
+      if (turn.userMessage) {
+        turnParts.push(this.renderUserMessageHtml(turn.userMessage));
       }
 
-      if (msg.role === "user" && msg.kind === "text") {
-        const meta = msg.metadata || {};
-        const isSteered = Boolean(meta.steered || meta.is_steered || meta.steer);
-        const rewindDisabled = this.isBusy();
-        const rewindTitle = this.isTurnActive()
-          ? "Stop the current turn before rewinding"
-          : this.rewinding
-            ? "Rewinding conversation..."
-            : "Rewind conversation to this message";
-        const actionsHtml = isSteered
-          ? ""
-          : `<div class="chat-user-actions">
+      for (const seg of turn.segments) {
+        if (seg.steeredUser) {
+          turnParts.push(this.renderUserMessageHtml(seg.steeredUser));
+        }
+
+        if (seg.intermediateItems.length > 0) {
+          const isOpen = this.isFoldOpen(seg.foldId, turn.isActiveTurn);
+          const foldInfo = summarizeFoldItems(
+            seg.intermediateItems,
+            seg.turnSummaries,
+            summarizeTurn,
+            { isActive: turn.isActiveTurn }
+          );
+          if (!isOpen) {
+            for (const item of seg.intermediateItems) {
+              this.hiddenMessageIds.add(item.id);
+            }
+          }
+          const bodyHtml = isOpen
+            ? `<div class="chat-turn-steps-body" data-testid="chat-turn-steps-body">
+                ${seg.intermediateItems
+                  .map((item) => this.renderMessageItemHtml(item, resultByToolUseId, { isIntermediate: true }))
+                  .join("")}
+                ${
+                  foldInfo.details.length > 0
+                    ? `<div class="chat-summary-details">${foldInfo.details.map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>`
+                    : ""
+                }
+              </div>`
+            : "";
+
+          turnParts.push(`
+            <div class="chat-turn-steps${isOpen ? " open" : ""}" data-fold-id="${escapeHtml(seg.foldId)}" data-testid="chat-turn-steps">
               <button
                 type="button"
-                class="chat-rewind-btn"
-                data-action="rewind-message"
-                data-message-id="${escapeHtml(msg.id)}"
-                data-testid="chat-rewind-btn"
-                title="${escapeHtml(rewindTitle)}"
-                ${rewindDisabled ? "disabled" : ""}
-              >↺ Rewind</button>
-            </div>`;
-        const attachments = Array.isArray(meta.attachments) ? meta.attachments : [];
-        const attachmentsHtml =
-          attachments.length > 0
-            ? `<div class="chat-msg-attachments" data-testid="chat-msg-attachments">${attachments
-                .map((att) => {
-                  const url = escapeHtml(att.url || "");
-                  const filename = escapeHtml(att.filename || "image");
-                  return `<button type="button" class="chat-msg-thumb-btn" data-action="preview-image" data-src="${url}" data-filename="${filename}" title="${filename}"><img src="${url}" alt="${filename}" class="chat-msg-thumb" data-action="preview-image" data-src="${url}" data-filename="${filename}" loading="lazy"></button>`;
-                })
-                .join("")}</div>`
-            : "";
-        const hasTextContent = Boolean(String(msg.content || "").trim());
-        const textHtml =
-          hasTextContent || attachments.length === 0
-            ? `<div class="chat-user-content">${renderUserPrompt(msg.content || "")}</div>`
-            : "";
-        parts.push(`
-          <div class="chat-msg chat-msg-user${isSteered ? " is-steered" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-user">
-            ${actionsHtml}
-            <div class="chat-user-bubble">
-              ${isSteered ? `<span class="chat-steered-tag" data-testid="chat-steered-tag">Steered</span>` : ""}
-              ${attachmentsHtml}
-              ${textHtml}
+                class="chat-turn-steps-toggle"
+                data-action="toggle-turn-steps"
+                data-fold-id="${escapeHtml(seg.foldId)}"
+                data-testid="chat-turn-steps-toggle"
+                aria-expanded="${isOpen ? "true" : "false"}"
+              >
+                ${CHEVRON_SVG}
+                <span class="chat-turn-steps-label">${escapeHtml(foldInfo.label)}</span>
+              </button>
+              ${bodyHtml}
             </div>
-          </div>
-        `);
-        continue;
-      }
-
-      if (msg.kind === "thinking") {
-        const isOpen = this.expandedIds.has(msg.id);
-        const heading = msg.status === "streaming" ? "Thinking..." : "Thought process";
-        parts.push(`
-          <div class="chat-activity-block${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
-            <button
-              type="button"
-              class="chat-activity-toggle"
-              data-action="toggle-collapse"
-              data-collapse-id="${escapeHtml(msg.id)}"
-            >
-              <span>${escapeHtml(heading)}</span>
-              ${CHEVRON_SVG}
-            </button>
-            <div class="chat-thinking-body${isOpen ? "" : " hidden"}" data-role="thinking-body">${escapeHtml(msg.content || "")}</div>
-          </div>
-        `);
-        continue;
-      }
-
-      if (msg.kind === "turn_summary") {
-        const isOpen = this.expandedIds.has(msg.id);
-        const { label, details } = summarizeTurn(msg);
-        const hasDetails = details.length > 0;
-        parts.push(`
-          <div class="chat-turn-summary${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
-            <button
-              type="button"
-              class="chat-activity-toggle"
-              data-action="toggle-collapse"
-              data-collapse-id="${escapeHtml(msg.id)}"
-            >
-              <span>${escapeHtml(label)}</span>
-              ${hasDetails ? CHEVRON_SVG : ""}
-            </button>
-            ${
-              hasDetails
-                ? `<div class="chat-summary-details${isOpen ? "" : " hidden"}">${details.map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>`
-                : ""
-            }
-          </div>
-        `);
-        continue;
-      }
-
-      if (msg.kind === "tool_use") {
-        const summary = summarizeToolCall(msg);
-        const meta = msg.metadata || {};
-        const key = meta.tool_use_id || meta.item_id;
-        const pairedResult = key ? resultByToolUseId.get(String(key)) : null;
-        if (pairedResult) {
-          consumedResultIds.add(pairedResult.id);
+          `);
         }
-        const isOpen = this.expandedIds.has(msg.id);
-        const targetHtml = summary.isFileLink
-          ? `<button type="button" class="chat-tool-file-btn" data-action="open-file" data-path="${escapeHtml(summary.filePath)}">${escapeHtml(summary.target)}</button>`
-          : `<span class="chat-tool-target">${escapeHtml(summary.target)}</span>`;
-        const statsHtml =
-          summary.additions > 0 || summary.deletions > 0
-            ? `<span class="chat-tool-stats">${summary.additions > 0 ? `<span class="stat-add">+${summary.additions}</span>` : ""}${summary.deletions > 0 ? `<span class="stat-del">-${summary.deletions}</span>` : ""}</span>`
-            : "";
-        const inputText = safeJsonPretty(meta.input || (msg.content && msg.content !== summary.target ? msg.content : ""));
-        const resultText = pairedResult
-          ? String(pairedResult.content || "")
-          : String(meta.output || "");
-        const hasDetail = Boolean(inputText || resultText);
-        const isErrorResult = Boolean(
-          (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
-            meta.is_error ||
-            msg.status === "error"
-        );
 
-        parts.push(`
-          <div class="chat-tool-card${isOpen ? " open" : ""}${isErrorResult ? " tool-error" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-tool-card">
-            <div class="chat-tool-row" data-action="toggle-collapse" data-collapse-id="${escapeHtml(msg.id)}">
-              <div class="chat-tool-main">
-                ${summary.icon}
-                <span class="chat-tool-verb">${escapeHtml(summary.verb)}</span>
-                ${targetHtml}
-              </div>
-              <div class="chat-tool-right">
-                ${statsHtml}
-                ${hasDetail ? CHEVRON_SVG : ""}
-              </div>
-            </div>
-            ${
-              hasDetail
-                ? `<div class="chat-tool-detail${isOpen ? "" : " hidden"}">
-                    ${inputText ? `<div class="chat-tool-section"><div class="chat-tool-section-label">Input</div><pre class="chat-tool-pre">${escapeHtml(inputText)}</pre></div>` : ""}
-                    ${resultText ? `<div class="chat-tool-section"><div class="chat-tool-section-label">Output</div><pre class="chat-tool-pre">${escapeHtml(resultText)}</pre></div>` : ""}
-                  </div>`
-                : ""
-            }
-          </div>
-        `);
-        continue;
-      }
-
-      if (msg.kind === "tool_result") {
-        if (consumedResultIds.has(msg.id)) {
-          continue;
+        for (const finalMsg of seg.finalMessages) {
+          turnParts.push(this.renderMessageItemHtml(finalMsg, resultByToolUseId));
         }
-        const isOpen = this.expandedIds.has(msg.id);
-        const preview = String(msg.content || "").trim().split("\n")[0].slice(0, 80);
-        parts.push(`
-          <div class="chat-tool-card${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
-            <div class="chat-tool-row" data-action="toggle-collapse" data-collapse-id="${escapeHtml(msg.id)}">
-              <div class="chat-tool-main">
-                ${BASH_ICON_SVG}
-                <span class="chat-tool-verb">Output</span>
-                <span class="chat-tool-target">${escapeHtml(preview || "(empty)")}</span>
-              </div>
-              <div class="chat-tool-right">${CHEVRON_SVG}</div>
-            </div>
-            <div class="chat-tool-detail${isOpen ? "" : " hidden"}">
-              <pre class="chat-tool-pre">${escapeHtml(msg.content || "")}</pre>
-            </div>
-          </div>
-        `);
-        continue;
-      }
-
-      if (msg.kind === "approval") {
-        const meta = msg.metadata || {};
-        const reqId = meta.request_id;
-        if (reqId && this.pendingApprovals.has(reqId)) {
-          continue;
+        for (const errMsg of seg.errors) {
+          turnParts.push(this.renderMessageItemHtml(errMsg, resultByToolUseId));
         }
-        const decision = meta.decision || msg.status || "";
-        parts.push(`
-          <div class="chat-approval-resolved" data-msg-id="${escapeHtml(msg.id)}">
-            <span class="chat-approval-resolved-label">${escapeHtml(meta.title || meta.tool_name || "Approval")}</span>
-            <span class="chat-approval-decision">${escapeHtml(decision || "resolved")}</span>
-          </div>
-        `);
-        continue;
+        for (const sumMsg of seg.standaloneSummaries) {
+          turnParts.push(this.renderMessageItemHtml(sumMsg, resultByToolUseId));
+        }
       }
 
-      if (msg.kind === "error") {
-        parts.push(`
-          <div class="chat-error-card" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-error-card">
-            ${escapeHtml(msg.content || "An error occurred.")}
-          </div>
-        `);
-        continue;
-      }
-
-      if (msg.role === "assistant" && msg.kind === "text") {
-        parts.push(`
-          <div class="chat-msg chat-msg-assistant" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-assistant">
-            <div class="md-prose" data-role="prose">${renderMarkdown(msg.content || "")}</div>
-          </div>
-        `);
-      }
+      parts.push(`
+        <section
+          class="chat-turn${turn.isActiveTurn ? " is-active-turn" : ""}"
+          data-turn-id="${escapeHtml(turn.id)}"
+          data-turn-index="${turn.index}"
+          data-testid="chat-turn"
+        >
+          ${turnParts.join("")}
+        </section>
+      `);
     }
 
     for (const ap of approvalsList) {
@@ -2123,11 +2527,16 @@ export class ChatPane {
     }
 
     this.timelineEl.innerHTML = `<div class="chat-timeline-inner">${parts.join("")}</div>`;
+    this.renderTurnRail(turns);
     this.renderMermaidBlocks();
 
-    if (shouldStick) {
+    if (preserveScroll) {
+      this.timelineEl.scrollTop = prevScrollTop;
+      this.pinnedToBottom = this.checkNearBottom();
+    } else if (shouldStick) {
       this.scrollToBottom();
     }
+    this.scheduleScrollSpy();
   }
 
   setTheme(themeName) {
@@ -2510,6 +2919,14 @@ export class ChatPane {
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.scrollSpyRaf !== null) {
+      window.cancelAnimationFrame(this.scrollSpyRaf);
+      this.scrollSpyRaf = null;
+    }
+    if (this.highlightTimer) {
+      window.clearTimeout(this.highlightTimer);
+      this.highlightTimer = null;
     }
     if (this.ws) {
       try {

@@ -2252,11 +2252,20 @@ body.is-resizing-inspector * {
   background: var(--bg-workspace);
 }
 
+.chat-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .chat-timeline {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 20px 14px;
+  padding: 16px 20px 14px 36px;
 }
 
 .chat-timeline-inner {
@@ -2264,7 +2273,287 @@ body.is-resizing-inspector * {
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+}
+
+.chat-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  scroll-margin-top: 12px;
+  border-radius: 10px;
+}
+
+.chat-turn + .chat-turn {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.chat-turn.is-turn-highlight .chat-user-bubble {
+  border-color: var(--text);
+  box-shadow: 0 0 0 2px var(--border-strong);
+}
+
+.chat-turn-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-turn-steps-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 4px 10px 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.chat-turn-steps-toggle:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.chat-turn-steps.open > .chat-turn-steps-toggle .chat-chevron {
+  transform: rotate(90deg);
+}
+
+.chat-turn-steps-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-turn-steps-body {
+  margin-left: 6px;
+  padding: 4px 0 4px 12px;
+  border-left: 2px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-msg-assistant.is-intermediate {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.chat-turn-rail {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 6px;
+  right: 12px;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+.chat-turn-rail-inner {
+  display: flex;
+  flex-direction: column;
+  max-height: 100%;
+  min-height: 0;
+  pointer-events: auto;
+}
+
+.chat-turn-ticks {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 6px 4px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.chat-turn-ticks::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-turn-tick {
+  display: flex;
+  align-items: center;
+  width: 20px;
+  height: 10px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.chat-turn-tick-bar {
+  display: block;
+  width: 9px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  transition: width 0.14s ease, height 0.14s ease, background 0.14s ease;
+}
+
+.chat-turn-tick:hover .chat-turn-tick-bar,
+.chat-turn-tick:focus-visible .chat-turn-tick-bar {
+  width: 15px;
+  background: var(--text-muted);
+}
+
+.chat-turn-tick.active .chat-turn-tick-bar {
+  width: 17px;
+  height: 2.5px;
+  background: var(--text);
+}
+
+.chat-turn-tick.is-running .chat-turn-tick-bar {
+  background: var(--working);
+}
+
+.chat-turn-popover {
+  position: absolute;
+  left: 32px;
+  top: 50%;
+  transform: translate(-4px, -50%);
+  width: min(260px, calc(100% - 34px));
+  max-height: min(340px, 100%);
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-toast);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s ease;
+}
+
+.chat-turn-popover::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -14px;
+  width: 14px;
+}
+
+.chat-turn-rail-inner:hover .chat-turn-popover,
+.chat-turn-rail-inner:focus-within .chat-turn-popover {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(0, -50%);
+}
+
+.chat-turn-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.chat-turn-popover-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.chat-turn-popover-action {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.chat-turn-popover-action:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.chat-turn-popover-list {
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.chat-turn-anchor-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-turn-anchor-item:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.chat-turn-anchor-item.active {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.chat-turn-anchor-num {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  min-width: 16px;
+  flex-shrink: 0;
+}
+
+.chat-turn-anchor-item.active .chat-turn-anchor-num {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.chat-turn-anchor-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-turn-anchor-meta {
+  font-size: 10px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.chat-turn-anchor-item.is-running .chat-turn-anchor-meta {
+  color: var(--working);
 }
 
 .chat-empty-state {
