@@ -2740,6 +2740,118 @@ sys.stdin.read()
         self.assertEqual(stale_live.status, SessionStatus.EXITED)
         self.assertIsNone(self.app.chat_manager.get(stale_sid))
 
+    def test_dynamic_slash_commands_and_codex_skills_endpoint(self) -> None:
+        _write_executable(
+            self.fake_bin / "claude",
+            """#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "control_request" and msg.get("request", {}).get("subtype") == "initialize":
+        resp = {
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": msg.get("request_id"),
+                "response": {
+                    "commands": [
+                        {"name": "compact", "description": "Free up context", "argumentHint": "", "builtin": True},
+                        {"name": "code-review", "description": "Review diff", "argumentHint": "[--fix]", "aliases": ["review"], "builtin": True},
+                        {"name": "__internal_hidden", "description": "Internal", "builtin": True},
+                        {"name": "agents", "description": "(removed) Old command", "builtin": True},
+                    ]
+                },
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        sys.stdout.flush()
+        break
+""",
+        )
+        _write_executable(
+            self.fake_bin / "codex",
+            """#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "skills/list":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "data": [{
+                    "cwd": (msg.get("params", {}).get("cwds") or [""])[0],
+                    "skills": [
+                        {"name": "verify-app", "description": "Verify app end to end", "scope": "repo", "enabled": True},
+                        {"name": "disabled-skill", "description": "Hidden", "scope": "user", "enabled": False},
+                        {"name": "docs:write", "description": "Full docs", "interface": {"displayName": "Docs", "shortDescription": "Edit docs"}, "scope": "user", "enabled": True},
+                    ],
+                }]
+            },
+        }) + "\\n")
+        sys.stdout.flush()
+        break
+""",
+        )
+
+        st_c, _, body_c = self.request(
+            "POST", "/api/sessions", body={"worktree_id": self.wt_id, "agent_type": "claude"}
+        )
+        self.assertEqual(st_c, 201)
+        sid_claude = body_c["session"]["id"]
+
+        st_x, _, body_x = self.request(
+            "POST", "/api/sessions", body={"worktree_id": self.wt_id, "agent_type": "codex"}
+        )
+        self.assertEqual(st_x, 201)
+        sid_codex = body_x["session"]["id"]
+
+        st_s, _, body_s = self.request(
+            "POST",
+            "/api/sessions",
+            body={
+                "worktree_id": self.wt_id,
+                "agent_type": "shell",
+                "command": "/usr/bin/python3 -c 'import time; time.sleep(5)'",
+            },
+        )
+        self.assertEqual(st_s, 201)
+        sid_shell = body_s["session"]["id"]
+
+        try:
+            st1, _, res_claude = self.request("GET", f"/api/sessions/{sid_claude}/commands?refresh=1")
+            self.assertEqual(st1, 200)
+            self.assertEqual(res_claude["agent_type"], "claude")
+            names_c = [c["name"] for c in res_claude["commands"]]
+            self.assertEqual(names_c, ["compact", "code-review"])
+            self.assertEqual(res_claude["commands"][1]["insert_text"], "/code-review")
+            self.assertEqual(res_claude["commands"][1]["aliases"], ["review"])
+            self.assertEqual(res_claude["commands"][1]["argument_hint"], "[--fix]")
+
+            st2, _, res_codex = self.request("GET", f"/api/sessions/{sid_codex}/commands?refresh=1")
+            self.assertEqual(st2, 200)
+            self.assertEqual(res_codex["agent_type"], "codex")
+            names_x = [c["name"] for c in res_codex["commands"]]
+            self.assertEqual(names_x, ["verify-app", "docs:write"])
+            self.assertEqual(res_codex["commands"][0]["insert_text"], "$verify-app")
+            self.assertEqual(res_codex["commands"][1]["description"], "Edit docs")
+            self.assertEqual(res_codex["commands"][1]["aliases"], ["Docs"])
+
+            st3, _, res_shell = self.request("GET", f"/api/sessions/{sid_shell}/commands")
+            self.assertEqual(st3, 200)
+            self.assertEqual(res_shell["commands"], [])
+
+            st4, _, _ = self.request("GET", "/api/sessions/does-not-exist/commands")
+            self.assertEqual(st4, 404)
+        finally:
+            self.request("DELETE", f"/api/sessions/{sid_claude}")
+            self.request("DELETE", f"/api/sessions/{sid_codex}")
+            self.request("DELETE", f"/api/sessions/{sid_shell}")
+
 
 if __name__ == "__main__":
     unittest.main()

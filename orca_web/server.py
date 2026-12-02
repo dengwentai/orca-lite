@@ -23,6 +23,7 @@ from .chat import (
     ChatManager,
     discover_available_models,
     discover_native_sessions,
+    discover_slash_commands,
     probe_cli_capabilities,
 )
 from .models import (
@@ -1202,6 +1203,19 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 app.cleanup_attachment_file(att.disk_path)
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
+
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "commands" and method == "GET":
+            sid = parts[2]
+            rec = app.store.get_session(sid)
+            if rec is None:
+                raise NotFoundError(f"Session not found: {sid}")
+            refresh = _parse_bool(query.get("refresh", [None])[0], default=False)
+            commands = discover_slash_commands(rec.agent_type, cwd=rec.cwd, force_refresh=refresh)
+            self._send_json(
+                HTTPStatus.OK,
+                {"agent_type": rec.agent_type, "commands": commands},
+            )
+            return
 
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "messages":
             sid = parts[2]

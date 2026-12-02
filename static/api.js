@@ -198,6 +198,11 @@ export const api = {
     return request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`);
   },
 
+  listSessionCommands(sessionId, { refresh = false } = {}) {
+    const qs = refresh ? "?refresh=1" : "";
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/commands${qs}`);
+  },
+
   sendChatMessage(sessionId, { text = "", permission_mode, model, attachment_ids } = {}) {
     const body = { text };
     if (permission_mode) {
