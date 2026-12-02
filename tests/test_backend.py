@@ -698,6 +698,50 @@ class TestPtyWebSocket(BackendTestBase):
             if sid_prompt:
                 self.request("DELETE", f"/api/sessions/{sid_prompt}")
 
+    def test_shell_session_never_enters_needs_input(self) -> None:
+        from orca_web.pty_manager import _looks_like_needs_input
+
+        self.assertFalse(_looks_like_needs_input(b"user@host:~/repo$ "))
+        self.assertFalse(_looks_like_needs_input(b"yanfu@mac % "))
+        self.assertFalse(_looks_like_needs_input(b"\xe2\x9d\xaf "))
+        self.assertTrue(_looks_like_needs_input(b"Allow edit? [Y/n] "))
+        self.assertTrue(_looks_like_needs_input(b"Password: "))
+
+        ws_events = RawWSClient(self.host, self.port, f"/ws/events?token={self.auth_token}")
+        self.assertEqual(ws_events.status_code, 101)
+        sid_shell = ""
+        try:
+            st, _, created = self.request(
+                "POST",
+                "/api/sessions",
+                body={
+                    "worktree_id": self.wt_id,
+                    "agent_type": "shell",
+                    "command": "/usr/bin/python3 -c 'import time; print(\"user@host$ Continue? [Y/n] \", end=\"\", flush=True); time.sleep(5)'",
+                    "title": "Idle Shell",
+                },
+            )
+            self.assertEqual(st, 201)
+            sid_shell = created["session"]["id"]
+
+            statuses: List[str] = []
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and "idle" not in statuses:
+                remaining = max(0.05, min(0.5, deadline - time.monotonic()))
+                try:
+                    ev = ws_events.recv_json(timeout=remaining)
+                except socket.timeout:
+                    continue
+                if ev.get("type") == "session_status" and ev.get("session_id") == sid_shell:
+                    statuses.append(ev["status"])
+
+            self.assertIn("idle", statuses)
+            self.assertNotIn("needs_input", statuses)
+        finally:
+            ws_events.close()
+            if sid_shell:
+                self.request("DELETE", f"/api/sessions/{sid_shell}")
+
 
 class TestSecurityAndHardening(BackendTestBase):
     def _raw_http_request(

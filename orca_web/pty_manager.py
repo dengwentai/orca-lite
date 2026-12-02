@@ -47,7 +47,7 @@ _PROMPT_CUE_RE = re.compile(
     r"|\[\s*[yY]\s*/\s*[nN]\s*\]"
     r"|\(\s*yes\s*/\s*no\s*\)"
     r"|\b(?:Allow|Approve|Continue|Confirm|Proceed)\b"
-    r"|[>$#❯›]\s*$"
+    r"|(?i:\b(?:password|passphrase)\s*:\s*$)"
     r")"
 )
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -117,8 +117,6 @@ def _looks_like_needs_input(raw_tail: bytes) -> bool:
     cleaned = _ANSI_ESCAPE_RE.sub("", decoded).replace("\r", "")
     if not cleaned.strip():
         return False
-    if not cleaned.endswith("\n"):
-        return True
     last_lines = [line for line in cleaned.splitlines() if line.strip()][-3:]
     if not last_lines:
         return False
@@ -287,10 +285,15 @@ class PtySession:
                     return
                 if now - self.last_output_at < threshold:
                     return
+                is_shell = self.record.agent_type == AgentType.SHELL.value
                 new_status = (
-                    SessionStatus.NEEDS_INPUT
-                    if _looks_like_needs_input(bytes(self._recent_tail))
-                    else SessionStatus.IDLE
+                    SessionStatus.IDLE
+                    if is_shell
+                    else (
+                        SessionStatus.NEEDS_INPUT
+                        if _looks_like_needs_input(bytes(self._recent_tail))
+                        else SessionStatus.IDLE
+                    )
                 )
                 self.status = new_status
                 exit_code = self.exit_code
