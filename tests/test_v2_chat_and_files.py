@@ -3222,6 +3222,80 @@ for line in sys.stdin:
             if fork_rewound_id:
                 self.request("DELETE", f"/api/sessions/{fork_rewound_id}")
 
+    def test_session_archive_unarchive_active_guard_and_auto_unarchive_on_send(self) -> None:
+        log_file = self.tmp_dir / "archive_claude_log.jsonl"
+        _create_mock_claude(self.fake_bin, log_file)
+
+        st_c, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "title": "Archivable Chat"},
+        )
+        self.assertEqual(st_c, 201)
+        sid = created["session"]["id"]
+        self.assertFalse(created["session"]["archived"])
+
+        ws_events = RawWSClient(self.host, self.port, f"/ws/events?token={self.auth_token}")
+        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws_chat.recv_json(timeout=3.0)
+
+            st_bad, _, _ = self.request("PATCH", f"/api/sessions/{sid}", body={"archived": "yes"})
+            self.assertEqual(st_bad, 400)
+
+            prev_updated = created["session"]["updated_at"]
+            st_ar, _, ar_body = self.request("PATCH", f"/api/sessions/{sid}", body={"archived": True})
+            self.assertEqual(st_ar, 200)
+            self.assertTrue(ar_body["session"]["archived"])
+            self.assertEqual(ar_body["session"]["updated_at"], prev_updated)
+
+            evs = self.drain_until(
+                ws_events,
+                lambda msg, _: msg.get("type") == "session_updated" and msg["session"]["id"] == sid and msg["session"].get("archived") is True,
+                timeout=4.0,
+            )
+            self.assertTrue(any(e.get("type") == "session_updated" for e in evs))
+
+            st_send, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid}/messages",
+                body={"text": "STEER_WAIT wake up archived session"},
+            )
+            self.assertEqual(st_send, 202)
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "message_delta" and "Starting long step" in msg.get("delta", ""),
+                timeout=5.0,
+            )
+
+            live_rec = self.app.store.get_session(sid)
+            assert live_rec is not None
+            self.assertFalse(live_rec.archived)
+
+            st_conflict, _, err_conflict = self.request("PATCH", f"/api/sessions/{sid}", body={"archived": True})
+            self.assertEqual(st_conflict, 409)
+            self.assertIn("active", err_conflict["error"].lower())
+
+            st_int, _, _ = self.request("POST", f"/api/sessions/{sid}/interrupt", body={})
+            self.assertEqual(st_int, 200)
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
+                timeout=6.0,
+            )
+
+            st_ar2, _, ar2 = self.request("PATCH", f"/api/sessions/{sid}", body={"archived": True})
+            self.assertEqual(st_ar2, 200)
+            self.assertTrue(ar2["session"]["archived"])
+
+            st_un, _, un_body = self.request("PATCH", f"/api/sessions/{sid}", body={"archived": False})
+            self.assertEqual(st_un, 200)
+            self.assertFalse(un_body["session"]["archived"])
+        finally:
+            ws_chat.close()
+            ws_events.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
 
 if __name__ == "__main__":
     unittest.main()

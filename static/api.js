@@ -160,7 +160,7 @@ export const api = {
     });
   },
 
-  updateSession(sessionId, { title, permission_mode, model, reasoning_effort } = {}) {
+  updateSession(sessionId, { title, permission_mode, model, reasoning_effort, archived } = {}) {
     const body = {};
     if (title !== undefined) {
       body.title = title;
@@ -173,6 +173,9 @@ export const api = {
     }
     if (reasoning_effort !== undefined) {
       body.reasoning_effort = reasoning_effort;
+    }
+    if (archived !== undefined) {
+      body.archived = Boolean(archived);
     }
     return request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: "PATCH",

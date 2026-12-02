@@ -600,6 +600,42 @@ body {
   gap: 2px;
 }
 
+.archive-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  min-width: 24px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.archive-filter-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.archive-filter-btn.is-active {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.archive-filter-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: inherit;
+}
+
 .sidebar-scroll {
   flex: 1;
   min-height: 0;
@@ -796,6 +832,32 @@ body {
   background: var(--bg-hover);
   color: var(--text);
   font-weight: 550;
+}
+
+.nested-session-row.is-archived {
+  opacity: 0.66;
+}
+
+.nested-session-row.is-archived:hover,
+.nested-session-row.is-archived.active {
+  opacity: 0.92;
+}
+
+.nested-session-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.archived-tag {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-faint);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 1.35;
 }
 
 .nested-session-top {
@@ -1297,6 +1359,54 @@ body {
   background: var(--bg-workspace);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+}
+
+.pane-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.pane-archive-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.pane-archive-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.pane-archive-btn.is-archived {
+  color: var(--text);
+}
+
+.pane-archive-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.pane-archive-btn svg,
+.session-archive-btn svg {
+  pointer-events: none;
+}
+
+.session-tab.is-archived {
+  opacity: 0.68;
+}
+
+.session-tab.is-archived.active {
+  opacity: 0.94;
 }
 
 .terminal-pane.focused .pane-header {
@@ -2427,7 +2537,9 @@ body.is-resizing-inspector * {
   text-overflow: ellipsis;
 }
 
-.session-rename-btn {
+.session-rename-btn,
+.session-archive-btn,
+.session-archive-btn:disabled {
   opacity: 0;
   width: 18px;
   height: 18px;
@@ -2436,8 +2548,18 @@ body.is-resizing-inspector * {
 
 .nested-session-row:hover .session-rename-btn,
 .nested-session-row:focus-within .session-rename-btn,
-.session-rename-btn:focus {
+.session-rename-btn:focus,
+.nested-session-row:hover .session-archive-btn:not(:disabled),
+.nested-session-row:focus-within .session-archive-btn:not(:disabled),
+.session-archive-btn:focus:not(:disabled),
+.nested-session-row.is-archived .session-archive-btn:not(:disabled) {
   opacity: 1;
+}
+
+.nested-session-row:hover .session-archive-btn:disabled,
+.nested-session-row:focus-within .session-archive-btn:disabled,
+.session-archive-btn:focus:disabled {
+  opacity: 0.35;
 }
 
 .inline-rename-input {

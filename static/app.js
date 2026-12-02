@@ -7,6 +7,7 @@ import { TerminalManager } from "./terminal.js";
 const THEME_STORAGE_KEY = "orca_web_theme";
 const INSPECTOR_WIDTH_STORAGE_KEY = "orca.inspectorWidth";
 const UNREAD_STORAGE_KEY = "orca_web_unread_v1";
+const SHOW_ARCHIVED_STORAGE_KEY = "orca_web_show_archived_v1";
 const BASE_DOCUMENT_TITLE = "Orca Web — Offline Agentic IDE";
 const INSPECTOR_MIN_WIDTH = 300;
 const INSPECTOR_MAX_WIDTH = 780;
@@ -27,6 +28,8 @@ const STATUS_LABEL = {
 const MAX_EVENTS_FAILED_OPENS = 3;
 
 const PENCIL_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
+const ARCHIVE_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"></rect><path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5"></path><path d="M6.5 8.5h3"></path></svg>`;
+const UNARCHIVE_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"></rect><path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5"></path><path d="M8 11.4V7.6M6.3 9.2L8 7.5l1.7 1.7"></path></svg>`;
 const IMPORT_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5M5 7l3 3 3-3M2.8 11.5v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3"></path></svg>`;
 const FILE_TAB_SVG = `<svg class="agent-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
 
@@ -81,7 +84,25 @@ const state = {
   pendingCloseSessionId: null,
   closingSession: false,
   closeSessionReturnFocus: null,
+  showArchived: false,
+  archivingSessionIds: new Set(),
 };
+
+function loadShowArchivedPref() {
+  try {
+    return window.localStorage.getItem(SHOW_ARCHIVED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveShowArchivedPref(visible) {
+  try {
+    window.localStorage.setItem(SHOW_ARCHIVED_STORAGE_KEY, visible ? "1" : "0");
+  } catch {}
+}
+
+state.showArchived = loadShowArchivedPref();
 
 function loadUnreadStore() {
   try {
@@ -136,6 +157,8 @@ const dom = {
   sidebarExpandBtn: document.getElementById("sidebar-expand-btn"),
   sidebarSearchInput: document.getElementById("sidebar-search-input"),
   addRepoBtn: document.getElementById("add-repo-btn"),
+  toggleArchivedBtn: document.getElementById("toggle-archived-btn"),
+  archivedCountBadge: document.getElementById("archived-count-badge"),
   refreshFleetBtn: document.getElementById("refresh-fleet-btn"),
   needsYouStrip: document.getElementById("needs-you-strip"),
   needsYouCount: document.getElementById("needs-you-count"),
@@ -471,9 +494,23 @@ function findSessionById(sessionId) {
   return null;
 }
 
+function isSessionVisibleByFilter(session) {
+  return Boolean(session) && (state.showArchived || !session.archived);
+}
+
+function getAllArchivedSessionCount() {
+  let count = 0;
+  for (const { session } of getAllSessions()) {
+    if (session.archived) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function getActiveWorktreeSessions() {
   const ctx = getActiveContext();
-  return ctx ? ctx.worktree.sessions || [] : [];
+  return ctx ? (ctx.worktree.sessions || []).filter((s) => isSessionVisibleByFilter(s)) : [];
 }
 
 function getOpenFilesForWorktree(worktreeId) {
@@ -799,7 +836,7 @@ function markAllUnreadRead() {
 }
 
 function handleChatCompletionTransition(session, prevStatus, nextStatus) {
-  if (!session || session.mode !== "chat") {
+  if (!session || session.mode !== "chat" || session.archived) {
     return;
   }
   if (nextStatus === "running") {
@@ -831,6 +868,19 @@ function syncUnreadWithFleet(prevStatusById = null) {
       continue;
     }
     validChatIds.add(session.id);
+    if (session.archived) {
+      if (state.unreadDoneBySession.delete(session.id)) {
+        dirty = true;
+      }
+      const prevRead = state.lastReadBySession.get(session.id) || 0;
+      const updatedMs = Date.parse(session.updated_at || session.created_at || "") || 0;
+      const nextRead = Math.max(prevRead, now, updatedMs);
+      if (nextRead > prevRead) {
+        state.lastReadBySession.set(session.id, nextRead);
+        dirty = true;
+      }
+      continue;
+    }
     const updatedMs = Date.parse(session.updated_at || session.created_at || "") || 0;
     if (prevStatusById && prevStatusById.has(session.id)) {
       handleChatCompletionTransition(session, prevStatusById.get(session.id), session.status);
@@ -876,6 +926,7 @@ function getUnreadDoneEntries() {
     .filter(
       ({ session }) =>
         session.mode === "chat" &&
+        !session.archived &&
         state.unreadDoneBySession.has(session.id) &&
         session.status !== "needs_input"
     )
@@ -926,7 +977,9 @@ function renderNotificationItemHtml({ repo, worktree, session }, variant) {
 }
 
 function renderNeedsYou() {
-  const needing = getAllSessions().filter(({ session }) => session.status === "needs_input");
+  const needing = getAllSessions().filter(
+    ({ session }) => !session.archived && session.status === "needs_input"
+  );
   const unreadDone = getUnreadDoneEntries();
 
   dom.needsYouCount.textContent = String(needing.length);
@@ -1011,6 +1064,38 @@ function renderNeedsYou() {
   dom.workspaceUnreadPopover.classList.toggle("hidden", !state.unreadPopoverOpen);
 }
 
+function renderArchivedFilterButton() {
+  if (!dom.toggleArchivedBtn || !dom.archivedCountBadge) {
+    return;
+  }
+  const archivedCount = getAllArchivedSessionCount();
+  dom.toggleArchivedBtn.classList.toggle("is-active", state.showArchived);
+  dom.toggleArchivedBtn.setAttribute("aria-pressed", state.showArchived ? "true" : "false");
+  dom.archivedCountBadge.textContent = String(archivedCount);
+  dom.archivedCountBadge.classList.toggle("hidden", archivedCount === 0);
+  if (archivedCount === 0) {
+    const label = state.showArchived
+      ? "Showing archived sessions (none archived)"
+      : "Show archived sessions (none archived)";
+    dom.toggleArchivedBtn.title = label;
+    dom.toggleArchivedBtn.setAttribute("aria-label", label);
+  } else {
+    const label = state.showArchived
+      ? `Hide archived sessions (${archivedCount})`
+      : `Show archived sessions (${archivedCount})`;
+    dom.toggleArchivedBtn.title = label;
+    dom.toggleArchivedBtn.setAttribute("aria-label", label);
+  }
+}
+
+function toggleShowArchived() {
+  state.showArchived = !state.showArchived;
+  saveShowArchivedPref(state.showArchived);
+  reconcileSelection();
+  markVisibleSessionsRead({ rerender: false });
+  renderAll();
+}
+
 function filterReposByQuery(repos, query) {
   const needle = query.trim().toLowerCase();
   if (!needle) {
@@ -1035,11 +1120,12 @@ function filterReposByQuery(repos, query) {
         }
         const matchedSessions = (wt.sessions || []).filter(
           (s) =>
-            (s.title || "").toLowerCase().includes(needle) ||
-            (s.agent_type || "").toLowerCase().includes(needle) ||
-            (s.model || "").toLowerCase().includes(needle) ||
-            (s.resolved_model || "").toLowerCase().includes(needle) ||
-            (s.status || "").toLowerCase().includes(needle)
+            isSessionVisibleByFilter(s) &&
+            ((s.title || "").toLowerCase().includes(needle) ||
+              (s.agent_type || "").toLowerCase().includes(needle) ||
+              (s.model || "").toLowerCase().includes(needle) ||
+              (s.resolved_model || "").toLowerCase().includes(needle) ||
+              (s.status || "").toLowerCase().includes(needle))
         );
         if (matchedSessions.length > 0) {
           return { ...wt, sessions: matchedSessions };
@@ -1081,7 +1167,7 @@ function renderSidebarRepos() {
         .map((wt) => {
           const isActiveWt = wt.id === state.activeWorktreeId;
           const activeClass = isActiveWt ? " active" : "";
-          const sessions = wt.sessions || [];
+          const sessions = (wt.sessions || []).filter((s) => isSessionVisibleByFilter(s));
           const wtStatus = resolveWorktreeStatus(sessions);
           const dirtyHtml =
             wt.dirty_count > 0
@@ -1099,7 +1185,10 @@ function renderSidebarRepos() {
                     .map((s) => {
                       const isActiveSession = isActiveWt && s.id === state.activeItemId;
                       const sStatus = s.status || "idle";
-                      const isUnreadDone = s.mode === "chat" && state.unreadDoneBySession.has(s.id) && sStatus !== "needs_input";
+                      const isArchived = Boolean(s.archived);
+                      const isActiveTurn = sStatus === "running" || sStatus === "needs_input";
+                      const isUnreadDone =
+                        !isArchived && s.mode === "chat" && state.unreadDoneBySession.has(s.id) && sStatus !== "needs_input";
                       const isRenaming =
                         state.renaming &&
                         state.renaming.sessionId === s.id &&
@@ -1108,7 +1197,9 @@ function renderSidebarRepos() {
                       const compactModel = formatCompactModel(effectiveModel);
                       const relTime = formatRelativeTime(s.updated_at || s.created_at);
                       const metaParts = [];
-                      if (sStatus === "needs_input") {
+                      if (isArchived) {
+                        metaParts.push(`<span class="archived-tag">Archived</span>`);
+                      } else if (sStatus === "needs_input") {
                         metaParts.push(`<span class="status-text-needs_input">Needs You</span>`);
                       } else if (isUnreadDone) {
                         metaParts.push(`<span class="status-text-done">Done</span>`);
@@ -1141,11 +1232,17 @@ function renderSidebarRepos() {
                             title="${escapeHtml(s.title || s.agent_type)}"
                           >${escapeHtml(s.title || s.agent_type)}</span>`;
 
+                      const archiveBtnTitle = isArchived
+                        ? "Unarchive session"
+                        : isActiveTurn
+                          ? "Stop the active session before archiving"
+                          : "Archive session";
+
                       return `
                         <div
                           role="button"
                           tabindex="0"
-                          class="nested-session-row${isActiveSession ? " active" : ""}${isUnreadDone ? " is-unread" : ""}"
+                          class="nested-session-row${isActiveSession ? " active" : ""}${isUnreadDone ? " is-unread" : ""}${isArchived ? " is-archived" : ""}"
                           data-action="jump-session"
                           data-worktree-id="${escapeHtml(wt.id)}"
                           data-session-id="${escapeHtml(s.id)}"
@@ -1157,15 +1254,28 @@ function renderSidebarRepos() {
                               ${renderAgentIcon(s.agent_type, 12)}
                               ${titlePart}
                             </span>
-                            <button
-                              type="button"
-                              class="icon-btn icon-btn-xs session-rename-btn"
-                              data-action="rename-session"
-                              data-session-id="${escapeHtml(s.id)}"
-                              data-surface="sidebar"
-                              data-testid="rename-session-btn"
-                              title="Rename session"
-                            >${PENCIL_SVG}</button>
+                            <span class="nested-session-actions">
+                              <button
+                                type="button"
+                                class="icon-btn icon-btn-xs session-archive-btn"
+                                data-action="toggle-archive-session"
+                                data-session-id="${escapeHtml(s.id)}"
+                                data-archived="${isArchived ? "1" : "0"}"
+                                data-testid="sidebar-archive-session-${escapeHtml(s.id)}"
+                                title="${escapeHtml(archiveBtnTitle)}"
+                                aria-label="${escapeHtml(archiveBtnTitle)}"
+                                ${!isArchived && isActiveTurn ? "disabled" : ""}
+                              >${isArchived ? UNARCHIVE_SVG : ARCHIVE_SVG}</button>
+                              <button
+                                type="button"
+                                class="icon-btn icon-btn-xs session-rename-btn"
+                                data-action="rename-session"
+                                data-session-id="${escapeHtml(s.id)}"
+                                data-surface="sidebar"
+                                data-testid="rename-session-btn"
+                                title="Rename session"
+                              >${PENCIL_SVG}</button>
+                            </span>
                           </div>
                           <div class="nested-session-sub">${metaBadge}</div>
                         </div>
@@ -1298,7 +1408,9 @@ function renderSessionTabs() {
       }
 
       const s = item.session;
-      const isUnreadDone = s.mode === "chat" && state.unreadDoneBySession.has(s.id) && (s.status || "idle") !== "needs_input";
+      const isArchived = Boolean(s.archived);
+      const isUnreadDone =
+        !isArchived && s.mode === "chat" && state.unreadDoneBySession.has(s.id) && (s.status || "idle") !== "needs_input";
       const isRenaming =
         state.renaming &&
         state.renaming.sessionId === s.id &&
@@ -1321,7 +1433,7 @@ function renderSessionTabs() {
 
       return `
         <div
-          class="session-tab${active}${visible}${isUnreadDone ? " is-unread" : ""}"
+          class="session-tab${active}${visible}${isUnreadDone ? " is-unread" : ""}${isArchived ? " is-archived" : ""}"
           data-action="select-item"
           data-item-id="${escapeHtml(s.id)}"
           data-testid="session-tab-${escapeHtml(s.id)}"
@@ -1452,6 +1564,29 @@ function updatePaneMetadataInPlace(visibleItems) {
           ? `Exited (${session.exit_code})`
           : STATUS_LABEL[status] || status;
     }
+    const archivedPill = paneEl.querySelector("[data-pane-archived]");
+    if (archivedPill) {
+      archivedPill.classList.toggle("hidden", !session.archived);
+    }
+    const archiveBtn = paneEl.querySelector('[data-action="toggle-archive-session"]');
+    if (archiveBtn) {
+      const isArchived = Boolean(session.archived);
+      const nextFlag = isArchived ? "1" : "0";
+      const isActiveTurn = status === "running" || status === "needs_input";
+      const archiveTitle = isArchived
+        ? "Unarchive session"
+        : isActiveTurn
+          ? "Stop the active session before archiving"
+          : "Archive session";
+      if (archiveBtn.dataset.archived !== nextFlag) {
+        archiveBtn.dataset.archived = nextFlag;
+        archiveBtn.innerHTML = isArchived ? UNARCHIVE_SVG : ARCHIVE_SVG;
+      }
+      archiveBtn.classList.toggle("is-archived", isArchived);
+      archiveBtn.disabled = !isArchived && isActiveTurn;
+      archiveBtn.title = archiveTitle;
+      archiveBtn.setAttribute("aria-label", archiveTitle);
+    }
   }
 }
 
@@ -1581,6 +1716,13 @@ function renderTerminalStage() {
           : STATUS_LABEL[status] || status;
       const shortModel = formatCompactModel(session.model || session.resolved_model);
       const modePill = item.kind === "chat" ? `<span class="pane-mode-pill">Chat</span>` : `<span class="pane-mode-pill">PTY</span>`;
+      const isArchived = Boolean(session.archived);
+      const isActiveTurn = status === "running" || status === "needs_input";
+      const archiveTitle = isArchived
+        ? "Unarchive session"
+        : isActiveTurn
+          ? "Stop the active session before archiving"
+          : "Archive session";
 
       paneEl.innerHTML = `
         <div class="pane-header">
@@ -1589,25 +1731,42 @@ function renderTerminalStage() {
             ${renderAgentIcon(session.agent_type, 12)}
             <span class="pane-title" data-pane-title title="${escapeHtml(session.title || session.agent_type)}">${escapeHtml(session.title || session.agent_type)}</span>
             ${modePill}
+            <span class="archived-tag${isArchived ? "" : " hidden"}" data-pane-archived>Archived</span>
             <span class="pane-model-pill${shortModel ? "" : " hidden"}" data-pane-model>${escapeHtml(shortModel)}</span>
             <span class="pane-status-text status-text-${escapeHtml(status)}" data-pane-status>${escapeHtml(statusText)}</span>
             <span class="pane-status-text" data-pane-conn></span>
           </div>
-          <button
-            type="button"
-            class="tab-close-btn"
-            data-action="close-session"
-            data-session-id="${escapeHtml(session.id)}"
-            data-testid="pane-session-close-${escapeHtml(session.id)}"
-            title="Close and delete session"
-            aria-label="Close and delete session"
-          >&times;</button>
+          <div class="pane-header-actions">
+            <button
+              type="button"
+              class="pane-archive-btn${isArchived ? " is-archived" : ""}"
+              data-action="toggle-archive-session"
+              data-session-id="${escapeHtml(session.id)}"
+              data-archived="${isArchived ? "1" : "0"}"
+              data-testid="pane-archive-session-${escapeHtml(session.id)}"
+              title="${escapeHtml(archiveTitle)}"
+              aria-label="${escapeHtml(archiveTitle)}"
+              ${!isArchived && isActiveTurn ? "disabled" : ""}
+            >${isArchived ? UNARCHIVE_SVG : ARCHIVE_SVG}</button>
+            <button
+              type="button"
+              class="tab-close-btn"
+              data-action="close-session"
+              data-session-id="${escapeHtml(session.id)}"
+              data-testid="pane-session-close-${escapeHtml(session.id)}"
+              title="Close and delete session"
+              aria-label="Close and delete session"
+            >&times;</button>
+          </div>
         </div>
         <div class="pane-body${item.kind === "chat" ? " pane-body-flush" : ""}"></div>
       `;
     }
 
-    paneEl.addEventListener("mousedown", () => {
+    paneEl.addEventListener("mousedown", (event) => {
+      if (event.target.closest(".pane-header-actions")) {
+        return;
+      }
       if (state.activeItemId !== item.id) {
         selectWorkspaceItem(item.id, { focus: false });
       }
@@ -1775,7 +1934,7 @@ function closeFileTab(fileId) {
 function mentionInChat(worktreeId, mentionText) {
   const wtId = worktreeId || state.activeWorktreeId;
   const ctx = getAllWorktrees().find((e) => e.worktree.id === wtId);
-  const sessions = ctx ? ctx.worktree.sessions || [] : [];
+  const sessions = ctx ? (ctx.worktree.sessions || []).filter((s) => isSessionVisibleByFilter(s)) : [];
   const visibleChat = getVisibleItems().find((it) => it.kind === "chat");
   const activeSession = sessions.find((s) => s.id === state.activeSessionId);
   const targetChat =
@@ -1876,6 +2035,7 @@ function renderLayoutButtons() {
 
 function renderAll() {
   renderHealth();
+  renderArchivedFilterButton();
   renderNeedsYou();
   renderSidebarRepos();
   renderBreadcrumb();
@@ -1913,9 +2073,11 @@ function applySessionUpdated(incoming) {
   }
   let matched = null;
   let prevStatus = null;
+  let prevArchived = false;
   for (const { session } of getAllSessions()) {
     if (session.id === incoming.id) {
       prevStatus = session.status;
+      prevArchived = Boolean(session.archived);
       Object.assign(session, incoming);
       matched = session;
       break;
@@ -1925,9 +2087,14 @@ function applySessionUpdated(incoming) {
     scheduleFleetRefresh();
     return;
   }
+  const archivedChanged = prevArchived !== Boolean(matched.archived);
+  if (matched.archived) {
+    markSessionRead(matched.id, { persist: true, session: matched });
+  }
   handleChatCompletionTransition(matched, prevStatus, matched.status);
   if (
     matched.mode === "chat" &&
+    !matched.archived &&
     prevStatus === "idle" &&
     matched.status === "idle" &&
     !state.unreadDoneBySession.has(matched.id)
@@ -1937,6 +2104,13 @@ function applySessionUpdated(incoming) {
   if (matched.mode === "chat") {
     chatManager.updateSession(matched);
   }
+  if (archivedChanged) {
+    reconcileSelection();
+    markVisibleSessionsRead({ rerender: false });
+    renderAll();
+    return;
+  }
+  renderArchivedFilterButton();
   renderNeedsYou();
   renderSidebarRepos();
   renderSessionTabs();
@@ -1980,9 +2154,11 @@ function reconcileSelection() {
     state.inspector.diffLoaded = false;
   }
 
-  const allSessions = getAllSessions().map((item) => item.session);
-  const termIds = allSessions.filter((s) => s.mode !== "chat").map((s) => s.id);
-  const chatIds = allSessions.filter((s) => s.mode === "chat").map((s) => s.id);
+  const visibleSessions = getAllSessions()
+    .map((item) => item.session)
+    .filter((s) => isSessionVisibleByFilter(s));
+  const termIds = visibleSessions.filter((s) => s.mode !== "chat").map((s) => s.id);
+  const chatIds = visibleSessions.filter((s) => s.mode === "chat").map((s) => s.id);
   terminalManager.prune(termIds);
   chatManager.prune(chatIds);
 
@@ -2287,6 +2463,48 @@ async function openImportCliModal(worktreeId, branchLabel = "") {
       .join("");
   } catch (err) {
     dom.importCliList.innerHTML = `<div class="form-error">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function toggleArchiveSession(sessionId) {
+  if (!sessionId || state.archivingSessionIds.has(sessionId)) {
+    return;
+  }
+  const session = findSessionById(sessionId);
+  if (!session) {
+    return;
+  }
+  const nextArchived = !session.archived;
+  if (nextArchived && (session.status === "running" || session.status === "needs_input")) {
+    showToast("Stop the active session before archiving", "info");
+    return;
+  }
+  state.archivingSessionIds.add(sessionId);
+  try {
+    const res = await api.updateSession(sessionId, { archived: nextArchived });
+    const liveSession = findSessionById(sessionId);
+    if (liveSession) {
+      if (res && res.session) {
+        Object.assign(liveSession, res.session);
+      } else {
+        liveSession.archived = nextArchived;
+      }
+      if (nextArchived) {
+        markSessionRead(sessionId, { persist: true, session: liveSession });
+      }
+    } else if (nextArchived) {
+      markSessionRead(sessionId, { persist: true });
+    }
+    reconcileSelection();
+    markVisibleSessionsRead({ rerender: false });
+    renderAll();
+    const targetForLabel = (res && res.session) || liveSession || session;
+    const label = targetForLabel.title || targetForLabel.agent_type || "session";
+    showToast(nextArchived ? `Archived "${label}"` : `Restored "${label}"`, "info");
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    state.archivingSessionIds.delete(sessionId);
   }
 }
 
@@ -2671,6 +2889,10 @@ function bindGlobalEvents() {
     dom.repoPathInput.focus();
   });
 
+  dom.toggleArchivedBtn.addEventListener("click", () => {
+    toggleShowArchived();
+  });
+
   dom.refreshFleetBtn.addEventListener("click", () => {
     refreshFleet({ reloadInspector: true }).catch((err) => showToast(err.message, "error"));
   });
@@ -2974,6 +3196,14 @@ function bindGlobalEvents() {
       return;
     }
 
+    if (action === "toggle-archive-session") {
+      event.stopPropagation();
+      if (!actionEl.disabled) {
+        toggleArchiveSession(actionEl.dataset.sessionId);
+      }
+      return;
+    }
+
     if (action === "rename-session") {
       event.stopPropagation();
       startInlineRename(actionEl.dataset.sessionId, actionEl.dataset.surface || "sidebar");
@@ -3124,6 +3354,14 @@ function bindGlobalEvents() {
   });
 
   dom.terminalGrid.addEventListener("click", (event) => {
+    const archiveBtn = event.target.closest('[data-action="toggle-archive-session"]');
+    if (archiveBtn) {
+      event.stopPropagation();
+      if (!archiveBtn.disabled) {
+        toggleArchiveSession(archiveBtn.dataset.sessionId);
+      }
+      return;
+    }
     const closeBtn = event.target.closest('[data-action="close-session"]');
     if (closeBtn) {
       event.stopPropagation();

@@ -168,6 +168,7 @@ class SessionRecord:
     fork_parent_session_id: str = ""
     pending_fork_session_id: str = ""
     pending_fork_resume_at: str = ""
+    archived: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
