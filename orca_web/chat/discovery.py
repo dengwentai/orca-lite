@@ -779,7 +779,7 @@ def _parse_claude_transcript_entry(
                 if not isinstance(blk, dict):
                     continue
                 btype = blk.get("type")
-                if btype == "thinking" and blk.get("thinking"):
+                if btype == "thinking" and str(blk.get("thinking") or "").strip():
                     messages.append(
                         {
                             "role": "assistant",
@@ -789,7 +789,7 @@ def _parse_claude_transcript_entry(
                             "created_at": ts,
                         }
                     )
-                elif btype == "text" and blk.get("text"):
+                elif btype == "text" and str(blk.get("text") or "").strip():
                     messages.append(
                         {
                             "role": "assistant",
