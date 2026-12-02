@@ -218,6 +218,26 @@ export function summarizeToolCall(msg) {
     icon = SEARCH_ICON_SVG;
     isFileLink = false;
     target = String(input.pattern || input.query || filePath || msg.content || "").trim();
+  } else if (lower === "collabagenttoolcall") {
+    const act = String(meta.subagent_action || input.tool || "").trim().toLowerCase();
+    if (act === "wait" || act === "wait_agent" || act === "waitagent") {
+      verb = "Wait";
+    } else if (act === "send" || act === "send_input" || act === "sendinput") {
+      verb = "Message agent";
+    } else if (act === "interrupt" || act === "interrupt_agent" || act === "interruptagent") {
+      verb = "Interrupt agent";
+    } else if (act === "close" || act === "close_agent" || act === "closeagent") {
+      verb = "Close agent";
+    } else if (act === "resume" || act === "resume_agent" || act === "resumeagent") {
+      verb = "Resume agent";
+    } else if (act === "list" || act === "list_agents" || act === "listagents") {
+      verb = "List agents";
+    } else {
+      verb = String(meta.subagent_role || "Subagent").trim();
+    }
+    icon = SUBAGENT_ICON_SVG;
+    isFileLink = false;
+    target = String(meta.subagent_title || msg.content || "").trim().split("\n")[0];
   } else if (!target) {
     target = String(msg.content || "").trim().split("\n")[0];
   }
@@ -276,8 +296,17 @@ export function summarizeTurn(msg) {
     details.push(`Cost: $${Number(meta.cost_usd).toFixed(4)}`);
   }
   const usage = meta.usage && typeof meta.usage === "object" ? meta.usage : null;
-  if (usage && (usage.input_tokens !== undefined || usage.output_tokens !== undefined)) {
-    details.push(`Tokens: ${usage.input_tokens ?? 0} in / ${usage.output_tokens ?? 0} out`);
+  if (usage) {
+    const inTok = usage.input_tokens ?? usage.inputTokens;
+    const outTok = usage.output_tokens ?? usage.outputTokens;
+    const totalTok = usage.total_tokens ?? usage.totalTokens;
+    if (inTok != null || outTok != null) {
+      details.push(
+        `Tokens: ${Number(inTok || 0).toLocaleString()} in / ${Number(outTok || 0).toLocaleString()} out`
+      );
+    } else if (totalTok != null) {
+      details.push(`Tokens: ${Number(totalTok || 0).toLocaleString()} total`);
+    }
   }
   if (meta.num_turns !== undefined && meta.num_turns !== null) {
     details.push(`Steps: ${meta.num_turns}`);
@@ -368,9 +397,10 @@ export function renderSubagentBodyHtml(
       : [];
 
   const promptText = String(meta.subagent_prompt || input.prompt || "").trim();
-  const resultText = pairedResult
-    ? String(pairedResult.content || "").trim()
-    : String(meta.output || "").trim();
+  const lastMessage = String(meta.subagent_last_message || "").trim();
+  const resultText =
+    (pairedResult ? String(pairedResult.content || "").trim() : String(meta.output || "").trim()) ||
+    lastMessage;
   const states = Array.isArray(meta.subagent_states) ? meta.subagent_states : [];
   const hasBody = Boolean(promptText || states.length > 0 || children.length > 0 || resultText);
   if (!hasBody) {
@@ -457,7 +487,7 @@ export function renderSubagentCardHtml(
     }
   }
 
-  const roleLabel = String(
+  const rawRole = String(
     meta.subagent_role ||
       input.subagent_type ||
       input.role ||
@@ -469,16 +499,26 @@ export function renderSubagentCardHtml(
     meta.subagent_title || input.description || input.title || msg.content || "Subagent task"
   ).trim();
   const cleanTitle =
-    roleLabel && rawTitle.toLowerCase().startsWith(`${roleLabel.toLowerCase()}:`)
-      ? rawTitle.slice(roleLabel.length + 1).trim() || rawTitle
+    rawRole && rawTitle.toLowerCase().startsWith(`${rawRole.toLowerCase()}:`)
+      ? rawTitle.slice(rawRole.length + 1).trim() || rawTitle
       : rawTitle;
+  const roleMatchesTitle = rawRole && rawRole.toLowerCase() === cleanTitle.toLowerCase();
+  const badgeLabel = roleMatchesTitle ? "Subagent" : rawRole || "Subagent";
+  const displayTitle =
+    roleMatchesTitle && cleanTitle.toLowerCase() === "subagent" ? "Subagent task" : cleanTitle;
+  const subagentAction = String(meta.subagent_action || (input && input.tool) || "spawn").trim();
   const modelLabel = compactModelLabel(meta.subagent_model || input.model || "");
+  const effortLabel = String(
+    meta.subagent_effort || input.reasoning_effort || input.reasoningEffort || ""
+  ).trim();
   const promptText = String(meta.subagent_prompt || input.prompt || "").trim();
-  const resultText = pairedResult
-    ? String(pairedResult.content || "").trim()
-    : String(meta.output || "").trim();
+  const lastMessage = String(meta.subagent_last_message || "").trim();
+  const resultText =
+    (pairedResult ? String(pairedResult.content || "").trim() : String(meta.output || "").trim()) ||
+    lastMessage;
   const states = Array.isArray(meta.subagent_states) ? meta.subagent_states : [];
   const activity = String(meta.subagent_activity || "").trim();
+  const currentOp = String(meta.subagent_current_op || "").trim();
   const isErrorResult = Boolean(
     (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
       meta.is_error ||
@@ -502,8 +542,17 @@ export function renderSubagentCardHtml(
   }
   const statusText = statusParts.join(" · ");
   const hasBody = Boolean(promptText || states.length > 0 || children.length > 0 || resultText);
-  const bodyHtml = isOpen && hasBody
-    ? renderSubagentBodyHtml(msg, resultByToolUseId, subagentChildrenByParentId, state, { depth })
+  const bodyHtml =
+    isOpen && hasBody
+      ? renderSubagentBodyHtml(msg, resultByToolUseId, subagentChildrenByParentId, state, { depth })
+      : "";
+  const liveOpHtml =
+    isRunning && currentOp
+      ? `<div class="chat-subagent-live-op" data-testid="chat-subagent-live-op" title="${escapeHtml(currentOp)}">${escapeHtml(currentOp)}</div>`
+      : "";
+  const previewText = !isRunning && lastMessage ? lastMessage.replace(/\s+/g, " ").trim().slice(0, 180) : "";
+  const previewHtml = previewText
+    ? `<div class="chat-subagent-preview" data-testid="chat-subagent-preview" title="${escapeHtml(previewText)}">${escapeHtml(previewText)}</div>`
     : "";
 
   return `
@@ -511,6 +560,7 @@ export function renderSubagentCardHtml(
       class="chat-subagent-card${isOpen ? " open" : ""}${isRunning ? " is-running" : ""}${isErrorResult ? " tool-error" : ""}"
       data-msg-id="${escapeHtml(msg.id)}"
       data-subagent-depth="${depth}"
+      data-subagent-action="${escapeHtml(subagentAction)}"
       data-testid="chat-subagent-card"
     >
       <button
@@ -523,9 +573,10 @@ export function renderSubagentCardHtml(
       >
         <span class="chat-subagent-main">
           ${SUBAGENT_ICON_SVG}
-          <span class="chat-subagent-badge">${escapeHtml(roleLabel)}</span>
-          <span class="chat-subagent-title" title="${escapeHtml(cleanTitle)}">${escapeHtml(cleanTitle)}</span>
+          <span class="chat-subagent-badge">${escapeHtml(badgeLabel)}</span>
+          <span class="chat-subagent-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
           ${modelLabel ? `<span class="chat-subagent-model">${escapeHtml(modelLabel)}</span>` : ""}
+          ${effortLabel ? `<span class="chat-subagent-effort-pill" data-testid="chat-subagent-effort">${escapeHtml(effortLabel)}</span>` : ""}
         </span>
         <span class="chat-subagent-right">
           ${isRunning ? SPINNER_SVG : ""}
@@ -533,9 +584,143 @@ export function renderSubagentCardHtml(
           ${hasBody ? CHEVRON_SVG : ""}
         </span>
       </button>
+      ${liveOpHtml}
+      ${previewHtml}
       ${bodyHtml}
     </div>
   `;
+}
+
+export function renderSubagentGroupHtml(
+  items,
+  groupId,
+  resultByToolUseId,
+  state = {},
+  { subagentChildrenByParentId = null, depth = 0 } = {}
+) {
+  const list = Array.isArray(items) ? items : [];
+  const total = list.length;
+  let runningCount = 0;
+  let errorCount = 0;
+
+  for (const item of list) {
+    if (!item) {
+      continue;
+    }
+    const meta = item.metadata || {};
+    const key = meta.tool_use_id || meta.item_id;
+    const pairedResult = key && resultByToolUseId ? resultByToolUseId.get(String(key)) : null;
+    if (item.status === "running") {
+      runningCount += 1;
+    }
+    const isErr = Boolean(
+      (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
+        meta.is_error ||
+        item.status === "error"
+    );
+    if (isErr) {
+      errorCount += 1;
+    }
+  }
+
+  const doneCount = total - runningCount;
+  const defaultOpen = runningCount > 0;
+  const isOpen =
+    state && typeof state.isExpanded === "function"
+      ? state.isExpanded(groupId, defaultOpen)
+      : defaultOpen;
+  const label =
+    runningCount > 0
+      ? `Kicked off ${total} subagents · ${runningCount} running${doneCount ? ` · ${doneCount} done` : ""}`
+      : `Ran ${total} subagents · ${errorCount ? `${errorCount} ${errorCount === 1 ? "error" : "errors"}` : "Completed"}`;
+  const cardsHtml = list
+    .map((item) =>
+      renderMessageItemHtml(item, resultByToolUseId, state, {
+        isIntermediate: true,
+        subagentChildrenByParentId,
+        depth,
+      })
+    )
+    .join("");
+
+  return `
+    <div
+      class="chat-subagent-group${isOpen ? " open" : ""}${runningCount > 0 ? " is-running" : ""}${errorCount > 0 ? " has-error" : ""}"
+      data-group-id="${escapeHtml(groupId)}"
+      data-testid="chat-subagent-group"
+    >
+      <button
+        type="button"
+        class="chat-subagent-group-header"
+        data-action="toggle-collapse"
+        data-collapse-id="${escapeHtml(groupId)}"
+        data-default-open="${defaultOpen ? "1" : "0"}"
+        data-testid="chat-subagent-group-toggle"
+        aria-expanded="${isOpen ? "true" : "false"}"
+      >
+        <span class="chat-subagent-group-main">
+          ${SUBAGENT_ICON_SVG}
+          <span class="chat-subagent-group-label">${escapeHtml(label)}</span>
+        </span>
+        <span class="chat-subagent-group-right">
+          ${runningCount > 0 ? SPINNER_SVG : ""}
+          ${CHEVRON_SVG}
+        </span>
+      </button>
+      <div class="chat-subagent-group-body${isOpen ? "" : " hidden"}" data-testid="chat-subagent-group-body">
+        ${cardsHtml}
+      </div>
+    </div>
+  `;
+}
+
+export function renderGroupedIntermediateItemsHtml(
+  items,
+  resultByToolUseId,
+  state = {},
+  { subagentChildrenByParentId = null, groupPrefix = "" } = {}
+) {
+  const list = Array.isArray(items) ? items : [];
+  const htmlParts = [];
+  let idx = 0;
+
+  while (idx < list.length) {
+    const item = list[idx];
+    if (isSubagentToolMessage(item)) {
+      const run = [item];
+      let nextIdx = idx + 1;
+      while (nextIdx < list.length && isSubagentToolMessage(list[nextIdx])) {
+        run.push(list[nextIdx]);
+        nextIdx += 1;
+      }
+      if (run.length === 1) {
+        htmlParts.push(
+          renderMessageItemHtml(run[0], resultByToolUseId, state, {
+            isIntermediate: true,
+            subagentChildrenByParentId,
+          })
+        );
+      } else {
+        const groupId = `${groupPrefix ? `${groupPrefix}:` : ""}subagent-group:${run[0].id}`;
+        htmlParts.push(
+          renderSubagentGroupHtml(run, groupId, resultByToolUseId, state, {
+            subagentChildrenByParentId,
+          })
+        );
+      }
+      idx = nextIdx;
+    } else {
+      htmlParts.push(
+        renderMessageItemHtml(item, resultByToolUseId, state, {
+          isIntermediate: true,
+          subagentChildrenByParentId,
+        })
+      );
+      idx += 1;
+    }
+  }
+
+  return htmlParts.join("");
 }
 
 export function renderMessageItemHtml(

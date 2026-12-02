@@ -78,6 +78,7 @@ class ChatSession:
         self.context_usage: Optional[Dict[str, Any]] = None
         self.todos: List[Dict[str, Any]] = []
         self._todos_explanation: str = ""
+        self.activity: str = ""
 
     def set_resume_at_uuid(self, value: Optional[str]) -> None:
         with self._lock:
@@ -124,12 +125,25 @@ class ChatSession:
         with self._lock:
             return copy.deepcopy(self.todos)
 
+    def set_activity(self, text: str) -> None:
+        cleaned = text.strip() if isinstance(text, str) else ""
+        with self._lock:
+            if cleaned == self.activity:
+                return
+            self.activity = cleaned
+        self._broadcast({"type": "activity", "activity": cleaned})
+
+    def activity_snapshot(self) -> str:
+        with self._lock:
+            return self.activity
+
     def snapshot_payload(self) -> Dict[str, Any]:
         messages = [m.to_dict() for m in self.store.list_chat_messages(self.record.id)]
         with self._lock:
             ctx = copy.deepcopy(self.context_usage)
             todos = copy.deepcopy(self.todos)
             todos_expl = self._todos_explanation
+            activity = self.activity
         return {
             "type": "snapshot",
             "session": self.summary(),
@@ -138,6 +152,7 @@ class ChatSession:
             "context_usage": ctx,
             "todos": todos,
             "todos_explanation": todos_expl,
+            "activity": activity,
         }
 
     def subscribe(self, ws: WebSocketConnection) -> None:
@@ -176,6 +191,7 @@ class ChatSession:
 
     def set_status(self, new_status: SessionStatus, exit_code: Optional[int] = None) -> None:
         changed = False
+        cleared_activity = False
         with self._lock:
             if self.status == SessionStatus.EXITED and new_status != SessionStatus.EXITED:
                 return
@@ -183,8 +199,13 @@ class ChatSession:
                 self.status = new_status
                 self.exit_code = exit_code
                 changed = True
+            if new_status in (SessionStatus.IDLE, SessionStatus.EXITED) and self.activity:
+                self.activity = ""
+                cleared_activity = True
             sid = self.record.id
             wt_id = self.record.worktree_id
+        if cleared_activity:
+            self._broadcast({"type": "activity", "activity": ""})
         if changed:
             self._broadcast({"type": "status", "status": new_status.value, "exit_code": exit_code})
             if self._on_status_change is not None:
@@ -643,6 +664,7 @@ class ChatSession:
                 self.context_usage = None
                 self.todos = []
                 self._todos_explanation = ""
+            self.set_activity("")
             self.clear_pending_approvals()
             self.set_status(SessionStatus.IDLE)
             snap = self.snapshot_payload()

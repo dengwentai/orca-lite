@@ -25,6 +25,69 @@ _LEADING_MENTION_RE = re.compile(r"^(?:@\S+\s+)+")
 _VALID_PERMISSION_MODES = {m.value for m in PermissionMode}
 _CHAT_AGENT_TYPES = {AgentType.CLAUDE.value, AgentType.CODEX.value}
 _VALID_EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+_REASONING_HEADLINE_RE = re.compile(r"^\s*\*\*([^*\n]+?)\*\*\s*$")
+
+_COLLAB_ACTION_LABELS: Dict[str, Tuple[str, str]] = {
+    "spawnAgent": ("spawn", "Spawn"),
+    "spawn_agent": ("spawn", "Spawn"),
+    "sendInput": ("send", "Message"),
+    "send_input": ("send", "Message"),
+    "sendMessage": ("send", "Message"),
+    "send_message": ("send", "Message"),
+    "followupTask": ("send", "Follow-up"),
+    "followup_task": ("send", "Follow-up"),
+    "resumeAgent": ("resume", "Resume"),
+    "resume_agent": ("resume", "Resume"),
+    "wait": ("wait", "Wait"),
+    "waitAgent": ("wait", "Wait"),
+    "wait_agent": ("wait", "Wait"),
+    "closeAgent": ("close", "Close"),
+    "close_agent": ("close", "Close"),
+    "interruptAgent": ("interrupt", "Interrupt"),
+    "interrupt_agent": ("interrupt", "Interrupt"),
+    "listAgents": ("list", "List"),
+    "list_agents": ("list", "List"),
+}
+
+_CODEX_ITEM_TYPE_MAP: Dict[str, str] = {
+    "CommandExecution": "commandExecution",
+    "command_execution": "commandExecution",
+    "FileChange": "fileChange",
+    "file_change": "fileChange",
+    "McpToolCall": "mcpToolCall",
+    "mcp_tool_call": "mcpToolCall",
+    "DynamicToolCall": "dynamicToolCall",
+    "dynamic_tool_call": "dynamicToolCall",
+    "WebSearch": "webSearch",
+    "web_search": "webSearch",
+    "ImageView": "imageView",
+    "image_view": "imageView",
+    "CollabAgentToolCall": "collabAgentToolCall",
+    "collab_agent_tool_call": "collabAgentToolCall",
+    "SubAgentActivity": "subAgentActivity",
+    "sub_agent_activity": "subAgentActivity",
+    "Reasoning": "reasoning",
+    "Plan": "plan",
+    "AgentMessage": "agentMessage",
+    "agent_message": "agentMessage",
+    "UserMessage": "userMessage",
+    "user_message": "userMessage",
+    "ContextCompaction": "contextCompaction",
+    "context_compaction": "contextCompaction",
+}
+
+_CODEX_FIELD_KEY_MAP: Dict[str, str] = {
+    "aggregated_output": "aggregatedOutput",
+    "exit_code": "exitCode",
+    "command_actions": "commandActions",
+    "receiver_thread_ids": "receiverThreadIds",
+    "agents_states": "agentsStates",
+    "agent_thread_id": "agentThreadId",
+    "agent_path": "agentPath",
+    "reasoning_effort": "reasoningEffort",
+    "content_items": "contentItems",
+    "summary_text": "summary",
+}
 
 
 def _new_id() -> str:
@@ -135,6 +198,39 @@ def _compact_single_line(value: Any, limit: int = 100) -> str:
     if len(text) > limit:
         return text[: limit - 3] + "..."
     return text
+
+
+def _extract_reasoning_headline(text: str) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    for line in reversed(text.splitlines()):
+        match = _REASONING_HEADLINE_RE.match(line)
+        if match:
+            headline = _compact_single_line(match.group(1), limit=72)
+            if headline:
+                return headline
+    return ""
+
+
+def _normalize_codex_rollout_item(raw: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    source = raw
+    unwrapped_type = ""
+    if "type" not in raw and len(raw) == 1:
+        only_key, only_val = next(iter(raw.items()))
+        if isinstance(only_val, dict) and only_key in _CODEX_ITEM_TYPE_MAP:
+            unwrapped_type = _CODEX_ITEM_TYPE_MAP[only_key]
+            source = only_val
+    normalized: Dict[str, Any] = {}
+    for key, val in source.items():
+        mapped_key = _CODEX_FIELD_KEY_MAP.get(key, key)
+        if mapped_key not in normalized or key == mapped_key:
+            normalized[mapped_key] = val
+    raw_type = unwrapped_type or str(normalized.get("type") or "")
+    if raw_type:
+        normalized["type"] = _CODEX_ITEM_TYPE_MAP.get(raw_type, raw_type)
+    return normalized
 
 
 def _extract_subagent_tool_meta(tool_name: str, tool_input: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -311,8 +407,34 @@ def _compute_edit_diff_stats(tool_name: str, tool_input: Dict[str, Any], cwd: st
             raw_diff = change.get("diff")
             if not isinstance(raw_diff, str) or not raw_diff:
                 continue
+            kind_val = change.get("kind")
+            kind_type = (
+                str(kind_val.get("type") or "").strip().lower()
+                if isinstance(kind_val, dict)
+                else str(kind_val or "").strip().lower()
+            )
+            diff_lines = raw_diff.splitlines()
+            has_unified_header = any(
+                line.startswith("@@ ") or line.startswith("diff --git ")
+                for line in diff_lines
+            ) or (
+                len(diff_lines) >= 2
+                and diff_lines[0].startswith("--- ")
+                and diff_lines[1].startswith("+++ ")
+            )
+            if kind_type in ("add", "delete") and not has_unified_header:
+                label = _display_tool_path(change.get("path") or change.get("file_path") or "", cwd) or "file"
+                if kind_type == "add":
+                    adds, dels, synth_diff = _unified_diff_stats("", raw_diff, label)
+                else:
+                    adds, dels, synth_diff = _unified_diff_stats(raw_diff, "", label)
+                if synth_diff:
+                    diff_parts.append(synth_diff)
+                    total_adds += adds
+                    total_dels += dels
+                    continue
             diff_parts.append(raw_diff)
-            for line in raw_diff.splitlines():
+            for line in diff_lines:
                 if line.startswith("+") and not line.startswith("+++"):
                     total_adds += 1
                 elif line.startswith("-") and not line.startswith("---"):
@@ -458,6 +580,247 @@ def _extract_text_blocks(content: Any) -> str:
         if isinstance(txt, str):
             return txt
     return ""
+
+
+def _extract_command_action_types(item: Dict[str, Any]) -> List[str]:
+    raw_actions = item.get("commandActions")
+    if raw_actions is None:
+        raw_actions = item.get("command_actions")
+    if not isinstance(raw_actions, list):
+        return []
+    action_types: List[str] = []
+    for act in raw_actions:
+        if isinstance(act, dict):
+            atype = str(act.get("type") or "").strip()
+        elif isinstance(act, str):
+            atype = act.strip()
+        else:
+            atype = ""
+        if atype and atype not in action_types:
+            action_types.append(atype)
+    return action_types
+
+
+def _summarize_codex_item_data(
+    item: Dict[str, Any],
+    cwd: str,
+    item_id: str = "",
+    allow_empty_text: bool = False,
+    is_completed: bool = False,
+) -> Tuple[str, str, Dict[str, Any]]:
+    itype = str(item.get("type") or "")
+    if itype == "commandExecution":
+        raw_cmd = item.get("command") or ""
+        cmd = " ".join(str(x) for x in raw_cmd) if isinstance(raw_cmd, list) else str(raw_cmd)
+        summary = _summarize_tool_call("commandExecution", {"command": cmd})
+        extra: Dict[str, Any] = {}
+        raw_out = None
+        if isinstance(item.get("aggregatedOutput"), str):
+            raw_out = item["aggregatedOutput"]
+        elif isinstance(item.get("output"), str):
+            raw_out = item["output"]
+        if raw_out is not None:
+            capped_out, truncated = _truncate_tool_output(raw_out)
+            extra["output"] = capped_out
+            if truncated:
+                extra["output_truncated"] = True
+        if item.get("exitCode") is not None:
+            extra["exit_code"] = item["exitCode"]
+        action_types = _extract_command_action_types(item)
+        if action_types:
+            extra["command_actions"] = action_types
+        return "tool_use", summary, _build_tool_metadata("commandExecution", {"command": cmd}, cwd, summary, extra)
+    if itype == "fileChange":
+        changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+        summary = _summarize_tool_call("fileChange", {"changes": changes}, cwd=cwd)
+        extra = {}
+        if isinstance(item.get("output"), str):
+            capped_out, truncated = _truncate_tool_output(item["output"])
+            extra["output"] = capped_out
+            if truncated:
+                extra["output_truncated"] = True
+        return (
+            "tool_use",
+            summary,
+            _build_tool_metadata("fileChange", {"changes": changes}, cwd, summary, extra or None),
+        )
+    if itype in ("mcpToolCall", "dynamicToolCall"):
+        tool_name = str(item.get("tool") or item.get("name") or itype)
+        args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+        summary = _summarize_tool_call(tool_name, args, cwd=cwd)
+        extra = {"server": item.get("server", "")} if itype == "mcpToolCall" else {}
+        if item.get("error"):
+            err_val = item["error"]
+            err_str = (
+                err_val.get("message")
+                if isinstance(err_val, dict) and err_val.get("message")
+                else (err_val if isinstance(err_val, str) else json.dumps(err_val, separators=(",", ":")))
+            )
+            capped_err, err_trunc = _truncate_tool_output(str(err_str))
+            extra["output"] = capped_err
+            extra["is_error"] = True
+            if err_trunc:
+                extra["output_truncated"] = True
+        elif "result" in item:
+            res = item["result"]
+            raw_out = res if isinstance(res, str) else json.dumps(res, separators=(",", ":"))
+            capped_out, truncated = _truncate_tool_output(raw_out)
+            extra["output"] = capped_out
+            if truncated:
+                extra["output_truncated"] = True
+        elif isinstance(item.get("contentItems"), list):
+            capped_out, truncated = _truncate_tool_output(_extract_text_blocks(item.get("contentItems")))
+            extra["output"] = capped_out
+            if truncated:
+                extra["output_truncated"] = True
+        return "tool_use", summary, _build_tool_metadata(tool_name, args, cwd, summary, extra)
+    if itype == "collabAgentToolCall":
+        tool_raw = str(item.get("tool") or "spawnAgent").strip()
+        action_key, action_label = _COLLAB_ACTION_LABELS.get(tool_raw, (tool_raw.lower(), tool_raw))
+        is_subagent = action_key == "spawn"
+        prompt = str(item.get("prompt") or "").strip()
+        model = str(item.get("model") or "").strip()
+        effort = str(item.get("reasoningEffort") or item.get("reasoning_effort") or "").strip()
+        raw_receivers = item.get("receiverThreadIds")
+        if raw_receivers is None:
+            raw_receivers = item.get("receiver_thread_ids")
+        receivers = [
+            str(r).strip()
+            for r in (raw_receivers or [])
+            if isinstance(r, str) and r.strip()
+        ]
+        raw_states = (
+            item.get("agentsStates")
+            if isinstance(item.get("agentsStates"), dict)
+            else (item.get("agents_states") if isinstance(item.get("agents_states"), dict) else {})
+        )
+        states_list: List[Dict[str, str]] = []
+        output_lines: List[str] = []
+        for tid, st in raw_states.items():
+            if not isinstance(st, dict):
+                continue
+            st_status = str(st.get("status") or "").strip()
+            st_msg = str(st.get("message") or "").strip()
+            states_list.append({"thread_id": str(tid), "status": st_status, "message": st_msg})
+            if st_msg:
+                output_lines.append(f"[{st_status or 'done'}] {st_msg}")
+            elif st_status:
+                output_lines.append(f"[{st_status}] {tid}")
+        tool_input: Dict[str, Any] = {"tool": tool_raw}
+        if prompt:
+            tool_input["prompt"] = prompt
+        if model:
+            tool_input["model"] = model
+        if receivers:
+            tool_input["receiverThreadIds"] = receivers
+        if is_subagent:
+            if prompt:
+                title_text = _compact_single_line(prompt, limit=90)
+            elif receivers:
+                noun = "subagent" if len(receivers) == 1 else "subagents"
+                title_text = f"{action_label} {len(receivers)} {noun}"
+            else:
+                title_text = f"{action_label} subagent"
+            summary = f"{action_label}: {title_text}" if prompt else title_text
+            extra_sub: Dict[str, Any] = {
+                "tool_use_id": item_id,
+                "item_id": item_id,
+                "is_subagent": True,
+                "subagent_action": action_key,
+                "subagent_role": action_label,
+                "subagent_title": title_text,
+            }
+            if model:
+                extra_sub["subagent_model"] = model
+            if effort:
+                extra_sub["subagent_effort"] = effort
+            if prompt:
+                extra_sub["subagent_prompt"] = prompt
+            if receivers:
+                extra_sub["receiver_thread_ids"] = receivers
+            if states_list:
+                extra_sub["subagent_states"] = states_list
+            if output_lines:
+                extra_sub["output"] = "\n\n".join(output_lines)
+            return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra_sub)
+        if action_key == "wait":
+            summary = "Wait for subagents"
+        elif action_key == "send":
+            summary = (
+                f"Send input to subagent: {_compact_single_line(prompt, limit=70)}"
+                if prompt
+                else "Send input to subagent"
+            )
+        elif action_key == "close":
+            summary = "Close subagent"
+        elif action_key == "resume":
+            summary = "Resume subagent"
+        elif action_key == "list":
+            summary = "List subagents"
+        elif action_key == "interrupt":
+            summary = "Interrupt subagent"
+        else:
+            summary = f"{action_label} subagent"
+        extra_non_sub: Dict[str, Any] = {
+            "tool_use_id": item_id,
+            "item_id": item_id,
+            "is_subagent": False,
+            "subagent_action": action_key,
+        }
+        if receivers:
+            extra_non_sub["receiver_thread_ids"] = receivers
+        if states_list:
+            extra_non_sub["subagent_states"] = states_list
+        if output_lines:
+            extra_non_sub["output"] = "\n\n".join(output_lines)
+        elif action_key == "wait" and (
+            is_completed or str(item.get("status") or "").strip().lower() in ("completed", "done")
+        ):
+            extra_non_sub["output"] = "Finished waiting"
+        return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra_non_sub)
+    if itype == "webSearch":
+        query = str(item.get("query") or "").strip()
+        summary = f"Web search: {_compact_single_line(query, limit=80)}" if query else "Web search"
+        extra_ws: Dict[str, Any] = {}
+        action = item.get("action")
+        raw_results = item.get("results")
+        if raw_results is None and isinstance(action, dict):
+            raw_results = action.get("results")
+        search_results: List[Dict[str, str]] = []
+        if isinstance(raw_results, list):
+            for res_item in raw_results:
+                if not isinstance(res_item, dict):
+                    continue
+                r_title = str(res_item.get("title") or "").strip()
+                r_url = str(res_item.get("url") or "").strip()
+                if r_title or r_url:
+                    search_results.append({"title": r_title or r_url, "url": r_url})
+        if search_results:
+            extra_ws["search_results"] = search_results
+        if action is not None:
+            extra_ws["action"] = action
+        return (
+            "tool_use",
+            summary,
+            _build_tool_metadata("webSearch", {"query": query}, cwd, summary, extra_ws or None),
+        )
+    if itype == "imageView":
+        path = str(item.get("path") or "").strip()
+        summary = _summarize_tool_call("Read", {"path": path}, cwd=cwd)
+        return "tool_use", summary, _build_tool_metadata("imageView", {"path": path}, cwd, summary)
+    if itype == "reasoning":
+        reasoning_text = _extract_text_blocks(item.get("summary") or item.get("text") or item.get("content"))
+        return ("thinking", reasoning_text, {}) if (reasoning_text.strip() or allow_empty_text) else ("skip", "", {})
+    if itype == "plan":
+        plan_text = _extract_text_blocks(item.get("text") or item.get("content"))
+        return ("plan", plan_text, {}) if (plan_text.strip() or allow_empty_text) else ("skip", "", {})
+    if itype == "agentMessage":
+        msg_text = _extract_text_blocks(item.get("text") or item.get("content"))
+        return ("text", msg_text, {}) if (msg_text.strip() or allow_empty_text) else ("skip", "", {})
+    fallback_text = _extract_text_blocks(item.get("text") or item.get("content"))
+    if not fallback_text.strip():
+        return "skip", "", {}
+    return "text", fallback_text, {}
 
 
 def _kill_process_group(proc: subprocess.Popen[Any], timeout: float = 1.5) -> Optional[int]:

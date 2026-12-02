@@ -13,11 +13,23 @@ export function isSubagentToolMessage(msg) {
     return false;
   }
   const meta = msg.metadata || {};
-  if (meta.is_subagent) {
-    return true;
+  if (meta.is_subagent === false) {
+    return false;
   }
   const name = String(meta.tool_name || meta.name || "").trim().toLowerCase();
-  return name === "agent" || name === "task" || name === "collabagenttoolcall";
+  if (name === "collabagenttoolcall") {
+    const act = String(meta.subagent_action || (meta.input && meta.input.tool) || "")
+      .trim()
+      .toLowerCase();
+    if (act) {
+      return act === "spawn" || act === "spawnagent" || act === "spawn_agent";
+    }
+    return meta.is_subagent === true;
+  }
+  if (meta.is_subagent === true) {
+    return true;
+  }
+  return name === "agent" || name === "task" || name === "subagentactivity";
 }
 
 function isEmptyStreamMessage(msg) {
@@ -59,9 +71,90 @@ export function extractTurnAnchorLabel(turn) {
   return `Turn ${index}`;
 }
 
+function classifyToolItem(item) {
+  if (!item || item.kind !== "tool_use") {
+    return "otherTools";
+  }
+  const meta = item.metadata || {};
+  const serverName = typeof meta.server === "string" ? meta.server.trim() : "";
+  if (serverName) {
+    return "otherTools";
+  }
+  const rawActions = Array.isArray(meta.command_actions) ? meta.command_actions : [];
+  if (rawActions.length > 0) {
+    const types = rawActions
+      .map((a) =>
+        String(
+          typeof a === "string" ? a : (a && (a.type || a.kind || a.action)) || ""
+        )
+          .trim()
+          .toLowerCase()
+      )
+      .filter(Boolean);
+    if (types.length > 0) {
+      const allReadOrList = types.every(
+        (t) => t === "read" || t === "listfiles" || t === "list_files"
+      );
+      if (allReadOrList) {
+        return "reads";
+      }
+      const allSearch = types.every((t) => t === "search");
+      if (allSearch) {
+        return "searches";
+      }
+      const allReadOrSearch = types.every(
+        (t) => t === "read" || t === "listfiles" || t === "list_files" || t === "search"
+      );
+      if (allReadOrSearch) {
+        return types.includes("search") ? "searches" : "reads";
+      }
+    }
+  }
+  const name = String(meta.tool_name || meta.name || "").trim().toLowerCase();
+  if (name === "read" || name === "notebookread" || name === "imageview" || name === "read_file") {
+    return "reads";
+  }
+  if (
+    name === "grep" ||
+    name === "glob" ||
+    name === "search" ||
+    name === "websearch" ||
+    name === "webfetch" ||
+    name === "web_search" ||
+    name === "web_fetch"
+  ) {
+    return "searches";
+  }
+  if (
+    name === "edit" ||
+    name === "write" ||
+    name === "multiedit" ||
+    name === "notebookedit" ||
+    name === "filechange" ||
+    name === "file_change" ||
+    name === "write_file" ||
+    name === "apply_patch"
+  ) {
+    return "edits";
+  }
+  if (
+    name === "bash" ||
+    name === "commandexecution" ||
+    name === "command_execution" ||
+    name === "shell"
+  ) {
+    return "commands";
+  }
+  return "otherTools";
+}
+
 export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isActive = false } = {}) {
   let subagents = 0;
-  let tools = 0;
+  let reads = 0;
+  let searches = 0;
+  let edits = 0;
+  let commands = 0;
+  let otherTools = 0;
   let thoughts = 0;
   let updates = 0;
   let plans = 0;
@@ -73,7 +166,18 @@ export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isAc
     if (isSubagentToolMessage(item)) {
       subagents += 1;
     } else if (item.kind === "tool_use" || item.kind === "tool_result") {
-      tools += 1;
+      const cat = classifyToolItem(item);
+      if (cat === "reads") {
+        reads += 1;
+      } else if (cat === "searches") {
+        searches += 1;
+      } else if (cat === "edits") {
+        edits += 1;
+      } else if (cat === "commands") {
+        commands += 1;
+      } else {
+        otherTools += 1;
+      }
     } else if (item.kind === "thinking") {
       thoughts += 1;
     } else if (item.kind === "plan") {
@@ -82,6 +186,8 @@ export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isAc
       updates += 1;
     }
   }
+
+  const tools = reads + searches + edits + commands + otherTools;
 
   let primaryLabel = "";
   const details = [];
@@ -107,8 +213,20 @@ export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isAc
   if (subagents > 0) {
     countParts.push(`${subagents} ${subagents === 1 ? "subagent" : "subagents"}`);
   }
-  if (tools > 0) {
-    countParts.push(`${tools} ${tools === 1 ? "tool" : "tools"}`);
+  if (reads > 0) {
+    countParts.push(`read ${reads} ${reads === 1 ? "file" : "files"}`);
+  }
+  if (searches > 0) {
+    countParts.push(`searched ${searches} ${searches === 1 ? "time" : "times"}`);
+  }
+  if (edits > 0) {
+    countParts.push(`edited ${edits} ${edits === 1 ? "file" : "files"}`);
+  }
+  if (commands > 0) {
+    countParts.push(`ran ${commands} ${commands === 1 ? "command" : "commands"}`);
+  }
+  if (otherTools > 0) {
+    countParts.push(`${otherTools} ${otherTools === 1 ? "tool" : "tools"}`);
   }
   if (thoughts > 0) {
     countParts.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`);
