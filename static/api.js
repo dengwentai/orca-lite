@@ -243,10 +243,21 @@ export const api = {
     });
   },
 
-  resolveApproval(sessionId, requestId, { decision, message } = {}) {
+  resolveApproval(sessionId, requestId, decisionOrPayload, { message = "", answers = null } = {}) {
+    let decision = decisionOrPayload;
+    let finalMessage = message;
+    let finalAnswers = answers;
+    if (decisionOrPayload && typeof decisionOrPayload === "object") {
+      decision = decisionOrPayload.decision;
+      finalMessage = decisionOrPayload.message !== undefined ? decisionOrPayload.message : "";
+      finalAnswers = decisionOrPayload.answers !== undefined ? decisionOrPayload.answers : null;
+    }
     const body = { decision };
-    if (message !== undefined) {
-      body.message = message;
+    if (finalMessage) {
+      body.message = finalMessage;
+    }
+    if (finalAnswers !== null && finalAnswers !== undefined) {
+      body.answers = finalAnswers;
     }
     return request(
       `/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(requestId)}`,

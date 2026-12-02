@@ -70,9 +70,14 @@ class ChatSession:
         self._broadcast_lock = threading.Lock()
         self._subscribers: Set[WebSocketConnection] = set()
         self._pending_approvals: Dict[str, PendingApproval] = {}
+        self._resolving_approvals: Set[str] = set()
         self._adapter: Optional[_BaseChatAdapter] = None
+        self._restart_adapter_on_next_turn = False
         self._use_codex_exec_fallback = False
         self._resume_at_uuid: Optional[str] = None
+        self.context_usage: Optional[Dict[str, Any]] = None
+        self.todos: List[Dict[str, Any]] = []
+        self._todos_explanation: str = ""
 
     def set_resume_at_uuid(self, value: Optional[str]) -> None:
         with self._lock:
@@ -97,13 +102,42 @@ class ChatSession:
         with self._lock:
             return [a.to_dict() for a in self._pending_approvals.values()]
 
+    def set_context_usage(self, usage: Optional[Dict[str, Any]]) -> None:
+        val = dict(usage) if isinstance(usage, dict) else None
+        with self._lock:
+            self.context_usage = val
+        self._broadcast({"type": "context_usage", "context_usage": copy.deepcopy(val)})
+
+    def set_todos(self, todos: List[Dict[str, Any]], explanation: Optional[str] = None) -> None:
+        clean = [dict(t) for t in todos if isinstance(t, dict)]
+        expl = str(explanation).strip() if isinstance(explanation, str) and explanation.strip() else ""
+        with self._lock:
+            self.todos = clean
+            self._todos_explanation = expl
+        self._broadcast({"type": "todos_updated", "todos": copy.deepcopy(clean), "explanation": expl})
+
+    def context_usage_snapshot(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self.context_usage)
+
+    def todos_snapshot(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self.todos)
+
     def snapshot_payload(self) -> Dict[str, Any]:
         messages = [m.to_dict() for m in self.store.list_chat_messages(self.record.id)]
+        with self._lock:
+            ctx = copy.deepcopy(self.context_usage)
+            todos = copy.deepcopy(self.todos)
+            todos_expl = self._todos_explanation
         return {
             "type": "snapshot",
             "session": self.summary(),
             "messages": messages,
             "pending_approvals": self.pending_approvals_list(),
+            "context_usage": ctx,
+            "todos": todos,
+            "todos_explanation": todos_expl,
         }
 
     def subscribe(self, ws: WebSocketConnection) -> None:
@@ -211,8 +245,13 @@ class ChatSession:
         if settings_changed and is_idle:
             self._stop_adapter_unlocked()
             self.clear_pending_approvals()
+            with self._lock:
+                self._restart_adapter_on_next_turn = False
             if self.status != SessionStatus.EXITED:
                 self.set_status(SessionStatus.IDLE)
+        elif settings_changed:
+            with self._lock:
+                self._restart_adapter_on_next_turn = True
 
     def update_settings(self, **fields: Any) -> Dict[str, Any]:
         with self._adapter_lifecycle_lock:
@@ -242,8 +281,27 @@ class ChatSession:
         self._broadcast({"type": "message_added", "message": msg.to_dict()})
         return msg
 
-    def emit_message_delta(self, msg_id: str, field: str, delta: str, full_content: str) -> None:
-        self.store.update_chat_message(msg_id, content=full_content)
+    def emit_message_delta(
+        self,
+        msg_id: str,
+        field: str,
+        delta: str,
+        full_content: str,
+        *,
+        persist_now: bool = True,
+        output_truncated: Optional[bool] = None,
+    ) -> None:
+        if persist_now:
+            if field == "output":
+                existing = self.store.get_chat_message(msg_id)
+                if existing is not None:
+                    meta = dict(existing.metadata)
+                    meta["output"] = full_content
+                    if output_truncated:
+                        meta["output_truncated"] = True
+                    self.store.update_chat_message(msg_id, metadata=meta)
+            else:
+                self.store.update_chat_message(msg_id, content=full_content)
         self._broadcast({"type": "message_delta", "message_id": msg_id, "field": field, "delta": delta})
 
     def update_message(
@@ -278,7 +336,9 @@ class ChatSession:
             existing = self._adapter
             agent_type = self.record.agent_type
             use_fallback = self._use_codex_exec_fallback
-        if existing is not None and existing.is_alive():
+            needs_restart = self._restart_adapter_on_next_turn
+            self._restart_adapter_on_next_turn = False
+        if existing is not None and existing.is_alive() and not needs_restart:
             return existing
         if existing is not None:
             with self._lock:
@@ -577,9 +637,12 @@ class ChatSession:
 
             self.store.delete_chat_messages_from_seq(self.record.id, target.seq)
             refreshed = self.store.get_session(self.record.id)
-            if refreshed is not None:
-                with self._lock:
+            with self._lock:
+                if refreshed is not None:
                     self.record = refreshed
+                self.context_usage = None
+                self.todos = []
+                self._todos_explanation = ""
             self.clear_pending_approvals()
             self.set_status(SessionStatus.IDLE)
             snap = self.snapshot_payload()
@@ -592,23 +655,39 @@ class ChatSession:
             "rewound_text": target.content,
             "session": snap["session"],
             "messages": snap["messages"],
+            "todos": snap["todos"],
+            "context_usage": snap["context_usage"],
         }
 
-    def resolve_approval(self, request_id: str, decision: str, message: str = "") -> None:
+    def resolve_approval(
+        self,
+        request_id: str,
+        decision: str,
+        message: str = "",
+        answers: Optional[Dict[str, Any]] = None,
+    ) -> None:
         if decision not in ("allow", "allow_session", "deny"):
             raise ValidationError("decision must be 'allow', 'allow_session', or 'deny'")
         with self._lock:
             approval = self._pending_approvals.get(request_id)
             adapter = self._adapter
+            if approval is not None and request_id in self._resolving_approvals:
+                raise ConflictError("Approval is already being resolved")
+            if approval is not None and adapter is not None:
+                self._resolving_approvals.add(request_id)
         if approval is None:
             raise NotFoundError(f"Pending approval not found: {request_id}")
         if adapter is None:
             raise ValidationError("Chat adapter is not active")
 
-        adapter.resolve_approval(request_id, decision, message=message)
-        with self._lock:
-            self._pending_approvals.pop(request_id, None)
-            still_pending = bool(self._pending_approvals)
+        try:
+            adapter.resolve_approval(request_id, decision, message=message, answers=answers)
+            with self._lock:
+                self._pending_approvals.pop(request_id, None)
+                still_pending = bool(self._pending_approvals)
+        finally:
+            with self._lock:
+                self._resolving_approvals.discard(request_id)
         self._broadcast({"type": "approval_resolved", "request_id": request_id, "decision": decision})
         if not still_pending:
             self.set_status(SessionStatus.RUNNING)
@@ -850,7 +929,7 @@ class ChatManager:
 
             def _is_steered(msg: ChatMessage) -> bool:
                 meta = msg.metadata or {}
-                return bool(meta.get("steered") or meta.get("is_steered") or meta.get("steer"))
+                return bool(meta.get("steered"))
 
             target_turn_msg: Optional[ChatMessage] = None
             is_last_turn = True
@@ -1029,9 +1108,10 @@ class ChatManager:
         request_id: str,
         decision: str,
         message: str = "",
+        answers: Optional[Dict[str, Any]] = None,
     ) -> None:
         session = self.get_or_load(session_id)
-        session.resolve_approval(request_id, decision, message=message)
+        session.resolve_approval(request_id, decision, message=message, answers=answers)
 
     def import_native_session(
         self,
@@ -1065,7 +1145,7 @@ class ChatManager:
                     kind=item["kind"],
                     content=item["content"],
                     metadata=item.get("metadata"),
-                    status="done",
+                    status=item.get("status", "done"),
                     created_at=item.get("created_at"),
                 )
         except Exception:

@@ -1,6 +1,21 @@
 import { api, buildWsUrl } from "./api.js";
-import { groupMessagesIntoTurns, isSubagentToolMessage, summarizeFoldItems } from "./chat_turns.js";
-import { escapeHtml, renderMarkdown, renderUserPrompt } from "./markdown.js";
+import {
+  CHEVRON_SVG,
+  FILE_ICON_SVG,
+  FORK_ICON_SVG,
+  SPINNER_SVG,
+  buildQuestionAnswers,
+  compactModelLabel,
+  renderMessageItemHtml,
+  renderPendingCardHtml,
+  renderSubagentBodyHtml,
+  renderTodoDockHtml,
+  renderUserMessageHtml,
+  summarizeTurn,
+} from "./chat_cards.js";
+import { TurnRailController } from "./chat_rail.js";
+import { groupMessagesIntoTurns, isSteeredUserMessage, summarizeFoldItems } from "./chat_turns.js";
+import { escapeHtml, renderMarkdown } from "./markdown.js";
 
 const MAX_CONSECUTIVE_FAILED_OPENS = 3;
 
@@ -43,17 +58,9 @@ function saveCustomModel(agentType, model) {
 }
 
 const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
-const SUBAGENT_ICON_SVG = `<svg class="tool-svg subagent-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><path d="M4.5 6.2v2.2c0 1.9 1.5 3.4 3.4 3.4h1.6M6.5 4.2h3"></path></svg>`;
 const STOP_SQUARE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"></rect></svg>`;
 const SHIELD_SVG = `<svg class="perm-shield-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8z"></path><path d="M8 5.5v3M8 10.6h.01"></path></svg>`;
-const CHEVRON_SVG = `<svg class="chat-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
-const FILE_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
-const EDIT_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
-const BASH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
-const SEARCH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"></circle><path d="M10.2 10.2L13.5 13.5"></path></svg>`;
-const SPINNER_SVG = `<svg class="chat-spinner-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg>`;
 const IMAGE_ICON_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.6"></rect><circle cx="5.5" cy="6.2" r="1"></circle><path d="M2.5 11.4l3.1-3.1 2.2 2.2 2.3-2.3 3.4 3.2"></path></svg>`;
-const FORK_ICON_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6"></circle><circle cx="11.5" cy="3.5" r="1.6"></circle><circle cx="8" cy="12.5" r="1.6"></circle><path d="M4.5 5.1V7a2 2 0 0 0 2 2H8v1.9M11.5 5.1V7a2 2 0 0 1-2 2H8"></path></svg>`;
 
 const MAX_ATTACHMENTS_PER_MESSAGE = 6;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -97,6 +104,32 @@ function readFileAsDataUrl(file) {
     reader.onerror = () => reject(new Error("Failed to read image file"));
     reader.readAsDataURL(file);
   });
+}
+
+function normalizeContextUsage(raw) {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const windowTokens = Number(raw.window_tokens ?? raw.context_window ?? 0);
+  const usedTokens = Number(raw.used_tokens ?? raw.total_tokens ?? raw.input_tokens ?? 0);
+  if (!Number.isFinite(windowTokens) || windowTokens <= 0) {
+    return null;
+  }
+  const safeUsed = Number.isFinite(usedTokens) && usedTokens >= 0 ? usedTokens : 0;
+  const rawPct =
+    raw.percent !== undefined && raw.percent !== null && Number.isFinite(Number(raw.percent))
+      ? Number(raw.percent)
+      : (safeUsed / windowTokens) * 100;
+  const pct = Math.max(0, Math.min(100, Math.round(rawPct)));
+  return { usedTokens: safeUsed, windowTokens, pct };
+}
+
+function formatTokenCount(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num)) {
+    return "0";
+  }
+  return Math.round(num).toLocaleString("en-US");
 }
 
 function closeImageLightbox() {
@@ -190,157 +223,6 @@ function cleanupMermaidArtifacts(renderId) {
   }
 }
 
-function formatDurationSeconds(msOrSec, isMs = true) {
-  const totalSec = Math.max(0, Math.round(isMs ? Number(msOrSec || 0) / 1000 : Number(msOrSec || 0)));
-  if (totalSec < 60) {
-    return `${totalSec}s`;
-  }
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-}
-
-function compactModelLabel(model) {
-  const raw = String(model || "").trim();
-  if (!raw) {
-    return "";
-  }
-  const claudeMatch = raw.match(/claude-([a-z]+)-(\d+)(?:-(\d+))?/i);
-  if (claudeMatch) {
-    const family = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
-    const ver = claudeMatch[3] ? `${claudeMatch[2]}.${claudeMatch[3]}` : claudeMatch[2];
-    return `${family} ${ver}`;
-  }
-  return raw.length > 22 ? `${raw.slice(0, 20)}..` : raw;
-}
-
-function safeJsonPretty(value) {
-  if (value === null || value === undefined) {
-    return "";
-  }
-  if (typeof value === "string") {
-    return value;
-  }
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-}
-
-function extractFilePathFromTool(toolName, input, meta) {
-  const candidate =
-    (meta && (meta.file_path || meta.path)) ||
-    (input && (input.file_path || input.path || input.target_file || input.filename)) ||
-    "";
-  if (typeof candidate === "string" && candidate.trim()) {
-    return candidate.trim();
-  }
-  const lower = String(toolName || "").toLowerCase();
-  if (lower.includes("file") || lower.includes("read") || lower.includes("edit") || lower.includes("write")) {
-    const changes = input && Array.isArray(input.changes) ? input.changes : null;
-    if (changes && changes[0] && typeof changes[0].path === "string") {
-      return changes[0].path;
-    }
-  }
-  return "";
-}
-
-function summarizeToolCall(msg) {
-  const meta = msg.metadata || {};
-  const input = meta.input && typeof meta.input === "object" ? meta.input : {};
-  const toolName = String(meta.tool_name || meta.name || "Tool");
-  const lower = toolName.toLowerCase();
-  const filePath = extractFilePathFromTool(toolName, input, meta);
-
-  let verb = toolName;
-  let icon = FILE_ICON_SVG;
-  let target = filePath || "";
-  let isFileLink = Boolean(filePath);
-
-  if (lower === "read" || lower === "read_file" || lower.includes("read")) {
-    verb = "Read";
-    icon = FILE_ICON_SVG;
-  } else if (
-    lower === "edit" ||
-    lower === "multiedit" ||
-    lower === "write" ||
-    lower === "write_file" ||
-    lower === "filechange" ||
-    lower === "file_change" ||
-    lower.includes("edit") ||
-    lower.includes("patch")
-  ) {
-    verb = lower === "write" || lower === "write_file" ? "Wrote" : "Edited";
-    icon = EDIT_ICON_SVG;
-  } else if (
-    lower === "bash" ||
-    lower === "commandexecution" ||
-    lower === "command_execution" ||
-    lower === "shell" ||
-    lower.includes("exec")
-  ) {
-    verb = "Bash";
-    icon = BASH_ICON_SVG;
-    isFileLink = false;
-    target = String(input.command || meta.command || msg.content || "").trim().split("\n")[0];
-  } else if (lower === "grep" || lower === "glob" || lower.includes("search")) {
-    verb = toolName;
-    icon = SEARCH_ICON_SVG;
-    isFileLink = false;
-    target = String(input.pattern || input.query || filePath || msg.content || "").trim();
-  } else if (!target) {
-    target = String(msg.content || "").trim().split("\n")[0];
-  }
-
-  const additions = Number(meta.additions || 0);
-  const deletions = Number(meta.deletions || 0);
-  return {
-    toolName,
-    verb,
-    icon,
-    target,
-    filePath,
-    isFileLink,
-    additions: Number.isFinite(additions) ? additions : 0,
-    deletions: Number.isFinite(deletions) ? deletions : 0,
-  };
-}
-
-function summarizeTurn(msg) {
-  const meta = msg.metadata || {};
-  let label = "";
-  if (meta.duration_ms !== undefined && meta.duration_ms !== null) {
-    label = `Worked for ${formatDurationSeconds(meta.duration_ms, true)}`;
-  } else if (meta.duration_s !== undefined && meta.duration_s !== null) {
-    label = `Worked for ${formatDurationSeconds(meta.duration_s, false)}`;
-  } else if (msg.content && msg.content.trim()) {
-    label = msg.content.trim();
-  } else {
-    label = "Turn completed";
-  }
-
-  const details = [];
-  if (meta.model) {
-    details.push(`Model: ${meta.model}`);
-  }
-  if (meta.cost_usd !== undefined && meta.cost_usd !== null) {
-    details.push(`Cost: $${Number(meta.cost_usd).toFixed(4)}`);
-  }
-  const inputTokens = meta.usage?.input_tokens ?? meta.input_tokens;
-  const outputTokens = meta.usage?.output_tokens ?? meta.output_tokens;
-  if (inputTokens !== undefined || outputTokens !== undefined) {
-    details.push(`Tokens: ${inputTokens ?? 0} in / ${outputTokens ?? 0} out`);
-  }
-  if (meta.num_turns !== undefined && meta.num_turns !== null) {
-    details.push(`Steps: ${meta.num_turns}`);
-  }
-  if (msg.content && msg.content.trim() && msg.content.trim() !== label) {
-    details.push(msg.content.trim());
-  }
-  return { label, details };
-}
-
 function copyTextToClipboard(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     return navigator.clipboard.writeText(text).catch(() => {});
@@ -366,19 +248,22 @@ export class ChatPane {
     this.messages = [];
     this.pendingApprovals = new Map();
     this.submittingApprovals = new Set();
+    this.questionDrafts = new Map();
+    this.approvalFeedbackDrafts = new Map();
+    this.contextUsage = null;
+    this.todos = [];
+    this.todosExplanation = "";
+    this.todoDockExpanded = false;
     this.pendingAttachments = [];
     this.dragDepth = 0;
-    this.expandedIds = new Set();
+    this.collapseState = new Map();
     this.turnFoldOverrides = new Map();
     this.hiddenMessageIds = new Set();
     this.lastTurns = [];
-    this.activeTurnId = "";
-    this.lastRailSignature = "";
-    this.programmaticScrollUntil = 0;
+    this.lastResultByToolUseId = new Map();
+    this.lastSubagentChildrenByParentId = new Map();
     this.wasLastTurnActive = false;
     this.lastActiveTurnId = "";
-    this.scrollSpyRaf = null;
-    this.highlightTimer = null;
     this.connectionState = "connecting";
     this.theme = getDocumentTheme();
     this.rewinding = false;
@@ -424,10 +309,19 @@ export class ChatPane {
     this.hostEl.dataset.sessionId = this.sessionId;
     this.hostEl.innerHTML = this.buildShellHtml();
 
-    this.turnRailEl = this.hostEl.querySelector('[data-role="turn-rail"]');
-    this.turnTicksEl = this.hostEl.querySelector('[data-role="turn-ticks"]');
-    this.turnPopoverEl = this.hostEl.querySelector('[data-role="turn-popover"]');
     this.timelineEl = this.hostEl.querySelector('[data-role="timeline"]');
+    this.turnRail = new TurnRailController({
+      railEl: this.hostEl.querySelector('[data-role="turn-rail"]'),
+      ticksEl: this.hostEl.querySelector('[data-role="turn-ticks"]'),
+      popoverEl: this.hostEl.querySelector('[data-role="turn-popover"]'),
+      timelineEl: this.timelineEl,
+      isFoldOpen: (foldId, isActiveTurn) => this.isFoldOpen(foldId, isActiveTurn),
+      onPinnedChange: (pinned) => {
+        this.pinnedToBottom = pinned;
+      },
+    });
+    this.todoDockSlotEl = this.hostEl.querySelector('[data-role="todo-dock"]');
+    this.contextUsageEl = this.hostEl.querySelector('[data-role="context-usage"]');
     this.mentionMenuEl = this.hostEl.querySelector('[data-role="mention-menu"]');
     this.slashMenuEl = this.hostEl.querySelector('[data-role="slash-menu"]');
     this.slashBtn = this.hostEl.querySelector('[data-testid="chat-slash-btn"]');
@@ -466,6 +360,8 @@ export class ChatPane {
     this.submitBtn = this.hostEl.querySelector('[data-role="submit-btn"]');
 
     this.syncComposerControls();
+    this.renderContextUsage();
+    this.renderTodoDock();
     this.bindEvents();
     this.renderTimeline();
     this.connect();
@@ -489,6 +385,7 @@ export class ChatPane {
       <div class="chat-composer-dock">
         <div class="chat-mention-menu hidden" data-role="mention-menu" data-testid="chat-mention-menu"></div>
         <div class="chat-slash-menu hidden" data-role="slash-menu" data-testid="chat-slash-menu"></div>
+        <div class="chat-todo-dock-slot hidden" data-role="todo-dock"></div>
         <div class="chat-composer-card" data-role="composer-card">
           <div class="chat-attachment-strip hidden" data-role="attachment-strip" data-testid="chat-attachment-strip"></div>
           <textarea
@@ -540,6 +437,11 @@ export class ChatPane {
               </label>
             </div>
             <div class="chat-toolbar-right">
+              <span
+                class="chat-context-pill hidden"
+                data-role="context-usage"
+                data-testid="chat-context-usage"
+              ></span>
               <div class="chat-model-picker">
                 <div class="chat-model-menu hidden" data-role="model-menu" data-testid="chat-model-menu"></div>
                 <button
@@ -586,7 +488,7 @@ export class ChatPane {
     if (this.pinnedToBottom) {
       this.scrollToBottom();
     }
-    this.scheduleScrollSpy();
+    this.turnRail.scheduleScrollSpy();
   }
 
   focus() {
@@ -616,6 +518,68 @@ export class ChatPane {
 
   isBusy() {
     return this.isTurnActive() || this.rewinding || this.forking;
+  }
+
+  isCardExpanded(id, defaultOpen = false) {
+    if (this.collapseState.has(id)) {
+      return Boolean(this.collapseState.get(id));
+    }
+    return Boolean(defaultOpen);
+  }
+
+  getUserCardContext() {
+    return {
+      isBusy: this.isBusy(),
+      isTurnActive: this.isTurnActive(),
+      rewinding: this.rewinding,
+      forking: this.forking,
+      armedRewindId: this.armedRewindId,
+    };
+  }
+
+  createCardRenderState() {
+    return {
+      isExpanded: (id, defaultOpen = false) => this.isCardExpanded(id, defaultOpen),
+      onHiddenMessage: (msg, childrenMap, depth) =>
+        this.collectNestedHiddenIds(msg, childrenMap, depth),
+      userCtx: this.getUserCardContext(),
+    };
+  }
+
+  renderContextUsage() {
+    if (!this.contextUsageEl) {
+      return;
+    }
+    const cu = this.contextUsage;
+    if (!cu || cu.windowTokens <= 0) {
+      this.contextUsageEl.classList.add("hidden");
+      this.contextUsageEl.classList.remove("is-warn", "is-danger");
+      this.contextUsageEl.textContent = "";
+      this.contextUsageEl.removeAttribute("title");
+      return;
+    }
+    this.contextUsageEl.classList.remove("hidden");
+    this.contextUsageEl.classList.toggle("is-danger", cu.pct >= 90);
+    this.contextUsageEl.classList.toggle("is-warn", cu.pct >= 75 && cu.pct < 90);
+    this.contextUsageEl.textContent = `${cu.pct}%`;
+    this.contextUsageEl.title = `Context: ${formatTokenCount(cu.usedTokens)} / ${formatTokenCount(cu.windowTokens)} tokens (${cu.pct}%)`;
+  }
+
+  renderTodoDock() {
+    if (!this.todoDockSlotEl) {
+      return;
+    }
+    if (!Array.isArray(this.todos) || this.todos.length === 0) {
+      this.todoDockSlotEl.classList.add("hidden");
+      this.todoDockSlotEl.innerHTML = "";
+      return;
+    }
+    this.todoDockSlotEl.classList.remove("hidden");
+    this.todoDockSlotEl.innerHTML = renderTodoDockHtml(
+      this.todos,
+      this.todoDockExpanded,
+      this.todosExplanation
+    );
   }
 
   clearArmedRewind({ rerender = false } = {}) {
@@ -872,6 +836,9 @@ export class ChatPane {
     if (this.slashBtn) {
       this.slashBtn.disabled = isMutating;
     }
+    if (this.permissionSelect) {
+      this.permissionSelect.disabled = isBusy;
+    }
     if (this.modelBtnEl) {
       this.modelBtnEl.disabled = isBusy;
       const effortNote = this.session.reasoning_effort ? ` · effort: ${this.session.reasoning_effort}` : "";
@@ -1108,7 +1075,7 @@ export class ChatPane {
       return;
     }
     const targetMsg = this.messages.find((m) => m.id === messageId);
-    if (targetMsg && targetMsg.metadata && (targetMsg.metadata.steered || targetMsg.metadata.is_steered || targetMsg.metadata.steer)) {
+    if (isSteeredUserMessage(targetMsg)) {
       return;
     }
     this.rewinding = true;
@@ -1125,6 +1092,15 @@ export class ChatPane {
       }
       if (Array.isArray(res.messages)) {
         this.messages = res.messages.map((m) => ({ ...m }));
+      }
+      if (res.todos !== undefined) {
+        this.todos = Array.isArray(res.todos) ? res.todos : [];
+        this.todosExplanation = "";
+        this.renderTodoDock();
+      }
+      if (res.context_usage !== undefined) {
+        this.contextUsage = normalizeContextUsage(res.context_usage);
+        this.renderContextUsage();
       }
       if (res.rewound_text !== undefined && res.rewound_text !== null) {
         rewoundText = String(res.rewound_text);
@@ -1191,23 +1167,127 @@ export class ChatPane {
     }
   }
 
-  async resolveApproval(requestId, decision) {
+  async resolveApproval(requestId, decision, { message = "", answers = null } = {}) {
     if (!requestId || this.submittingApprovals.has(requestId)) {
       return;
     }
     this.submittingApprovals.add(requestId);
-    this.renderTimeline();
+    this.renderTimeline({ preserveScroll: true });
     try {
-      await api.resolveApproval(this.sessionId, requestId, { decision });
+      await api.resolveApproval(this.sessionId, requestId, decision, { message, answers });
       this.pendingApprovals.delete(requestId);
+      this.questionDrafts.delete(requestId);
+      this.approvalFeedbackDrafts.delete(requestId);
     } catch (err) {
       if (this.callbacks.onToast) {
         this.callbacks.onToast(err.message, "error");
       }
     } finally {
       this.submittingApprovals.delete(requestId);
-      this.renderTimeline();
+      this.renderTimeline({ preserveScroll: true });
     }
+  }
+
+  getQuestionDraftEntry(requestId, questionKey) {
+    let draft = this.questionDrafts.get(requestId);
+    if (!draft) {
+      draft = {};
+      this.questionDrafts.set(requestId, draft);
+    }
+    if (!draft[questionKey]) {
+      draft[questionKey] = { selected: [], otherSelected: false, otherText: "" };
+    }
+    return draft[questionKey];
+  }
+
+  syncQuestionBlockSelectionClasses(blockEl, entry) {
+    if (!blockEl) {
+      return;
+    }
+    const selectedSet = new Set(Array.isArray(entry.selected) ? entry.selected : []);
+    const inputs = blockEl.querySelectorAll('input[data-action="question-option"]');
+    for (const input of inputs) {
+      const isOther = input.dataset.isOther === "1";
+      const isChecked = isOther ? Boolean(entry.otherSelected) : selectedSet.has(input.value);
+      input.checked = isChecked;
+      const optLabel = input.closest(".chat-question-option");
+      if (optLabel) {
+        optLabel.classList.toggle("is-selected", isChecked);
+      }
+    }
+  }
+
+  handleQuestionOptionChange(inputEl) {
+    const reqId = inputEl.dataset.requestId;
+    const qKey = inputEl.dataset.questionKey;
+    if (!reqId || !qKey) {
+      return;
+    }
+    const multi = inputEl.dataset.multi === "1";
+    const isOther = inputEl.dataset.isOther === "1";
+    const entry = this.getQuestionDraftEntry(reqId, qKey);
+    if (multi) {
+      if (isOther) {
+        entry.otherSelected = Boolean(inputEl.checked);
+      } else {
+        const set = new Set(entry.selected);
+        if (inputEl.checked) {
+          set.add(inputEl.value);
+        } else {
+          set.delete(inputEl.value);
+        }
+        entry.selected = Array.from(set);
+      }
+    } else if (isOther) {
+      entry.selected = [];
+      entry.otherSelected = Boolean(inputEl.checked);
+    } else {
+      entry.selected = inputEl.checked ? [inputEl.value] : [];
+      entry.otherSelected = false;
+    }
+    const blockEl = inputEl.closest(".chat-question-block");
+    this.syncQuestionBlockSelectionClasses(blockEl, entry);
+    if (isOther && entry.otherSelected && blockEl) {
+      const otherInput = blockEl.querySelector('[data-action="question-other-input"]');
+      if (otherInput) {
+        otherInput.focus();
+      }
+    }
+  }
+
+  handleQuestionOtherInput(inputEl) {
+    const reqId = inputEl.dataset.requestId;
+    const qKey = inputEl.dataset.questionKey;
+    if (!reqId || !qKey) {
+      return;
+    }
+    const multi = inputEl.dataset.multi === "1";
+    const entry = this.getQuestionDraftEntry(reqId, qKey);
+    entry.otherText = inputEl.value;
+    const hasText = Boolean(inputEl.value.trim());
+    if (multi) {
+      entry.otherSelected = hasText;
+    } else if (hasText) {
+      entry.selected = [];
+      entry.otherSelected = true;
+    }
+    const blockEl = inputEl.closest(".chat-question-block");
+    this.syncQuestionBlockSelectionClasses(blockEl, entry);
+  }
+
+  async submitQuestionApproval(requestId) {
+    const ap = this.pendingApprovals.get(requestId);
+    if (!ap || this.submittingApprovals.has(requestId)) {
+      return;
+    }
+    const { answers, hasAnyAnswer } = buildQuestionAnswers(ap, this.questionDrafts.get(requestId) || {});
+    if (!hasAnyAnswer) {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast("Please select or enter an answer before submitting", "info");
+      }
+      return;
+    }
+    await this.resolveApproval(requestId, "allow", { answers });
   }
 
   checkNearBottom() {
@@ -1226,131 +1306,134 @@ export class ChatPane {
     this.timelineEl.scrollTop = this.timelineEl.scrollHeight;
   }
 
-  bindEvents() {
-    const cancelProgrammaticScroll = () => {
-      this.programmaticScrollUntil = 0;
-    };
-    this.timelineEl.addEventListener("wheel", cancelProgrammaticScroll, { passive: true });
-    this.timelineEl.addEventListener("touchstart", cancelProgrammaticScroll, { passive: true });
-    this.timelineEl.addEventListener("pointerdown", cancelProgrammaticScroll, { passive: true });
+  toggleCardCollapseLocal(id, toggleBtn) {
+    const cardEl = toggleBtn ? toggleBtn.closest("[data-msg-id]") : null;
+    if (!cardEl) {
+      return;
+    }
+    const wasOpen = cardEl.classList.contains("open");
+    const nextOpen = !wasOpen;
 
+    if (cardEl.classList.contains("chat-subagent-card")) {
+      const msg = this.messages.find((m) => m.id === id);
+      const depth = Number(cardEl.dataset.subagentDepth || 0);
+      const existingBody = cardEl.querySelector(":scope > .chat-subagent-body");
+      if (nextOpen && !toggleBtn.querySelector(".chat-chevron")) {
+        return;
+      }
+      this.collapseState.set(id, nextOpen);
+      cardEl.classList.toggle("open", nextOpen);
+      toggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      if (existingBody) {
+        existingBody.remove();
+      }
+      const key = msg && msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
+      const children = key ? this.lastSubagentChildrenByParentId.get(String(key)) || [] : [];
+      if (nextOpen && msg) {
+        for (const child of children) {
+          this.unmarkNestedHiddenIds(child, this.lastSubagentChildrenByParentId, depth + 1);
+        }
+        const bodyHtml = renderSubagentBodyHtml(
+          msg,
+          this.lastResultByToolUseId,
+          this.lastSubagentChildrenByParentId,
+          this.createCardRenderState(),
+          { depth }
+        );
+        if (bodyHtml) {
+          cardEl.insertAdjacentHTML("beforeend", bodyHtml);
+          this.renderMermaidBlocks(cardEl);
+        }
+      } else {
+        for (const child of children) {
+          this.collectNestedHiddenIds(child, this.lastSubagentChildrenByParentId, depth + 1);
+        }
+      }
+      return;
+    }
+
+    const bodyEl = cardEl.querySelector(
+      ':scope > .chat-tool-detail, :scope > [data-role="thinking-body"], :scope > [data-role="plan-body"], :scope > .chat-summary-details'
+    );
+    if (!bodyEl) {
+      return;
+    }
+    this.collapseState.set(id, nextOpen);
+    cardEl.classList.toggle("open", nextOpen);
+    toggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+    bodyEl.classList.toggle("hidden", !nextOpen);
+    if (nextOpen) {
+      this.renderMermaidBlocks(bodyEl);
+      if (cardEl.classList.contains("chat-tool-card")) {
+        const msg = this.messages.find((m) => m.id === id);
+        if (msg && msg.kind === "tool_use" && msg.metadata && msg.metadata.output !== undefined) {
+          this.patchToolOutputInPlace(msg);
+        }
+      }
+    }
+  }
+
+  toggleTurnStepsLocal(foldId, toggleBtn) {
+    const foldEl = toggleBtn ? toggleBtn.closest(".chat-turn-steps") : null;
+    const wasOpen = toggleBtn && toggleBtn.getAttribute("aria-expanded") === "true";
+    const nextOpen = !wasOpen;
+    this.turnFoldOverrides.set(foldId, nextOpen);
+
+    let matchedTurn = null;
+    let matchedSeg = null;
+    for (const turn of this.lastTurns) {
+      for (const seg of turn.segments) {
+        if (seg.foldId === foldId) {
+          matchedTurn = turn;
+          matchedSeg = seg;
+          break;
+        }
+      }
+      if (matchedSeg) {
+        break;
+      }
+    }
+
+    if (!foldEl || !matchedSeg || !matchedTurn) {
+      this.renderTimeline({ preserveScroll: true });
+      return;
+    }
+
+    foldEl.classList.toggle("open", nextOpen);
+    toggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+    const existingBody = foldEl.querySelector(":scope > .chat-turn-steps-body");
+    if (existingBody) {
+      existingBody.remove();
+    }
+
+    if (nextOpen) {
+      for (const item of matchedSeg.intermediateItems) {
+        this.unmarkNestedHiddenIds(item, this.lastSubagentChildrenByParentId, 0);
+      }
+      const foldInfo = summarizeFoldItems(
+        matchedSeg.intermediateItems,
+        matchedSeg.turnSummaries,
+        summarizeTurn,
+        { isActive: matchedTurn.isActiveTurn }
+      );
+      const bodyHtml = this.renderFoldBodyHtml(matchedSeg, foldInfo);
+      foldEl.insertAdjacentHTML("beforeend", bodyHtml);
+      this.renderMermaidBlocks(foldEl);
+    } else {
+      for (const item of matchedSeg.intermediateItems) {
+        this.collectNestedHiddenIds(item, this.lastSubagentChildrenByParentId, 0);
+      }
+    }
+    this.turnRail.render(this.lastTurns);
+  }
+
+  bindEvents() {
     this.timelineEl.addEventListener("scroll", () => {
-      if (performance.now() < this.programmaticScrollUntil) {
+      if (this.turnRail.isProgrammaticScrolling()) {
         return;
       }
       this.pinnedToBottom = this.checkNearBottom();
-      this.scheduleScrollSpy();
-    });
-
-    this.timelineEl.addEventListener("click", (event) => {
-      const mermaidToggle = event.target.closest('[data-action="toggle-mermaid-source"]');
-      if (mermaidToggle) {
-        const block = mermaidToggle.closest(".md-mermaid-block");
-        if (block) {
-          const canvas = block.querySelector('[data-role="mermaid-canvas"]');
-          const sourceEl = block.querySelector('[data-role="mermaid-source"]');
-          if (canvas && sourceEl) {
-            const showingSource = !sourceEl.classList.contains("hidden");
-            sourceEl.classList.toggle("hidden", showingSource);
-            canvas.classList.toggle("hidden", !showingSource);
-            mermaidToggle.textContent = showingSource ? "Source" : "Diagram";
-          }
-        }
-        return;
-      }
-
-      const copyBtn = event.target.closest('[data-action="copy-code"]');
-      if (copyBtn) {
-        const block = copyBtn.closest(".md-code-block, .md-mermaid-block");
-        const codeEl = block ? block.querySelector("code") : null;
-        const textToCopy =
-          block && block.dataset.mermaidSource !== undefined
-            ? block.dataset.mermaidSource
-            : codeEl
-              ? codeEl.textContent || ""
-              : null;
-        if (textToCopy !== null) {
-          copyTextToClipboard(textToCopy).then(() => {
-            copyBtn.textContent = "Copied";
-            window.setTimeout(() => {
-              copyBtn.textContent = "Copy";
-            }, 1400);
-          });
-        }
-        return;
-      }
-
-      const rewindBtn = event.target.closest('[data-action="rewind-message"]');
-      if (rewindBtn) {
-        const msgId = rewindBtn.dataset.messageId;
-        if (msgId && !rewindBtn.disabled) {
-          if (this.armedRewindId === msgId) {
-            this.clearArmedRewind();
-            this.rewindToMessage(msgId);
-          } else {
-            this.armRewind(msgId);
-          }
-        }
-        return;
-      }
-
-      const forkBtn = event.target.closest('[data-action="fork-turn"]');
-      if (forkBtn) {
-        const turnMsgId = forkBtn.dataset.turnMessageId;
-        if (turnMsgId && !forkBtn.disabled) {
-          this.forkFromTurn(turnMsgId);
-        }
-        return;
-      }
-
-      const fileBtn = event.target.closest('[data-action="open-file"]');
-      if (fileBtn) {
-        event.stopPropagation();
-        if (this.armedRewindId) {
-          this.clearArmedRewind({ rerender: true });
-        }
-        const filePath = fileBtn.dataset.path;
-        const lineStart = fileBtn.dataset.lineStart ? Number(fileBtn.dataset.lineStart) : null;
-        const lineEnd = fileBtn.dataset.lineEnd ? Number(fileBtn.dataset.lineEnd) : lineStart;
-        if (filePath && this.callbacks.onOpenFile) {
-          this.callbacks.onOpenFile(this.session.worktree_id, filePath, { lineStart, lineEnd });
-        }
-        return;
-      }
-
-      const turnStepsToggle = event.target.closest('[data-action="toggle-turn-steps"]');
-      if (turnStepsToggle) {
-        const foldId = turnStepsToggle.dataset.foldId;
-        if (foldId) {
-          const wasOpen = turnStepsToggle.getAttribute("aria-expanded") === "true";
-          this.turnFoldOverrides.set(foldId, !wasOpen);
-          this.renderTimeline({ preserveScroll: true });
-        }
-        return;
-      }
-
-      const toggleBtn = event.target.closest('[data-action="toggle-collapse"]');
-      if (toggleBtn) {
-        const id = toggleBtn.dataset.collapseId;
-        if (id) {
-          if (this.expandedIds.has(id)) {
-            this.expandedIds.delete(id);
-          } else {
-            this.expandedIds.add(id);
-          }
-          this.renderTimeline({ preserveScroll: true });
-        }
-        return;
-      }
-
-      const approvalBtn = event.target.closest('[data-action="resolve-approval"]');
-      if (approvalBtn) {
-        const reqId = approvalBtn.dataset.requestId;
-        const decision = approvalBtn.dataset.decision;
-        if (reqId && decision) {
-          this.resolveApproval(reqId, decision);
-        }
-      }
+      this.turnRail.scheduleScrollSpy();
     });
 
     const syncComposerTriggers = () => {
@@ -1568,17 +1651,183 @@ export class ChatPane {
       });
     }
 
+    this.hostEl.addEventListener("change", (event) => {
+      const optionInput = event.target.closest('input[data-action="question-option"]');
+      if (optionInput) {
+        this.handleQuestionOptionChange(optionInput);
+      }
+    });
+
+    this.hostEl.addEventListener("input", (event) => {
+      const otherInput = event.target.closest('[data-action="question-other-input"]');
+      if (otherInput) {
+        this.handleQuestionOtherInput(otherInput);
+        return;
+      }
+      const feedbackInput = event.target.closest('[data-role="deny-feedback"]');
+      if (feedbackInput && feedbackInput.dataset.requestId) {
+        this.approvalFeedbackDrafts.set(feedbackInput.dataset.requestId, feedbackInput.value);
+      }
+    });
+
     this.hostEl.addEventListener("click", async (event) => {
       const shouldDisarmRewind = Boolean(
         this.armedRewindId && !event.target.closest('[data-action="rewind-message"]')
       );
+      if (this.modelMenuOpen && !event.target.closest(".chat-model-picker")) {
+        this.closeModelMenu();
+      }
+      if (this.slashState.open && !event.target.closest(".chat-composer-dock")) {
+        this.closeSlashMenu();
+      }
+      if (this.mentionState.open && !event.target.closest(".chat-composer-dock")) {
+        this.closeMentionMenu();
+      }
+      let rewindDisarmed = false;
       try {
+        const mermaidToggle = event.target.closest('[data-action="toggle-mermaid-source"]');
+        if (mermaidToggle) {
+          const block = mermaidToggle.closest(".md-mermaid-block");
+          if (block) {
+            const canvas = block.querySelector('[data-role="mermaid-canvas"]');
+            const sourceEl = block.querySelector('[data-role="mermaid-source"]');
+            if (canvas && sourceEl) {
+              const showingSource = !sourceEl.classList.contains("hidden");
+              sourceEl.classList.toggle("hidden", showingSource);
+              canvas.classList.toggle("hidden", !showingSource);
+              mermaidToggle.textContent = showingSource ? "Source" : "Diagram";
+            }
+          }
+          return;
+        }
+
+        const copyBtn = event.target.closest('[data-action="copy-code"]');
+        if (copyBtn) {
+          const block = copyBtn.closest(".md-code-block, .md-mermaid-block");
+          const codeEl = block ? block.querySelector("code") : null;
+          const textToCopy =
+            block && block.dataset.mermaidSource !== undefined
+              ? block.dataset.mermaidSource
+              : codeEl
+                ? codeEl.textContent || ""
+                : null;
+          if (textToCopy !== null) {
+            copyTextToClipboard(textToCopy).then(() => {
+              copyBtn.textContent = "Copied";
+              window.setTimeout(() => {
+                copyBtn.textContent = "Copy";
+              }, 1400);
+            });
+          }
+          return;
+        }
+
+        const rewindBtn = event.target.closest('[data-action="rewind-message"]');
+        if (rewindBtn) {
+          const msgId = rewindBtn.dataset.messageId;
+          if (msgId && !rewindBtn.disabled) {
+            if (this.armedRewindId === msgId) {
+              this.clearArmedRewind();
+              this.rewindToMessage(msgId);
+            } else {
+              this.armRewind(msgId);
+            }
+          }
+          return;
+        }
+
+        const forkBtn = event.target.closest('[data-action="fork-turn"]');
+        if (forkBtn) {
+          const turnMsgId = forkBtn.dataset.turnMessageId;
+          if (turnMsgId && !forkBtn.disabled) {
+            this.forkFromTurn(turnMsgId);
+          }
+          return;
+        }
+
+        const fileBtn = event.target.closest('[data-action="open-file"]');
+        if (fileBtn) {
+          event.stopPropagation();
+          const filePath = fileBtn.dataset.path;
+          const lineStart = fileBtn.dataset.lineStart ? Number(fileBtn.dataset.lineStart) : null;
+          const lineEnd = fileBtn.dataset.lineEnd ? Number(fileBtn.dataset.lineEnd) : lineStart;
+          if (filePath && this.callbacks.onOpenFile) {
+            this.callbacks.onOpenFile(this.session.worktree_id, filePath, { lineStart, lineEnd });
+          }
+          return;
+        }
+
+        const turnStepsToggle = event.target.closest('[data-action="toggle-turn-steps"]');
+        if (turnStepsToggle) {
+          const foldId = turnStepsToggle.dataset.foldId;
+          if (foldId) {
+            this.toggleTurnStepsLocal(foldId, turnStepsToggle);
+          }
+          return;
+        }
+
+        const toggleBtn = event.target.closest('[data-action="toggle-collapse"]');
+        if (toggleBtn) {
+          const id = toggleBtn.dataset.collapseId;
+          if (id) {
+            this.toggleCardCollapseLocal(id, toggleBtn);
+          }
+          return;
+        }
+
+        const todoToggle = event.target.closest('[data-action="toggle-todo-dock"]');
+        if (todoToggle) {
+          this.todoDockExpanded = !this.todoDockExpanded;
+          this.renderTodoDock();
+          return;
+        }
+
+        const submitQuestionBtn = event.target.closest('[data-action="submit-question"]');
+        if (submitQuestionBtn) {
+          const reqId = submitQuestionBtn.dataset.requestId;
+          if (reqId && !submitQuestionBtn.disabled) {
+            await this.submitQuestionApproval(reqId);
+          }
+          return;
+        }
+
+        const denyApprovalBtn = event.target.closest('[data-action="deny-approval"]');
+        if (denyApprovalBtn) {
+          const reqId = denyApprovalBtn.dataset.requestId;
+          if (reqId && !denyApprovalBtn.disabled) {
+            await this.resolveApproval(reqId, "deny", { message: "Cancelled by user" });
+          }
+          return;
+        }
+
+        const approvalBtn = event.target.closest('[data-action="resolve-approval"]');
+        if (approvalBtn) {
+          const reqId = approvalBtn.dataset.requestId;
+          const decision = approvalBtn.dataset.decision;
+          if (reqId && decision && !approvalBtn.disabled) {
+            let feedback = "";
+            if (decision === "deny") {
+              const card = approvalBtn.closest(".chat-approval-card");
+              const feedbackEl = card ? card.querySelector('[data-role="deny-feedback"]') : null;
+              feedback = feedbackEl
+                ? feedbackEl.value.trim()
+                : String(this.approvalFeedbackDrafts.get(reqId) || "").trim();
+            }
+            await this.resolveApproval(reqId, decision, { message: feedback });
+          }
+          return;
+        }
+
         const jumpTurnBtn = event.target.closest('[data-action="jump-turn"]');
         if (jumpTurnBtn) {
           event.stopPropagation();
+          if (shouldDisarmRewind && this.armedRewindId) {
+            this.clearArmedRewind({ rerender: true });
+            rewindDisarmed = true;
+          }
           const turnId = jumpTurnBtn.dataset.turnId;
           if (turnId) {
-            this.jumpToTurn(turnId);
+            this.turnRail.jumpToTurn(turnId);
             if (typeof jumpTurnBtn.blur === "function") {
               jumpTurnBtn.blur();
             }
@@ -1713,16 +1962,6 @@ export class ChatPane {
           return;
         }
 
-        if (this.modelMenuOpen && !event.target.closest(".chat-model-picker")) {
-          this.closeModelMenu();
-        }
-        if (this.slashState.open && !event.target.closest(".chat-composer-dock")) {
-          this.closeSlashMenu();
-        }
-        if (this.mentionState.open && !event.target.closest(".chat-composer-dock")) {
-          this.closeMentionMenu();
-        }
-
         const steerBtn = event.target.closest('[data-action="steer"]');
         if (steerBtn) {
           if (steerBtn.disabled) {
@@ -1744,7 +1983,7 @@ export class ChatPane {
           await this.submitFromComposer("send");
         }
       } finally {
-        if (shouldDisarmRewind && this.armedRewindId) {
+        if (shouldDisarmRewind && !rewindDisarmed && this.armedRewindId) {
           this.clearArmedRewind({ rerender: true });
         }
       }
@@ -2240,12 +2479,42 @@ export class ChatPane {
       }
       this.messages = Array.isArray(event.messages) ? event.messages.map((m) => ({ ...m })) : [];
       this.pendingApprovals.clear();
+      const activeReqIds = new Set();
       for (const ap of event.pending_approvals || []) {
         if (ap && ap.request_id && ap.status !== "resolved") {
           this.pendingApprovals.set(ap.request_id, ap);
+          activeReqIds.add(ap.request_id);
         }
       }
+      for (const reqId of Array.from(this.questionDrafts.keys())) {
+        if (!activeReqIds.has(reqId)) {
+          this.questionDrafts.delete(reqId);
+        }
+      }
+      for (const reqId of Array.from(this.approvalFeedbackDrafts.keys())) {
+        if (!activeReqIds.has(reqId)) {
+          this.approvalFeedbackDrafts.delete(reqId);
+        }
+      }
+      this.contextUsage = normalizeContextUsage(event.context_usage);
+      this.todos = Array.isArray(event.todos) ? event.todos : [];
+      this.todosExplanation = typeof event.todos_explanation === "string" ? event.todos_explanation : "";
+      this.renderContextUsage();
+      this.renderTodoDock();
       this.renderTimeline();
+      return;
+    }
+
+    if (event.type === "context_usage") {
+      this.contextUsage = normalizeContextUsage(event.context_usage || event);
+      this.renderContextUsage();
+      return;
+    }
+
+    if (event.type === "todos_updated") {
+      this.todos = Array.isArray(event.todos) ? event.todos : [];
+      this.todosExplanation = typeof event.explanation === "string" ? event.explanation : "";
+      this.renderTodoDock();
       return;
     }
 
@@ -2271,7 +2540,19 @@ export class ChatPane {
         target.content = `${target.content || ""}${event.delta || ""}`;
       } else {
         target.metadata = { ...(target.metadata || {}) };
-        target.metadata[field] = `${target.metadata[field] || ""}${event.delta || ""}`;
+        let nextVal = `${target.metadata[field] || ""}${event.delta || ""}`;
+        if (field === "output" && nextVal.length > 131072) {
+          nextVal = nextVal.slice(-131072);
+          target.metadata.output_truncated = true;
+        }
+        target.metadata[field] = nextVal;
+      }
+      if (field === "output") {
+        this.patchToolOutputInPlace(target);
+        if (this.pinnedToBottom) {
+          this.scrollToBottom();
+        }
+        return;
       }
       if (!this.patchMessageInPlace(target)) {
         this.renderTimeline();
@@ -2302,6 +2583,8 @@ export class ChatPane {
     if (event.type === "approval_resolved" && event.request_id) {
       this.pendingApprovals.delete(event.request_id);
       this.submittingApprovals.delete(event.request_id);
+      this.questionDrafts.delete(event.request_id);
+      this.approvalFeedbackDrafts.delete(event.request_id);
       this.renderTimeline();
       return;
     }
@@ -2334,6 +2617,33 @@ export class ChatPane {
     }
   }
 
+  patchToolOutputInPlace(msg) {
+    if (!this.timelineEl || this.hiddenMessageIds.has(msg.id)) {
+      return;
+    }
+    const cardEl = this.timelineEl.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+    if (!cardEl || !cardEl.classList.contains("open")) {
+      return;
+    }
+    const outputText = String((msg.metadata && msg.metadata.output) || "");
+    let outputEl = cardEl.querySelector('[data-role="tool-output"]');
+    if (!outputEl) {
+      const detailEl = cardEl.querySelector(":scope > .chat-tool-detail");
+      if (!detailEl) {
+        return;
+      }
+      const section = document.createElement("div");
+      section.className = "chat-tool-section";
+      section.dataset.role = "tool-output-section";
+      section.innerHTML = `<div class="chat-tool-section-label">Output</div><pre class="chat-tool-pre" data-role="tool-output"></pre>`;
+      detailEl.appendChild(section);
+      outputEl = section.querySelector('[data-role="tool-output"]');
+    }
+    if (outputEl) {
+      outputEl.textContent = outputText;
+    }
+  }
+
   patchMessageInPlace(msg) {
     if (!this.timelineEl) {
       return false;
@@ -2357,61 +2667,20 @@ export class ChatPane {
     if (msg.kind === "thinking") {
       const body = el.querySelector('[data-role="thinking-body"]');
       if (body) {
-        body.textContent = msg.content || "";
+        body.innerHTML = renderMarkdown(msg.content || "");
+        this.renderMermaidBlocks(body);
+        return true;
+      }
+    }
+    if (msg.kind === "plan") {
+      const body = el.querySelector('[data-role="plan-body"]');
+      if (body) {
+        body.innerHTML = renderMarkdown(msg.content || "");
+        this.renderMermaidBlocks(body);
         return true;
       }
     }
     return false;
-  }
-
-  renderApprovalCard(ap) {
-    const reqId = ap.request_id;
-    const busy = this.submittingApprovals.has(reqId);
-    const disabledAttr = busy ? " disabled" : "";
-    const detailPreview = safeJsonPretty(ap.input);
-    return `
-      <div class="chat-approval-card" data-testid="approval-card-${escapeHtml(reqId)}">
-        <div class="chat-approval-top">
-          <div class="chat-approval-title-row">
-            <span class="status-dot status-needs_input"></span>
-            <span class="chat-approval-badge">Needs You</span>
-            <strong class="chat-approval-title">${escapeHtml(ap.title || ap.tool_name || "Approval Required")}</strong>
-          </div>
-          ${ap.tool_name ? `<span class="chat-approval-tool">${escapeHtml(ap.tool_name)}</span>` : ""}
-        </div>
-        ${ap.summary ? `<div class="chat-approval-summary">${escapeHtml(ap.summary)}</div>` : ""}
-        ${detailPreview ? `<pre class="chat-approval-preview">${escapeHtml(detailPreview)}</pre>` : ""}
-        <div class="chat-approval-actions">
-          <button
-            type="button"
-            class="btn btn-primary btn-xs"
-            data-action="resolve-approval"
-            data-request-id="${escapeHtml(reqId)}"
-            data-decision="allow"
-            data-testid="approval-allow-btn"
-            ${disabledAttr}
-          >Allow</button>
-          <button
-            type="button"
-            class="btn btn-secondary btn-xs"
-            data-action="resolve-approval"
-            data-request-id="${escapeHtml(reqId)}"
-            data-decision="allow_session"
-            data-testid="approval-allow-session-btn"
-            ${disabledAttr}
-          >Allow for session</button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs chat-deny-btn"
-            data-action="resolve-approval"
-            data-request-id="${escapeHtml(reqId)}"
-            data-decision="deny"
-            data-testid="approval-deny-btn"
-            ${disabledAttr}
-          >Deny</button>
-        </div>
-      </div>
-    `;
   }
 
   isFoldOpen(foldId, isActiveTurn) {
@@ -2428,288 +2697,6 @@ export class ChatPane {
       }
     }
     this.renderTimeline({ preserveScroll: true });
-  }
-
-  setActiveTurnHighlight(turnId) {
-    this.activeTurnId = turnId || "";
-    if (!this.turnRailEl) {
-      return;
-    }
-    const ticks = this.turnRailEl.querySelectorAll(".chat-turn-tick");
-    for (const tick of ticks) {
-      const isActive = tick.dataset.turnId === this.activeTurnId;
-      tick.classList.toggle("active", isActive);
-      tick.setAttribute("aria-current", isActive ? "true" : "false");
-    }
-    const items = this.turnRailEl.querySelectorAll(".chat-turn-anchor-item");
-    for (const item of items) {
-      const isActive = item.dataset.turnId === this.activeTurnId;
-      item.classList.toggle("active", isActive);
-      item.setAttribute("aria-current", isActive ? "true" : "false");
-    }
-  }
-
-  scheduleScrollSpy() {
-    if (this.disposed || this.scrollSpyRaf !== null) {
-      return;
-    }
-    this.scrollSpyRaf = window.requestAnimationFrame(() => {
-      this.scrollSpyRaf = null;
-      this.syncActiveTurnFromScroll();
-    });
-  }
-
-  syncActiveTurnFromScroll() {
-    if (this.disposed || !this.timelineEl || this.lastTurns.length === 0) {
-      return;
-    }
-    if (performance.now() < this.programmaticScrollUntil) {
-      return;
-    }
-    const turnEls = this.timelineEl.querySelectorAll(".chat-turn[data-turn-id]");
-    if (turnEls.length === 0) {
-      return;
-    }
-    const distanceFromBottom =
-      this.timelineEl.scrollHeight - this.timelineEl.scrollTop - this.timelineEl.clientHeight;
-    let activeId = turnEls[0].dataset.turnId || "";
-    if (distanceFromBottom <= 16 && this.timelineEl.scrollTop > 0) {
-      activeId = turnEls[turnEls.length - 1].dataset.turnId || activeId;
-    } else {
-      const timelineTop = this.timelineEl.getBoundingClientRect().top;
-      for (const el of turnEls) {
-        const topDelta = el.getBoundingClientRect().top - timelineTop;
-        if (topDelta <= 56) {
-          activeId = el.dataset.turnId || activeId;
-        } else {
-          break;
-        }
-      }
-    }
-    if (activeId !== this.activeTurnId) {
-      this.setActiveTurnHighlight(activeId);
-    }
-  }
-
-  jumpToTurn(turnId) {
-    if (!this.timelineEl || !turnId) {
-      return;
-    }
-    const targetEl = this.timelineEl.querySelector(`.chat-turn[data-turn-id="${CSS.escape(turnId)}"]`);
-    if (!targetEl) {
-      return;
-    }
-    const timelineRect = this.timelineEl.getBoundingClientRect();
-    const targetRect = targetEl.getBoundingClientRect();
-    const maxScroll = Math.max(0, this.timelineEl.scrollHeight - this.timelineEl.clientHeight);
-    const targetTop = Math.min(
-      maxScroll,
-      Math.max(0, this.timelineEl.scrollTop + (targetRect.top - timelineRect.top) - 12)
-    );
-    this.pinnedToBottom = maxScroll - targetTop < 24;
-    this.programmaticScrollUntil = performance.now() + 700;
-    this.timelineEl.scrollTo({ top: targetTop, behavior: "smooth" });
-    this.setActiveTurnHighlight(turnId);
-
-    for (const prev of this.timelineEl.querySelectorAll(".chat-turn.is-turn-highlight")) {
-      prev.classList.remove("is-turn-highlight");
-    }
-    targetEl.classList.add("is-turn-highlight");
-    if (this.highlightTimer) {
-      window.clearTimeout(this.highlightTimer);
-    }
-    this.highlightTimer = window.setTimeout(() => {
-      this.highlightTimer = null;
-      targetEl.classList.remove("is-turn-highlight");
-    }, 950);
-  }
-
-  renderTurnRail(turns) {
-    if (!this.turnRailEl || !this.turnTicksEl || !this.turnPopoverEl) {
-      return;
-    }
-    if (!Array.isArray(turns) || turns.length === 0) {
-      this.turnRailEl.classList.add("hidden");
-      this.turnTicksEl.innerHTML = "";
-      this.turnPopoverEl.innerHTML = "";
-      this.activeTurnId = "";
-      this.lastRailSignature = "";
-      return;
-    }
-
-    this.turnRailEl.classList.remove("hidden");
-    const validIds = new Set(turns.map((t) => t.id));
-    if (!this.activeTurnId || !validIds.has(this.activeTurnId)) {
-      this.activeTurnId = turns[turns.length - 1].id;
-    }
-
-    let totalFoldable = 0;
-    let expandedFoldable = 0;
-    for (const turn of turns) {
-      for (const fid of turn.foldableIds) {
-        totalFoldable += 1;
-        if (this.isFoldOpen(fid, turn.isActiveTurn)) {
-          expandedFoldable += 1;
-        }
-      }
-    }
-
-    const railSignature = [
-      totalFoldable > 0 ? (expandedFoldable > 0 ? "c" : "e") : "n",
-      ...turns.map(
-        (t) => `${t.id}\x1f${t.index}\x1f${t.anchorLabel}\x1f${t.isActiveTurn ? 1 : 0}\x1f${t.totalIntermediateSteps}`
-      ),
-    ].join("\x1e");
-
-    if (railSignature === this.lastRailSignature) {
-      this.setActiveTurnHighlight(this.activeTurnId);
-      return;
-    }
-    this.lastRailSignature = railSignature;
-
-    const prevListEl = this.turnPopoverEl.querySelector(".chat-turn-popover-list");
-    const prevListScrollTop = prevListEl ? prevListEl.scrollTop : 0;
-    const prevTicksScrollTop = this.turnTicksEl.scrollTop;
-    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-    const restoreToggleAllFocus = Boolean(
-      activeEl &&
-        this.turnPopoverEl.contains(activeEl) &&
-        activeEl.matches('[data-action="toggle-all-turn-steps"]')
-    );
-
-    const toggleAllBtnHtml =
-      totalFoldable > 0
-        ? `<button
-            type="button"
-            class="chat-turn-popover-action"
-            data-action="toggle-all-turn-steps"
-            data-expand="${expandedFoldable > 0 ? "0" : "1"}"
-            data-testid="chat-turn-toggle-all-btn"
-          >${expandedFoldable > 0 ? "Collapse all" : "Expand all"}</button>`
-        : "";
-
-    this.turnTicksEl.innerHTML = turns
-      .map((turn) => {
-        const isActive = turn.id === this.activeTurnId;
-        const statusCls = turn.isActiveTurn ? " is-running" : "";
-        const title = `#${turn.index} ${turn.anchorLabel}`;
-        return `
-          <button
-            type="button"
-            class="chat-turn-tick${isActive ? " active" : ""}${statusCls}"
-            data-action="jump-turn"
-            data-turn-id="${escapeHtml(turn.id)}"
-            data-turn-index="${turn.index}"
-            data-testid="chat-turn-tick"
-            title="${escapeHtml(title)}"
-            aria-label="${escapeHtml(title)}"
-            aria-current="${isActive ? "true" : "false"}"
-          ><span class="chat-turn-tick-bar"></span></button>
-        `;
-      })
-      .join("");
-
-    const listHtml = turns
-      .map((turn) => {
-        const isActive = turn.id === this.activeTurnId;
-        const metaText = turn.isActiveTurn
-          ? "Running"
-          : turn.totalIntermediateSteps > 0
-            ? `${turn.totalIntermediateSteps} ${turn.totalIntermediateSteps === 1 ? "step" : "steps"}`
-            : "";
-        return `
-          <button
-            type="button"
-            class="chat-turn-anchor-item${isActive ? " active" : ""}${turn.isActiveTurn ? " is-running" : ""}"
-            data-action="jump-turn"
-            data-turn-id="${escapeHtml(turn.id)}"
-            data-turn-index="${turn.index}"
-            data-testid="chat-turn-anchor-item"
-            aria-current="${isActive ? "true" : "false"}"
-          >
-            <span class="chat-turn-anchor-num mono">${turn.index}</span>
-            <span class="chat-turn-anchor-label">${escapeHtml(turn.anchorLabel)}</span>
-            ${metaText ? `<span class="chat-turn-anchor-meta">${escapeHtml(metaText)}</span>` : ""}
-          </button>
-        `;
-      })
-      .join("");
-
-    this.turnPopoverEl.innerHTML = `
-      <div class="chat-turn-popover-header">
-        <span class="chat-turn-popover-title">Turns (${turns.length})</span>
-        ${toggleAllBtnHtml}
-      </div>
-      <div class="chat-turn-popover-list">${listHtml}</div>
-    `;
-
-    this.turnTicksEl.scrollTop = prevTicksScrollTop;
-    const nextListEl = this.turnPopoverEl.querySelector(".chat-turn-popover-list");
-    if (nextListEl && prevListScrollTop > 0) {
-      nextListEl.scrollTop = prevListScrollTop;
-    }
-    if (restoreToggleAllFocus) {
-      const nextBtn = this.turnPopoverEl.querySelector('[data-action="toggle-all-turn-steps"]');
-      if (nextBtn) {
-        nextBtn.focus();
-      }
-    }
-  }
-
-  renderUserMessageHtml(msg) {
-    const meta = msg.metadata || {};
-    const isSteered = Boolean(meta.steered || meta.is_steered || meta.steer);
-    const rewindDisabled = this.isBusy();
-    const isArmed = !rewindDisabled && this.armedRewindId === msg.id;
-    const rewindTitle = this.isTurnActive()
-      ? "Stop the current turn before rewinding"
-      : this.rewinding
-        ? "Rewinding conversation..."
-        : this.forking
-          ? "Forking conversation..."
-          : isArmed
-            ? "Click again to confirm rewind (deletes this and later turns; files on disk stay untouched)"
-            : "Rewind conversation to this message";
-    const actionsHtml = isSteered
-      ? ""
-      : `<div class="chat-user-actions${isArmed ? " is-armed" : ""}">
-          <button
-            type="button"
-            class="chat-rewind-btn${isArmed ? " is-armed" : ""}"
-            data-action="rewind-message"
-            data-message-id="${escapeHtml(msg.id)}"
-            data-armed="${isArmed ? "1" : "0"}"
-            data-testid="chat-rewind-btn"
-            title="${escapeHtml(rewindTitle)}"
-            ${rewindDisabled ? "disabled" : ""}
-          >${isArmed ? "Confirm?" : "↺ Rewind"}</button>
-        </div>`;
-    const attachments = Array.isArray(meta.attachments) ? meta.attachments : [];
-    const attachmentsHtml =
-      attachments.length > 0
-        ? `<div class="chat-msg-attachments" data-testid="chat-msg-attachments">${attachments
-            .map((att) => {
-              const url = escapeHtml(att.url || "");
-              const filename = escapeHtml(att.filename || "image");
-              return `<button type="button" class="chat-msg-thumb-btn" data-action="preview-image" data-src="${url}" data-filename="${filename}" title="${filename}"><img src="${url}" alt="${filename}" class="chat-msg-thumb" data-action="preview-image" data-src="${url}" data-filename="${filename}" loading="lazy"></button>`;
-            })
-            .join("")}</div>`
-        : "";
-    const hasTextContent = Boolean(String(msg.content || "").trim());
-    const textHtml =
-      hasTextContent || attachments.length === 0
-        ? `<div class="chat-user-content">${renderUserPrompt(msg.content || "")}</div>`
-        : "";
-    return `
-      <div class="chat-msg chat-msg-user${isSteered ? " is-steered" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-user">
-        ${actionsHtml}
-        <div class="chat-user-bubble">
-          ${isSteered ? `<span class="chat-steered-tag" data-testid="chat-steered-tag">Steered</span>` : ""}
-          ${attachmentsHtml}
-          ${textHtml}
-        </div>
-      </div>
-    `;
   }
 
   collectNestedHiddenIds(msg, subagentChildrenByParentId, depth = 0) {
@@ -2734,312 +2721,45 @@ export class ChatPane {
     }
   }
 
-  renderSubagentCardHtml(msg, resultByToolUseId, subagentChildrenByParentId, { depth = 0 } = {}) {
+  unmarkNestedHiddenIds(msg, subagentChildrenByParentId, depth = 0) {
+    if (!msg) {
+      return;
+    }
+    this.hiddenMessageIds.delete(msg.id);
+    if (!subagentChildrenByParentId || depth >= 4) {
+      return;
+    }
     const meta = msg.metadata || {};
-    const input = meta.input && typeof meta.input === "object" ? meta.input : {};
     const key = meta.tool_use_id || meta.item_id;
-    const keyStr = key ? String(key) : "";
-    const pairedResult = keyStr ? resultByToolUseId.get(keyStr) : null;
-    const children =
-      keyStr && subagentChildrenByParentId && depth < 4
-        ? subagentChildrenByParentId.get(keyStr) || []
-        : [];
-    const isOpen = this.expandedIds.has(msg.id);
-    if (!isOpen) {
-      for (const child of children) {
-        this.collectNestedHiddenIds(child, subagentChildrenByParentId, depth + 1);
-      }
+    if (!key) {
+      return;
     }
-
-    const roleLabel = String(
-      meta.subagent_role ||
-        input.subagent_type ||
-        input.role ||
-        input.name ||
-        meta.subagent_action ||
-        "Subagent"
-    ).trim();
-    const rawTitle = String(
-      meta.subagent_title || input.description || input.title || msg.content || "Subagent task"
-    ).trim();
-    const cleanTitle =
-      roleLabel && rawTitle.toLowerCase().startsWith(`${roleLabel.toLowerCase()}:`)
-        ? rawTitle.slice(roleLabel.length + 1).trim() || rawTitle
-        : rawTitle;
-    const modelLabel = compactModelLabel(meta.subagent_model || input.model || "");
-    const promptText = String(meta.subagent_prompt || input.prompt || "").trim();
-    const resultText = pairedResult
-      ? String(pairedResult.content || "").trim()
-      : String(meta.output || "").trim();
-    const states = Array.isArray(meta.subagent_states) ? meta.subagent_states : [];
-    const activity = String(meta.subagent_activity || "").trim();
-    const isErrorResult = Boolean(
-      (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
-        meta.is_error ||
-        msg.status === "error"
-    );
-    const isRunning = msg.status === "running";
-
-    const stepCount = children.length;
-    const statusParts = [];
-    if (isRunning) {
-      statusParts.push(activity ? activity : "Running");
-    } else if (isErrorResult) {
-      statusParts.push("Failed");
-    } else {
-      statusParts.push("Done");
+    const children = subagentChildrenByParentId.get(String(key));
+    if (!Array.isArray(children)) {
+      return;
     }
-    if (stepCount > 0) {
-      statusParts.push(`${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
-    } else if (states.length > 0) {
-      statusParts.push(`${states.length} ${states.length === 1 ? "agent" : "agents"}`);
+    for (const child of children) {
+      this.unmarkNestedHiddenIds(child, subagentChildrenByParentId, depth + 1);
     }
-    const statusText = statusParts.join(" · ");
-    const hasBody = Boolean(promptText || states.length > 0 || children.length > 0 || resultText);
-
-    let bodyHtml = "";
-    if (isOpen && hasBody) {
-      const sections = [];
-      if (promptText) {
-        sections.push(`
-          <div class="chat-subagent-section">
-            <div class="chat-tool-section-label">Task</div>
-            <div class="chat-subagent-prompt">${escapeHtml(promptText)}</div>
-          </div>
-        `);
-      }
-      if (states.length > 0) {
-        const stateRows = states
-          .map((st) => {
-            const stStatus = String(st.status || "done");
-            const stMsg = String(st.message || st.thread_id || "").trim();
-            return `
-              <div class="chat-subagent-state-row">
-                <span class="chat-subagent-state-pill status-${escapeHtml(stStatus.toLowerCase())}">${escapeHtml(stStatus)}</span>
-                <span class="chat-subagent-state-msg">${escapeHtml(stMsg)}</span>
-              </div>
-            `;
-          })
-          .join("");
-        sections.push(`
-          <div class="chat-subagent-section">
-            <div class="chat-tool-section-label">Agents</div>
-            <div class="chat-subagent-states">${stateRows}</div>
-          </div>
-        `);
-      }
-      if (children.length > 0) {
-        const childHtml = children
-          .map((child) =>
-            this.renderMessageItemHtml(child, resultByToolUseId, {
-              isIntermediate: true,
-              subagentChildrenByParentId,
-              depth: depth + 1,
-            })
-          )
-          .join("");
-        sections.push(`
-          <div class="chat-subagent-section">
-            <div class="chat-tool-section-label">Steps (${children.length})</div>
-            <div class="chat-subagent-steps" data-testid="chat-subagent-steps">${childHtml}</div>
-          </div>
-        `);
-      }
-      if (resultText) {
-        sections.push(`
-          <div class="chat-subagent-section">
-            <div class="chat-tool-section-label">Result</div>
-            <div class="md-prose chat-subagent-result" data-testid="chat-subagent-result">${renderMarkdown(resultText)}</div>
-          </div>
-        `);
-      }
-      bodyHtml = `<div class="chat-subagent-body" data-testid="chat-subagent-body">${sections.join("")}</div>`;
-    }
-
-    return `
-      <div
-        class="chat-subagent-card${isOpen ? " open" : ""}${isRunning ? " is-running" : ""}${isErrorResult ? " tool-error" : ""}"
-        data-msg-id="${escapeHtml(msg.id)}"
-        data-testid="chat-subagent-card"
-      >
-        <button
-          type="button"
-          class="chat-subagent-row"
-          data-action="toggle-collapse"
-          data-collapse-id="${escapeHtml(msg.id)}"
-          data-testid="chat-subagent-toggle"
-          aria-expanded="${isOpen ? "true" : "false"}"
-        >
-          <span class="chat-subagent-main">
-            ${SUBAGENT_ICON_SVG}
-            <span class="chat-subagent-badge">${escapeHtml(roleLabel)}</span>
-            <span class="chat-subagent-title" title="${escapeHtml(cleanTitle)}">${escapeHtml(cleanTitle)}</span>
-            ${modelLabel ? `<span class="chat-subagent-model">${escapeHtml(modelLabel)}</span>` : ""}
-          </span>
-          <span class="chat-subagent-right">
-            ${isRunning ? SPINNER_SVG : ""}
-            <span class="chat-subagent-status${isRunning ? " is-running" : ""}${isErrorResult ? " is-error" : ""}">${escapeHtml(statusText)}</span>
-            ${hasBody ? CHEVRON_SVG : ""}
-          </span>
-        </button>
-        ${bodyHtml}
-      </div>
-    `;
   }
 
-  renderMessageItemHtml(
-    msg,
-    resultByToolUseId,
-    { isIntermediate = false, subagentChildrenByParentId = null, depth = 0 } = {}
-  ) {
-    if (msg.role === "user" && msg.kind === "text") {
-      return this.renderUserMessageHtml(msg);
-    }
-
-    if (isSubagentToolMessage(msg) && depth < 4) {
-      return this.renderSubagentCardHtml(msg, resultByToolUseId, subagentChildrenByParentId, { depth });
-    }
-
-    if (msg.kind === "thinking") {
-      const isOpen = this.expandedIds.has(msg.id);
-      const heading = msg.status === "streaming" ? "Thinking..." : "Thought process";
-      return `
-        <div class="chat-activity-block${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
-          <button
-            type="button"
-            class="chat-activity-toggle"
-            data-action="toggle-collapse"
-            data-collapse-id="${escapeHtml(msg.id)}"
-          >
-            <span>${escapeHtml(heading)}</span>
-            ${CHEVRON_SVG}
-          </button>
-          <div class="chat-thinking-body${isOpen ? "" : " hidden"}" data-role="thinking-body">${escapeHtml(msg.content || "")}</div>
-        </div>
-      `;
-    }
-
-    if (msg.kind === "turn_summary") {
-      const isOpen = this.expandedIds.has(msg.id);
-      const { label, details } = summarizeTurn(msg);
-      const hasDetails = details.length > 0;
-      return `
-        <div class="chat-turn-summary${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
-          <button
-            type="button"
-            class="chat-activity-toggle"
-            data-action="toggle-collapse"
-            data-collapse-id="${escapeHtml(msg.id)}"
-          >
-            <span>${escapeHtml(label)}</span>
-            ${hasDetails ? CHEVRON_SVG : ""}
-          </button>
-          ${
-            hasDetails
-              ? `<div class="chat-summary-details${isOpen ? "" : " hidden"}">${details.map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>`
-              : ""
-          }
-        </div>
-      `;
-    }
-
-    if (msg.kind === "tool_use") {
-      const summary = summarizeToolCall(msg);
-      const meta = msg.metadata || {};
-      const key = meta.tool_use_id || meta.item_id;
-      const pairedResult = key ? resultByToolUseId.get(String(key)) : null;
-      const isOpen = this.expandedIds.has(msg.id);
-      const targetHtml = summary.isFileLink
-        ? `<button type="button" class="chat-tool-file-btn" data-action="open-file" data-path="${escapeHtml(summary.filePath)}">${escapeHtml(summary.target)}</button>`
-        : `<span class="chat-tool-target">${escapeHtml(summary.target)}</span>`;
-      const statsHtml =
-        summary.additions > 0 || summary.deletions > 0
-          ? `<span class="chat-tool-stats">${summary.additions > 0 ? `<span class="stat-add">+${summary.additions}</span>` : ""}${summary.deletions > 0 ? `<span class="stat-del">-${summary.deletions}</span>` : ""}</span>`
-          : "";
-      const inputText = safeJsonPretty(meta.input || (msg.content && msg.content !== summary.target ? msg.content : ""));
-      const resultText = pairedResult
-        ? String(pairedResult.content || "")
-        : String(meta.output || "");
-      const hasDetail = Boolean(inputText || resultText);
-      const isErrorResult = Boolean(
-        (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
-          meta.is_error ||
-          msg.status === "error"
-      );
-
-      return `
-        <div class="chat-tool-card${isOpen ? " open" : ""}${isErrorResult ? " tool-error" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-tool-card">
-          <div class="chat-tool-row" data-action="toggle-collapse" data-collapse-id="${escapeHtml(msg.id)}">
-            <div class="chat-tool-main">
-              ${summary.icon}
-              <span class="chat-tool-verb">${escapeHtml(summary.verb)}</span>
-              ${targetHtml}
-            </div>
-            <div class="chat-tool-right">
-              ${statsHtml}
-              ${hasDetail ? CHEVRON_SVG : ""}
-            </div>
-          </div>
-          ${
-            hasDetail
-              ? `<div class="chat-tool-detail${isOpen ? "" : " hidden"}">
-                  ${inputText ? `<div class="chat-tool-section"><div class="chat-tool-section-label">Input</div><pre class="chat-tool-pre">${escapeHtml(inputText)}</pre></div>` : ""}
-                  ${resultText ? `<div class="chat-tool-section"><div class="chat-tool-section-label">Output</div><pre class="chat-tool-pre">${escapeHtml(resultText)}</pre></div>` : ""}
-                </div>`
-              : ""
-          }
-        </div>
-      `;
-    }
-
-    if (msg.kind === "tool_result") {
-      const isOpen = this.expandedIds.has(msg.id);
-      const preview = String(msg.content || "").trim().split("\n")[0].slice(0, 80);
-      return `
-        <div class="chat-tool-card${isOpen ? " open" : ""}" data-msg-id="${escapeHtml(msg.id)}">
-          <div class="chat-tool-row" data-action="toggle-collapse" data-collapse-id="${escapeHtml(msg.id)}">
-            <div class="chat-tool-main">
-              ${BASH_ICON_SVG}
-              <span class="chat-tool-verb">Output</span>
-              <span class="chat-tool-target">${escapeHtml(preview || "(empty)")}</span>
-            </div>
-            <div class="chat-tool-right">${CHEVRON_SVG}</div>
-          </div>
-          <div class="chat-tool-detail${isOpen ? "" : " hidden"}">
-            <pre class="chat-tool-pre">${escapeHtml(msg.content || "")}</pre>
-          </div>
-        </div>
-      `;
-    }
-
-    if (msg.kind === "approval") {
-      const meta = msg.metadata || {};
-      const decision = meta.decision || msg.status || "";
-      return `
-        <div class="chat-approval-resolved" data-msg-id="${escapeHtml(msg.id)}">
-          <span class="chat-approval-resolved-label">${escapeHtml(meta.title || meta.tool_name || "Approval")}</span>
-          <span class="chat-approval-decision">${escapeHtml(decision || "resolved")}</span>
-        </div>
-      `;
-    }
-
-    if (msg.kind === "error") {
-      return `
-        <div class="chat-error-card" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-error-card">
-          ${escapeHtml(msg.content || "An error occurred.")}
-        </div>
-      `;
-    }
-
-    if (msg.role === "assistant" && msg.kind === "text") {
-      return `
-        <div class="chat-msg chat-msg-assistant${isIntermediate ? " is-intermediate" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-assistant">
-          <div class="md-prose" data-role="prose">${renderMarkdown(msg.content || "")}</div>
-        </div>
-      `;
-    }
-
-    return "";
+  renderFoldBodyHtml(seg, foldInfo) {
+    const cardState = this.createCardRenderState();
+    return `<div class="chat-turn-steps-body" data-testid="chat-turn-steps-body">
+      ${seg.intermediateItems
+        .map((item) =>
+          renderMessageItemHtml(item, this.lastResultByToolUseId, cardState, {
+            isIntermediate: true,
+            subagentChildrenByParentId: this.lastSubagentChildrenByParentId,
+          })
+        )
+        .join("")}
+      ${
+        foldInfo.details.length > 0
+          ? `<div class="chat-summary-details">${foldInfo.details.map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>`
+          : ""
+      }
+    </div>`;
   }
 
   renderTimeline({ preserveScroll = false } = {}) {
@@ -3053,10 +2773,12 @@ export class ChatPane {
     if (this.messages.length === 0 && approvalsList.length === 0) {
       this.hiddenMessageIds.clear();
       this.lastTurns = [];
+      this.lastResultByToolUseId = new Map();
+      this.lastSubagentChildrenByParentId = new Map();
       this.wasLastTurnActive = false;
       this.lastActiveTurnId = "";
       this.turnFoldOverrides.clear();
-      this.renderTurnRail([]);
+      this.turnRail.render([]);
       const agentName =
         this.session.agent_type === "claude"
           ? "Claude Code"
@@ -3081,10 +2803,7 @@ export class ChatPane {
 
     const { turns, resultByToolUseId, subagentChildrenByParentId } = groupMessagesIntoTurns(
       this.messages,
-      {
-        isActiveSession: this.isTurnActive(),
-        pendingApprovalIds: new Set(this.pendingApprovals.keys()),
-      }
+      { isActiveSession: this.isTurnActive() }
     );
 
     const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
@@ -3117,8 +2836,12 @@ export class ChatPane {
     }
 
     this.lastTurns = turns;
+    this.lastResultByToolUseId = resultByToolUseId;
+    this.lastSubagentChildrenByParentId = subagentChildrenByParentId;
     this.hiddenMessageIds.clear();
 
+    const userCtx = this.getUserCardContext();
+    const cardState = this.createCardRenderState();
     const parts = [];
 
     for (let turnIdx = 0; turnIdx < turns.length; turnIdx += 1) {
@@ -3126,12 +2849,12 @@ export class ChatPane {
       const isLastTurn = turnIdx === turns.length - 1;
       const turnParts = [];
       if (turn.userMessage) {
-        turnParts.push(this.renderUserMessageHtml(turn.userMessage));
+        turnParts.push(renderUserMessageHtml(turn.userMessage, userCtx));
       }
 
       for (const seg of turn.segments) {
         if (seg.steeredUser) {
-          turnParts.push(this.renderUserMessageHtml(seg.steeredUser));
+          turnParts.push(renderUserMessageHtml(seg.steeredUser, userCtx));
         }
 
         if (seg.intermediateItems.length > 0) {
@@ -3147,23 +2870,7 @@ export class ChatPane {
               this.collectNestedHiddenIds(item, subagentChildrenByParentId, 0);
             }
           }
-          const bodyHtml = isOpen
-            ? `<div class="chat-turn-steps-body" data-testid="chat-turn-steps-body">
-                ${seg.intermediateItems
-                  .map((item) =>
-                    this.renderMessageItemHtml(item, resultByToolUseId, {
-                      isIntermediate: true,
-                      subagentChildrenByParentId,
-                    })
-                  )
-                  .join("")}
-                ${
-                  foldInfo.details.length > 0
-                    ? `<div class="chat-summary-details">${foldInfo.details.map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>`
-                    : ""
-                }
-              </div>`
-            : "";
+          const bodyHtml = isOpen ? this.renderFoldBodyHtml(seg, foldInfo) : "";
 
           turnParts.push(`
             <div class="chat-turn-steps${isOpen ? " open" : ""}" data-fold-id="${escapeHtml(seg.foldId)}" data-testid="chat-turn-steps">
@@ -3185,14 +2892,17 @@ export class ChatPane {
 
         for (const finalMsg of seg.finalMessages) {
           turnParts.push(
-            this.renderMessageItemHtml(finalMsg, resultByToolUseId, { subagentChildrenByParentId })
+            renderMessageItemHtml(finalMsg, resultByToolUseId, cardState, { subagentChildrenByParentId })
           );
         }
+        for (const noticeMsg of seg.notices || []) {
+          turnParts.push(renderMessageItemHtml(noticeMsg, resultByToolUseId, cardState));
+        }
         for (const errMsg of seg.errors) {
-          turnParts.push(this.renderMessageItemHtml(errMsg, resultByToolUseId));
+          turnParts.push(renderMessageItemHtml(errMsg, resultByToolUseId, cardState));
         }
         for (const sumMsg of seg.standaloneSummaries) {
-          turnParts.push(this.renderMessageItemHtml(sumMsg, resultByToolUseId));
+          turnParts.push(renderMessageItemHtml(sumMsg, resultByToolUseId, cardState));
         }
       }
 
@@ -3233,7 +2943,13 @@ export class ChatPane {
     }
 
     for (const ap of approvalsList) {
-      parts.push(this.renderApprovalCard(ap));
+      parts.push(
+        renderPendingCardHtml(ap, {
+          busy: this.submittingApprovals.has(ap.request_id),
+          questionDraft: this.questionDrafts.get(ap.request_id) || null,
+          feedbackText: this.approvalFeedbackDrafts.get(ap.request_id) || "",
+        })
+      );
     }
 
     if (this.session.status === "running" && approvalsList.length === 0) {
@@ -3241,7 +2957,7 @@ export class ChatPane {
     }
 
     this.timelineEl.innerHTML = `<div class="chat-timeline-inner">${parts.join("")}</div>`;
-    this.renderTurnRail(turns);
+    this.turnRail.render(turns);
     this.renderMermaidBlocks();
 
     if (preserveScroll) {
@@ -3250,7 +2966,7 @@ export class ChatPane {
     } else if (shouldStick) {
       this.scrollToBottom();
     }
-    this.scheduleScrollSpy();
+    this.turnRail.scheduleScrollSpy();
   }
 
   setTheme(themeName) {
@@ -3629,6 +3345,9 @@ export class ChatPane {
     this.closeMentionMenu();
     this.closeSlashMenu();
     this.closeModelMenu();
+    if (this.turnRail) {
+      this.turnRail.dispose();
+    }
     if (this.boundOutsideClick) {
       document.removeEventListener("mousedown", this.boundOutsideClick);
       this.boundOutsideClick = null;
@@ -3640,14 +3359,6 @@ export class ChatPane {
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
-    }
-    if (this.scrollSpyRaf !== null) {
-      window.cancelAnimationFrame(this.scrollSpyRaf);
-      this.scrollSpyRaf = null;
-    }
-    if (this.highlightTimer) {
-      window.clearTimeout(this.highlightTimer);
-      this.highlightTimer = null;
     }
     if (this.ws) {
       try {

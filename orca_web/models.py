@@ -213,6 +213,10 @@ class PendingApproval:
     input: Dict[str, Any]
     status: str
     created_at: str
+    kind: str = "approval"
+    questions: List[Dict[str, Any]] = field(default_factory=list)
+    plan_text: str = ""
+    allow_session_supported: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

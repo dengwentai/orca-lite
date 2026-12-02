@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import difflib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import subprocess
 import threading
-from typing import Any, Callable, Dict, Iterator, List, Optional
+import time
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 import uuid
 
+from .. import __version__
 from ..models import AgentType, Attachment, PermissionMode, SessionStatus, ValidationError
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
@@ -206,6 +210,207 @@ def _summarize_tool_call(tool_name: str, tool_input: Dict[str, Any], cwd: str = 
     return tool_name
 
 
+_MAX_TOOL_OUTPUT_BYTES = 131072
+_MAX_TOOL_DIFF_CHARS = 32768
+
+
+def _truncate_tool_output(text: str, max_bytes: int = _MAX_TOOL_OUTPUT_BYTES) -> Tuple[str, bool]:
+    if not text:
+        return "", False
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text, False
+    tail = raw[-max_bytes:]
+    while tail and (tail[0] & 0xC0) == 0x80:
+        tail = tail[1:]
+    return tail.decode("utf-8", errors="replace"), True
+
+
+def _cap_diff_text(diff_text: str, max_chars: int = _MAX_TOOL_DIFF_CHARS) -> str:
+    if len(diff_text) <= max_chars:
+        return diff_text
+    return diff_text[:max_chars] + "\n... (diff truncated)"
+
+
+def _unified_diff_stats(old_text: str, new_text: str, label: str) -> Tuple[int, int, str]:
+    file_label = label or "file"
+    lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"a/{file_label}",
+            tofile=f"b/{file_label}",
+            lineterm="",
+        )
+    )
+    additions = 0
+    deletions = 0
+    for line in lines:
+        if line.startswith("+") and not line.startswith("+++"):
+            additions += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            deletions += 1
+    return additions, deletions, "\n".join(lines)
+
+
+def _compute_edit_diff_stats(tool_name: str, tool_input: Dict[str, Any], cwd: str) -> Dict[str, Any]:
+    lower = tool_name.strip().lower()
+    if lower == "edit":
+        old_str = tool_input.get("old_string")
+        new_str = tool_input.get("new_string")
+        if isinstance(old_str, str) and isinstance(new_str, str):
+            label = _display_tool_path(tool_input.get("file_path") or tool_input.get("path") or "", cwd)
+            adds, dels, diff_str = _unified_diff_stats(old_str, new_str, label)
+            return {"additions": adds, "deletions": dels, "diff": _cap_diff_text(diff_str)}
+        return {}
+    if lower == "multiedit":
+        edits = tool_input.get("edits")
+        if not isinstance(edits, list):
+            return {}
+        label = _display_tool_path(tool_input.get("file_path") or tool_input.get("path") or "", cwd)
+        total_adds = 0
+        total_dels = 0
+        diff_parts: List[str] = []
+        matched = False
+        for edit in edits:
+            if not isinstance(edit, dict):
+                continue
+            old_str = edit.get("old_string")
+            new_str = edit.get("new_string")
+            if isinstance(old_str, str) and isinstance(new_str, str):
+                matched = True
+                adds, dels, diff_str = _unified_diff_stats(old_str, new_str, label)
+                total_adds += adds
+                total_dels += dels
+                if diff_str:
+                    diff_parts.append(diff_str)
+        if not matched:
+            return {}
+        return {
+            "additions": total_adds,
+            "deletions": total_dels,
+            "diff": _cap_diff_text("\n".join(diff_parts)),
+        }
+    if lower in ("write", "write_file"):
+        content = tool_input.get("content")
+        if isinstance(content, str):
+            label = _display_tool_path(tool_input.get("file_path") or tool_input.get("path") or "", cwd)
+            adds, dels, diff_str = _unified_diff_stats("", content, label)
+            return {"additions": adds, "deletions": dels, "diff": _cap_diff_text(diff_str)}
+        return {}
+    if lower == "filechange":
+        changes = tool_input.get("changes")
+        if not isinstance(changes, list):
+            return {}
+        total_adds = 0
+        total_dels = 0
+        diff_parts = []
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            raw_diff = change.get("diff")
+            if not isinstance(raw_diff, str) or not raw_diff:
+                continue
+            diff_parts.append(raw_diff)
+            for line in raw_diff.splitlines():
+                if line.startswith("+") and not line.startswith("+++"):
+                    total_adds += 1
+                elif line.startswith("-") and not line.startswith("---"):
+                    total_dels += 1
+        if not diff_parts:
+            return {}
+        return {
+            "additions": total_adds,
+            "deletions": total_dels,
+            "diff": _cap_diff_text("\n".join(diff_parts)),
+        }
+    return {}
+
+
+def _normalize_questions(raw_questions: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_questions, list):
+        return []
+    result: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_questions):
+        if not isinstance(item, dict):
+            continue
+        question_text = str(item.get("question") or "").strip()
+        raw_id = item.get("id")
+        qid = str(raw_id).strip() if isinstance(raw_id, str) and raw_id.strip() else (question_text or f"q_{idx}")
+        header = str(item.get("header") or "").strip()
+        multi_select = bool(
+            item.get("multi_select") if "multi_select" in item else item.get("multiSelect", False)
+        )
+        if "allow_other" in item:
+            allow_other = bool(item.get("allow_other"))
+        elif "isOther" in item:
+            allow_other = bool(item.get("isOther"))
+        elif "allowOther" in item:
+            allow_other = bool(item.get("allowOther"))
+        else:
+            allow_other = True
+        is_secret = bool(item.get("is_secret") if "is_secret" in item else item.get("isSecret", False))
+        raw_options = item.get("options")
+        options: List[Dict[str, str]] = []
+        if isinstance(raw_options, list):
+            for opt in raw_options:
+                if isinstance(opt, dict):
+                    label = str(opt.get("label") or opt.get("value") or "").strip()
+                    if not label:
+                        continue
+                    options.append(
+                        {
+                            "label": label,
+                            "description": str(opt.get("description") or "").strip(),
+                        }
+                    )
+                elif isinstance(opt, str) and opt.strip():
+                    options.append({"label": opt.strip(), "description": ""})
+        result.append(
+            {
+                "id": qid,
+                "header": header,
+                "question": question_text or header or qid,
+                "multi_select": multi_select,
+                "allow_other": allow_other,
+                "is_secret": is_secret,
+                "options": options,
+            }
+        )
+    return result
+
+
+def _normalize_todos(raw_todos: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_todos, list):
+        return []
+    status_map = {
+        "inprogress": "in_progress",
+        "in_progress": "in_progress",
+        "completed": "completed",
+        "done": "completed",
+        "pending": "pending",
+        "not_started": "pending",
+    }
+    result: List[Dict[str, Any]] = []
+    for item in raw_todos:
+        if not isinstance(item, dict):
+            continue
+        content = str(item.get("content") or item.get("step") or item.get("title") or "").strip()
+        if not content:
+            continue
+        raw_status = str(item.get("status") or "pending").strip().lower()
+        norm_status = status_map.get(raw_status, "pending")
+        active_form = str(item.get("activeForm") or item.get("active_form") or "").strip()
+        result.append(
+            {
+                "content": content,
+                "status": norm_status,
+                "active_form": active_form,
+            }
+        )
+    return result
+
+
 def _build_tool_metadata(
     tool_name: str,
     tool_input: Dict[str, Any],
@@ -219,9 +424,17 @@ def _build_tool_metadata(
         "input": tool_input,
         "summary": resolved_summary,
     }
+    if tool_name.startswith("mcp__"):
+        parts = tool_name.split("__", 2)
+        if len(parts) == 3 and parts[1]:
+            meta["server"] = parts[1]
+            meta["mcp_tool"] = parts[2]
     rel_file = _extract_tool_file_path(tool_input, cwd)
     if rel_file:
         meta["file_path"] = rel_file
+    diff_stats = _compute_edit_diff_stats(tool_name, tool_input, cwd)
+    if diff_stats:
+        meta.update(diff_stats)
     if extra:
         meta.update(extra)
     return meta
@@ -374,12 +587,145 @@ def _stop_pipe_process(
     return code
 
 
+def _read_matching_json(
+    stream: Any,
+    deadline: float,
+    matcher: Callable[[Dict[str, Any]], bool],
+    buf: Optional[bytearray] = None,
+) -> Optional[Dict[str, Any]]:
+    if buf is None:
+        buf = bytearray()
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+    while True:
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                break
+            raw_line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and matcher(obj):
+                return obj
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
+        except (OSError, ValueError):
+            return None
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            return None
+        if not chunk:
+            stripped = bytes(buf).strip()
+            buf.clear()
+            if stripped:
+                try:
+                    obj = json.loads(stripped.decode("utf-8", errors="replace"))
+                except ValueError:
+                    return None
+                if isinstance(obj, dict) and matcher(obj):
+                    return obj
+            return None
+        buf.extend(chunk)
+
+
 class _AppServerUnavailableError(Exception):
     pass
 
 
 class _AppServerRpcError(_AppServerUnavailableError):
     pass
+
+
+def _run_codex_app_server_rpc(
+    codex_bin: str,
+    method: str,
+    params: Dict[str, Any],
+    *,
+    cwd: Optional[str] = None,
+    env_overrides: Optional[Dict[str, str]] = None,
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                [codex_bin, "app-server"],
+                cwd=cwd,
+                env=_build_agent_env(env_overrides),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=False,
+                bufsize=0,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise _AppServerUnavailableError(f"Failed launching codex app-server: {exc}") from exc
+        assert proc.stdin is not None and proc.stdout is not None
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
+                "capabilities": {"experimentalApi": True},
+            },
+        }
+        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        deadline = time.monotonic() + timeout
+        stdout_buf = bytearray()
+        init_resp = _read_matching_json(
+            proc.stdout,
+            deadline,
+            lambda o: o.get("id") == 1,
+            buf=stdout_buf,
+        )
+        if init_resp is None or "result" not in init_resp:
+            raise _AppServerUnavailableError("Codex app-server initialize failed")
+        proc.stdin.write(
+            (json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8")
+        )
+        proc.stdin.write(
+            (json.dumps({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}) + "\n").encode("utf-8")
+        )
+        proc.stdin.flush()
+        resp = _read_matching_json(
+            proc.stdout,
+            deadline,
+            lambda o: o.get("id") == 2,
+            buf=stdout_buf,
+        )
+        if resp is None:
+            raise _AppServerUnavailableError(f"Codex app-server timed out during {method}")
+        if "error" in resp:
+            err = resp["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise _AppServerRpcError(str(msg))
+        res = resp.get("result")
+        return res if isinstance(res, dict) else {}
+    except (_AppServerUnavailableError, _AppServerRpcError):
+        raise
+    except (OSError, ValueError) as exc:
+        raise _AppServerUnavailableError(str(exc)) from exc
+    finally:
+        if proc is not None:
+            _kill_process_group(proc, timeout=0.5)
+            _close_proc_pipes(proc)
 
 
 class _BaseChatAdapter:
@@ -406,7 +752,13 @@ class _BaseChatAdapter:
     def rewind(self, anchor: Optional[str] = None) -> bool:
         return False
 
-    def resolve_approval(self, request_id: str, decision: str, message: str = "") -> None:
+    def resolve_approval(
+        self,
+        request_id: str,
+        decision: str,
+        message: str = "",
+        answers: Optional[Dict[str, Any]] = None,
+    ) -> None:
         raise ValidationError("No active approval handler for this adapter")
 
     def interrupt(self) -> None:
