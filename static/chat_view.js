@@ -52,6 +52,7 @@ const BASH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" heig
 const SEARCH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"></circle><path d="M10.2 10.2L13.5 13.5"></path></svg>`;
 const SPINNER_SVG = `<svg class="chat-spinner-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg>`;
 const IMAGE_ICON_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.6"></rect><circle cx="5.5" cy="6.2" r="1"></circle><path d="M2.5 11.4l3.1-3.1 2.2 2.2 2.3-2.3 3.4 3.2"></path></svg>`;
+const FORK_ICON_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6"></circle><circle cx="11.5" cy="3.5" r="1.6"></circle><circle cx="8" cy="12.5" r="1.6"></circle><path d="M4.5 5.1V7a2 2 0 0 0 2 2H8v1.9M11.5 5.1V7a2 2 0 0 1-2 2H8"></path></svg>`;
 
 const MAX_ATTACHMENTS_PER_MESSAGE = 6;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -380,6 +381,9 @@ export class ChatPane {
     this.connectionState = "connecting";
     this.theme = getDocumentTheme();
     this.rewinding = false;
+    this.forking = false;
+    this.armedRewindId = "";
+    this.armedRewindTimer = null;
     this.disposed = false;
     this.reconnectAttempt = 0;
     this.consecutiveFailedOpens = 0;
@@ -446,8 +450,17 @@ export class ChatPane {
       if (this.mentionState.open && !this.hostEl.contains(event.target)) {
         this.closeMentionMenu();
       }
+      if (this.armedRewindId && !this.hostEl.contains(event.target)) {
+        this.clearArmedRewind({ rerender: true });
+      }
+    };
+    this.boundDocumentKeyDown = (event) => {
+      if (event.key === "Escape" && this.armedRewindId) {
+        this.clearArmedRewind({ rerender: true });
+      }
     };
     document.addEventListener("mousedown", this.boundOutsideClick);
+    document.addEventListener("keydown", this.boundDocumentKeyDown);
     this.steerBtn = this.hostEl.querySelector('[data-role="steer-btn"]');
     this.submitBtn = this.hostEl.querySelector('[data-role="submit-btn"]');
 
@@ -587,6 +600,9 @@ export class ChatPane {
     }
     const prevStatus = this.session.status;
     this.session = { ...this.session, ...nextSession };
+    if (this.isTurnActive()) {
+      this.clearArmedRewind();
+    }
     this.syncComposerControls();
     if (prevStatus !== this.session.status) {
       this.renderTimeline();
@@ -598,7 +614,52 @@ export class ChatPane {
   }
 
   isBusy() {
-    return this.isTurnActive() || this.rewinding;
+    return this.isTurnActive() || this.rewinding || this.forking;
+  }
+
+  clearArmedRewind({ rerender = false } = {}) {
+    const hadArmed = Boolean(this.armedRewindId);
+    this.armedRewindId = "";
+    if (this.armedRewindTimer) {
+      window.clearTimeout(this.armedRewindTimer);
+      this.armedRewindTimer = null;
+    }
+    if (rerender && hadArmed && !this.disposed) {
+      this.renderTimeline({ preserveScroll: true });
+    }
+  }
+
+  armRewind(messageId) {
+    if (!messageId || this.isBusy()) {
+      return;
+    }
+    const activeEl = document.activeElement;
+    const shouldRestoreFocus = Boolean(
+      activeEl &&
+        typeof activeEl.closest === "function" &&
+        activeEl.closest('[data-action="rewind-message"]')
+    );
+    this.clearArmedRewind();
+    this.armedRewindId = messageId;
+    this.armedRewindTimer = window.setTimeout(() => {
+      this.armedRewindTimer = null;
+      if (this.armedRewindId === messageId) {
+        this.armedRewindId = "";
+        if (!this.disposed) {
+          this.renderTimeline({ preserveScroll: true });
+        }
+      }
+    }, 3000);
+    this.renderTimeline({ preserveScroll: true });
+    if (shouldRestoreFocus && this.timelineEl) {
+      const buttons = this.timelineEl.querySelectorAll('[data-action="rewind-message"]');
+      for (const btn of buttons) {
+        if (btn.dataset.messageId === messageId) {
+          btn.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
   }
 
   hasUploadingAttachments() {
@@ -794,9 +855,10 @@ export class ChatPane {
     const isNeedsInput = this.session.status === "needs_input";
     const isTurnActive = this.isTurnActive();
     const isBusy = this.isBusy();
+    const isMutating = this.rewinding || this.forking;
     const isUploading = this.hasUploadingAttachments();
     if (this.composerInput) {
-      this.composerInput.disabled = this.rewinding;
+      this.composerInput.disabled = isMutating;
       this.composerInput.placeholder = isRunning
         ? COMPOSER_STEER_PLACEHOLDER
         : isNeedsInput
@@ -804,30 +866,32 @@ export class ChatPane {
           : COMPOSER_IDLE_PLACEHOLDER;
     }
     if (this.attachImageBtn) {
-      this.attachImageBtn.disabled = this.rewinding;
+      this.attachImageBtn.disabled = isMutating;
     }
     if (this.slashBtn) {
-      this.slashBtn.disabled = this.rewinding;
+      this.slashBtn.disabled = isMutating;
     }
     if (this.modelBtnEl) {
       this.modelBtnEl.disabled = isBusy;
       const effortNote = this.session.reasoning_effort ? ` · effort: ${this.session.reasoning_effort}` : "";
       this.modelBtnEl.title = this.rewinding
         ? "Rewinding conversation..."
-        : isTurnActive
-          ? "Wait for current turn to finish or Stop to switch model"
-          : configuredModel
-            ? `Model: ${configuredModel}${effortNote} (click to configure)`
-            : resolvedModel
-              ? `Using CLI default (${resolvedModel})${effortNote} (click to configure)`
-              : `Using CLI default model${effortNote} (click to configure)`;
+        : this.forking
+          ? "Forking conversation..."
+          : isTurnActive
+            ? "Wait for current turn to finish or Stop to switch model"
+            : configuredModel
+              ? `Model: ${configuredModel}${effortNote} (click to configure)`
+              : resolvedModel
+                ? `Using CLI default (${resolvedModel})${effortNote} (click to configure)`
+                : `Using CLI default model${effortNote} (click to configure)`;
       if (isBusy && this.modelMenuOpen) {
         this.closeModelMenu();
       }
     }
     if (this.steerBtn) {
       this.steerBtn.classList.toggle("hidden", !isRunning);
-      this.steerBtn.disabled = this.rewinding || isUploading;
+      this.steerBtn.disabled = isMutating || isUploading;
     }
     if (this.submitBtn) {
       this.submitBtn.classList.toggle("is-stop", isTurnActive);
@@ -839,7 +903,7 @@ export class ChatPane {
           : "Send message (Enter)";
       this.submitBtn.setAttribute("aria-label", isTurnActive ? "Stop current turn" : "Send message");
       this.submitBtn.innerHTML = isTurnActive ? STOP_SQUARE_SVG : SEND_ARROW_SVG;
-      this.submitBtn.disabled = this.rewinding || (!isTurnActive && isUploading);
+      this.submitBtn.disabled = isMutating || (!isTurnActive && isUploading);
     }
   }
 
@@ -876,7 +940,7 @@ export class ChatPane {
   }
 
   async submitFromComposer(mode) {
-    if (this.rewinding) {
+    if (this.rewinding || this.forking) {
       return false;
     }
     if (this.session.status === "needs_input") {
@@ -932,7 +996,7 @@ export class ChatPane {
   }
 
   async sendText(rawText, { attachmentIds = [] } = {}) {
-    if (this.rewinding) {
+    if (this.rewinding || this.forking) {
       return false;
     }
     if (this.session.status === "needs_input") {
@@ -986,7 +1050,7 @@ export class ChatPane {
   }
 
   async steerText(rawText, { attachmentIds = [] } = {}) {
-    if (this.rewinding) {
+    if (this.rewinding || this.forking) {
       return false;
     }
     if (this.session.status === "needs_input") {
@@ -1083,6 +1147,32 @@ export class ChatPane {
       const end = this.composerInput.value.length;
       this.composerInput.selectionStart = end;
       this.composerInput.selectionEnd = end;
+    }
+  }
+
+  async forkFromTurn(turnMessageId) {
+    if (!turnMessageId || this.isBusy()) {
+      return;
+    }
+    this.clearArmedRewind();
+    this.forking = true;
+    this.syncComposerControls();
+    this.renderTimeline({ preserveScroll: true });
+    try {
+      const res = await api.forkChatSession(this.sessionId, { turn_message_id: turnMessageId });
+      if (res && res.session && this.callbacks.onSessionForked) {
+        await this.callbacks.onSessionForked(res.session);
+      }
+    } catch (err) {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message || "Failed to fork conversation", "error");
+      }
+    } finally {
+      this.forking = false;
+      if (!this.disposed) {
+        this.syncComposerControls();
+        this.renderTimeline({ preserveScroll: true });
+      }
     }
   }
 
@@ -1193,7 +1283,21 @@ export class ChatPane {
       if (rewindBtn) {
         const msgId = rewindBtn.dataset.messageId;
         if (msgId && !rewindBtn.disabled) {
-          this.rewindToMessage(msgId);
+          if (this.armedRewindId === msgId) {
+            this.clearArmedRewind();
+            this.rewindToMessage(msgId);
+          } else {
+            this.armRewind(msgId);
+          }
+        }
+        return;
+      }
+
+      const forkBtn = event.target.closest('[data-action="fork-turn"]');
+      if (forkBtn) {
+        const turnMsgId = forkBtn.dataset.turnMessageId;
+        if (turnMsgId && !forkBtn.disabled) {
+          this.forkFromTurn(turnMsgId);
         }
         return;
       }
@@ -1201,6 +1305,9 @@ export class ChatPane {
       const fileBtn = event.target.closest('[data-action="open-file"]');
       if (fileBtn) {
         event.stopPropagation();
+        if (this.armedRewindId) {
+          this.clearArmedRewind({ rerender: true });
+        }
         const filePath = fileBtn.dataset.path;
         const lineStart = fileBtn.dataset.lineStart ? Number(fileBtn.dataset.lineStart) : null;
         const lineEnd = fileBtn.dataset.lineEnd ? Number(fileBtn.dataset.lineEnd) : lineStart;
@@ -1461,175 +1568,184 @@ export class ChatPane {
     }
 
     this.hostEl.addEventListener("click", async (event) => {
-      const jumpTurnBtn = event.target.closest('[data-action="jump-turn"]');
-      if (jumpTurnBtn) {
-        event.stopPropagation();
-        const turnId = jumpTurnBtn.dataset.turnId;
-        if (turnId) {
-          this.jumpToTurn(turnId);
-          if (typeof jumpTurnBtn.blur === "function") {
-            jumpTurnBtn.blur();
+      const shouldDisarmRewind = Boolean(
+        this.armedRewindId && !event.target.closest('[data-action="rewind-message"]')
+      );
+      try {
+        const jumpTurnBtn = event.target.closest('[data-action="jump-turn"]');
+        if (jumpTurnBtn) {
+          event.stopPropagation();
+          const turnId = jumpTurnBtn.dataset.turnId;
+          if (turnId) {
+            this.jumpToTurn(turnId);
+            if (typeof jumpTurnBtn.blur === "function") {
+              jumpTurnBtn.blur();
+            }
           }
-        }
-        return;
-      }
-
-      const toggleAllBtn = event.target.closest('[data-action="toggle-all-turn-steps"]');
-      if (toggleAllBtn) {
-        event.stopPropagation();
-        const shouldExpand = toggleAllBtn.dataset.expand === "1";
-        this.toggleAllTurnSteps(shouldExpand);
-        return;
-      }
-
-      const previewImg = event.target.closest('[data-action="preview-image"]');
-      if (previewImg) {
-        event.stopPropagation();
-        const src = previewImg.dataset.src || previewImg.getAttribute("src") || "";
-        const filename = previewImg.dataset.filename || previewImg.getAttribute("alt") || "Image";
-        if (src) {
-          openImageLightbox(src, filename);
-        }
-        return;
-      }
-
-      const removeAttBtn = event.target.closest('[data-action="remove-attachment"]');
-      if (removeAttBtn) {
-        event.stopPropagation();
-        const tempId = removeAttBtn.dataset.tempId;
-        if (tempId) {
-          this.removePendingAttachment(tempId);
-        }
-        return;
-      }
-
-      const attachBtn = event.target.closest('[data-action="attach-image"]');
-      if (attachBtn) {
-        if (!this.rewinding && this.attachmentInputEl) {
-          this.attachmentInputEl.click();
-        }
-        return;
-      }
-
-      const slashTriggerBtn = event.target.closest('[data-action="trigger-slash"]');
-      if (slashTriggerBtn) {
-        if (this.rewinding) {
           return;
         }
-        this.closeMentionMenu();
-        this.composerInput.focus();
-        const current = this.composerInput.value;
-        const triggerChar = this.session.agent_type === "codex" && current.trim() ? "$" : "/";
-        if (triggerChar === "/") {
-          if (!/^\s*\//.test(current)) {
-            this.composerInput.value = `/${current.replace(/^\s+/, "")}`;
+
+        const toggleAllBtn = event.target.closest('[data-action="toggle-all-turn-steps"]');
+        if (toggleAllBtn) {
+          event.stopPropagation();
+          const shouldExpand = toggleAllBtn.dataset.expand === "1";
+          this.toggleAllTurnSteps(shouldExpand);
+          return;
+        }
+
+        const previewImg = event.target.closest('[data-action="preview-image"]');
+        if (previewImg) {
+          event.stopPropagation();
+          const src = previewImg.dataset.src || previewImg.getAttribute("src") || "";
+          const filename = previewImg.dataset.filename || previewImg.getAttribute("alt") || "Image";
+          if (src) {
+            openImageLightbox(src, filename);
           }
-          const slashPos = this.composerInput.value.indexOf("/") + 1;
-          this.composerInput.selectionStart = slashPos;
-          this.composerInput.selectionEnd = slashPos;
-        } else {
-          const start = this.composerInput.selectionStart ?? current.length;
-          const before = current.slice(0, start);
-          const after = current.slice(start);
-          const prefix = before && !/\s$/.test(before) ? " $" : "$";
+          return;
+        }
+
+        const removeAttBtn = event.target.closest('[data-action="remove-attachment"]');
+        if (removeAttBtn) {
+          event.stopPropagation();
+          const tempId = removeAttBtn.dataset.tempId;
+          if (tempId) {
+            this.removePendingAttachment(tempId);
+          }
+          return;
+        }
+
+        const attachBtn = event.target.closest('[data-action="attach-image"]');
+        if (attachBtn) {
+          if (!this.rewinding && !this.forking && this.attachmentInputEl) {
+            this.attachmentInputEl.click();
+          }
+          return;
+        }
+
+        const slashTriggerBtn = event.target.closest('[data-action="trigger-slash"]');
+        if (slashTriggerBtn) {
+          if (this.rewinding || this.forking) {
+            return;
+          }
+          this.closeMentionMenu();
+          this.composerInput.focus();
+          const current = this.composerInput.value;
+          const triggerChar = this.session.agent_type === "codex" && current.trim() ? "$" : "/";
+          if (triggerChar === "/") {
+            if (!/^\s*\//.test(current)) {
+              this.composerInput.value = `/${current.replace(/^\s+/, "")}`;
+            }
+            const slashPos = this.composerInput.value.indexOf("/") + 1;
+            this.composerInput.selectionStart = slashPos;
+            this.composerInput.selectionEnd = slashPos;
+          } else {
+            const start = this.composerInput.selectionStart ?? current.length;
+            const before = current.slice(0, start);
+            const after = current.slice(start);
+            const prefix = before && !/\s$/.test(before) ? " $" : "$";
+            this.composerInput.value = `${before}${prefix}${after}`;
+            const caret = before.length + prefix.length;
+            this.composerInput.selectionStart = caret;
+            this.composerInput.selectionEnd = caret;
+          }
+          this.autoResizeInput();
+          this.detectSlashTrigger();
+          return;
+        }
+
+        const triggerBtn = event.target.closest('[data-action="trigger-mention"]');
+        if (triggerBtn) {
+          if (this.rewinding || this.forking) {
+            return;
+          }
+          this.closeSlashMenu();
+          this.composerInput.focus();
+          const start = this.composerInput.selectionStart ?? this.composerInput.value.length;
+          const before = this.composerInput.value.slice(0, start);
+          const after = this.composerInput.value.slice(start);
+          const prefix = before && !/\s$/.test(before) ? " @" : "@";
           this.composerInput.value = `${before}${prefix}${after}`;
           const caret = before.length + prefix.length;
           this.composerInput.selectionStart = caret;
           this.composerInput.selectionEnd = caret;
-        }
-        this.autoResizeInput();
-        this.detectSlashTrigger();
-        return;
-      }
-
-      const triggerBtn = event.target.closest('[data-action="trigger-mention"]');
-      if (triggerBtn) {
-        if (this.rewinding) {
+          this.autoResizeInput();
+          this.detectMentionTrigger();
           return;
         }
-        this.closeSlashMenu();
-        this.composerInput.focus();
-        const start = this.composerInput.selectionStart ?? this.composerInput.value.length;
-        const before = this.composerInput.value.slice(0, start);
-        const after = this.composerInput.value.slice(start);
-        const prefix = before && !/\s$/.test(before) ? " @" : "@";
-        this.composerInput.value = `${before}${prefix}${after}`;
-        const caret = before.length + prefix.length;
-        this.composerInput.selectionStart = caret;
-        this.composerInput.selectionEnd = caret;
-        this.autoResizeInput();
-        this.detectMentionTrigger();
-        return;
-      }
 
-      const modelToggle = event.target.closest('[data-action="toggle-model-menu"]');
-      if (modelToggle) {
-        event.stopPropagation();
-        if (this.modelMenuOpen) {
-          this.closeModelMenu();
-        } else {
-          this.openModelMenu();
+        const modelToggle = event.target.closest('[data-action="toggle-model-menu"]');
+        if (modelToggle) {
+          event.stopPropagation();
+          if (this.modelMenuOpen) {
+            this.closeModelMenu();
+          } else {
+            this.openModelMenu();
+          }
+          return;
         }
-        return;
-      }
 
-      const pickModelBtn = event.target.closest('[data-action="pick-model"]');
-      if (pickModelBtn) {
-        event.stopPropagation();
-        const chosen = pickModelBtn.dataset.model ?? "";
-        await this.selectModel(chosen);
-        return;
-      }
-
-      const pickEffortBtn = event.target.closest('[data-action="pick-effort"]');
-      if (pickEffortBtn) {
-        event.stopPropagation();
-        const chosenEffort = pickEffortBtn.dataset.effort ?? "";
-        await this.selectReasoningEffort(chosenEffort);
-        return;
-      }
-
-      const applyCustomModelBtn = event.target.closest('[data-action="apply-custom-model"]');
-      if (applyCustomModelBtn) {
-        event.stopPropagation();
-        const customInput = this.modelMenuEl.querySelector('[data-testid="chat-model-custom-input"]');
-        const chosen = customInput ? customInput.value.trim() : "";
-        if (chosen) {
-          saveCustomModel(this.session.agent_type, chosen);
+        const pickModelBtn = event.target.closest('[data-action="pick-model"]');
+        if (pickModelBtn) {
+          event.stopPropagation();
+          const chosen = pickModelBtn.dataset.model ?? "";
           await this.selectModel(chosen);
-        }
-        return;
-      }
-
-      if (this.modelMenuOpen && !event.target.closest(".chat-model-picker")) {
-        this.closeModelMenu();
-      }
-      if (this.slashState.open && !event.target.closest(".chat-composer-dock")) {
-        this.closeSlashMenu();
-      }
-      if (this.mentionState.open && !event.target.closest(".chat-composer-dock")) {
-        this.closeMentionMenu();
-      }
-
-      const steerBtn = event.target.closest('[data-action="steer"]');
-      if (steerBtn) {
-        if (steerBtn.disabled) {
           return;
         }
-        await this.submitFromComposer("steer");
-        return;
-      }
 
-      const submitBtn = event.target.closest('[data-role="submit-btn"]');
-      if (submitBtn) {
-        if (this.rewinding || submitBtn.disabled) {
+        const pickEffortBtn = event.target.closest('[data-action="pick-effort"]');
+        if (pickEffortBtn) {
+          event.stopPropagation();
+          const chosenEffort = pickEffortBtn.dataset.effort ?? "";
+          await this.selectReasoningEffort(chosenEffort);
           return;
         }
-        if (this.isTurnActive()) {
-          await this.interruptTurn();
+
+        const applyCustomModelBtn = event.target.closest('[data-action="apply-custom-model"]');
+        if (applyCustomModelBtn) {
+          event.stopPropagation();
+          const customInput = this.modelMenuEl.querySelector('[data-testid="chat-model-custom-input"]');
+          const chosen = customInput ? customInput.value.trim() : "";
+          if (chosen) {
+            saveCustomModel(this.session.agent_type, chosen);
+            await this.selectModel(chosen);
+          }
           return;
         }
-        await this.submitFromComposer("send");
+
+        if (this.modelMenuOpen && !event.target.closest(".chat-model-picker")) {
+          this.closeModelMenu();
+        }
+        if (this.slashState.open && !event.target.closest(".chat-composer-dock")) {
+          this.closeSlashMenu();
+        }
+        if (this.mentionState.open && !event.target.closest(".chat-composer-dock")) {
+          this.closeMentionMenu();
+        }
+
+        const steerBtn = event.target.closest('[data-action="steer"]');
+        if (steerBtn) {
+          if (steerBtn.disabled) {
+            return;
+          }
+          await this.submitFromComposer("steer");
+          return;
+        }
+
+        const submitBtn = event.target.closest('[data-role="submit-btn"]');
+        if (submitBtn) {
+          if (this.rewinding || this.forking || submitBtn.disabled) {
+            return;
+          }
+          if (this.isTurnActive()) {
+            await this.interruptTurn();
+            return;
+          }
+          await this.submitFromComposer("send");
+        }
+      } finally {
+        if (shouldDisarmRewind && this.armedRewindId) {
+          this.clearArmedRewind({ rerender: true });
+        }
       }
     });
 
@@ -2113,6 +2229,7 @@ export class ChatPane {
 
   handleWsEvent(event) {
     if (event.type === "snapshot") {
+      this.clearArmedRewind();
       if (event.session) {
         this.session = { ...this.session, ...event.session };
         this.syncComposerControls();
@@ -2191,6 +2308,9 @@ export class ChatPane {
     if (event.type === "status") {
       this.session.status = event.status || "idle";
       this.session.exit_code = event.exit_code ?? null;
+      if (this.isTurnActive()) {
+        this.clearArmedRewind();
+      }
       this.syncComposerControls();
       if (this.callbacks.onStatus) {
         this.callbacks.onStatus(this.sessionId, this.session.status, this.session.exit_code);
@@ -2539,23 +2659,29 @@ export class ChatPane {
     const meta = msg.metadata || {};
     const isSteered = Boolean(meta.steered || meta.is_steered || meta.steer);
     const rewindDisabled = this.isBusy();
+    const isArmed = !rewindDisabled && this.armedRewindId === msg.id;
     const rewindTitle = this.isTurnActive()
       ? "Stop the current turn before rewinding"
       : this.rewinding
         ? "Rewinding conversation..."
-        : "Rewind conversation to this message";
+        : this.forking
+          ? "Forking conversation..."
+          : isArmed
+            ? "Click again to confirm rewind (deletes this and later turns; files on disk stay untouched)"
+            : "Rewind conversation to this message";
     const actionsHtml = isSteered
       ? ""
-      : `<div class="chat-user-actions">
+      : `<div class="chat-user-actions${isArmed ? " is-armed" : ""}">
           <button
             type="button"
-            class="chat-rewind-btn"
+            class="chat-rewind-btn${isArmed ? " is-armed" : ""}"
             data-action="rewind-message"
             data-message-id="${escapeHtml(msg.id)}"
+            data-armed="${isArmed ? "1" : "0"}"
             data-testid="chat-rewind-btn"
             title="${escapeHtml(rewindTitle)}"
             ${rewindDisabled ? "disabled" : ""}
-          >↺ Rewind</button>
+          >${isArmed ? "Confirm?" : "↺ Rewind"}</button>
         </div>`;
     const attachments = Array.isArray(meta.attachments) ? meta.attachments : [];
     const attachmentsHtml =
@@ -2808,7 +2934,9 @@ export class ChatPane {
 
     const parts = [];
 
-    for (const turn of turns) {
+    for (let turnIdx = 0; turnIdx < turns.length; turnIdx += 1) {
+      const turn = turns[turnIdx];
+      const isLastTurn = turnIdx === turns.length - 1;
       const turnParts = [];
       if (turn.userMessage) {
         turnParts.push(this.renderUserMessageHtml(turn.userMessage));
@@ -2872,6 +3000,30 @@ export class ChatPane {
         for (const sumMsg of seg.standaloneSummaries) {
           turnParts.push(this.renderMessageItemHtml(sumMsg, resultByToolUseId));
         }
+      }
+
+      if (turn.userMessage && !turn.isActiveTurn) {
+        const forkDisabled = this.isBusy();
+        const forkTitle = this.isTurnActive()
+          ? "Stop the current turn before forking"
+          : this.forking
+            ? "Forking conversation..."
+            : this.rewinding
+              ? "Rewinding conversation..."
+              : "Fork a new session from after this turn";
+        turnParts.push(`
+          <div class="chat-turn-footer${isLastTurn ? " is-latest" : ""}">
+            <button
+              type="button"
+              class="chat-fork-btn"
+              data-action="fork-turn"
+              data-turn-message-id="${escapeHtml(turn.userMessage.id)}"
+              data-testid="chat-fork-btn"
+              title="${escapeHtml(forkTitle)}"
+              ${forkDisabled ? "disabled" : ""}
+            >${FORK_ICON_SVG}<span>${this.forking ? "Forking..." : "Fork"}</span></button>
+          </div>
+        `);
       }
 
       parts.push(`
@@ -3279,12 +3431,17 @@ export class ChatPane {
 
   dispose() {
     this.disposed = true;
+    this.clearArmedRewind();
     this.closeMentionMenu();
     this.closeSlashMenu();
     this.closeModelMenu();
     if (this.boundOutsideClick) {
       document.removeEventListener("mousedown", this.boundOutsideClick);
       this.boundOutsideClick = null;
+    }
+    if (this.boundDocumentKeyDown) {
+      document.removeEventListener("keydown", this.boundDocumentKeyDown);
+      this.boundDocumentKeyDown = null;
     }
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);

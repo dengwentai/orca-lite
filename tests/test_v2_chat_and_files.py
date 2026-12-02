@@ -2852,6 +2852,376 @@ for line in sys.stdin:
             self.request("DELETE", f"/api/sessions/{sid_codex}")
             self.request("DELETE", f"/api/sessions/{sid_shell}")
 
+    def test_claude_and_codex_turn_end_fork_with_attachment_cloning(self) -> None:
+        claude_log = self.tmp_dir / "fork_claude_log.jsonl"
+        _write_executable(
+            self.fake_bin / "claude",
+            f"""#!/usr/bin/python3
+import json, sys
+log_path = {str(claude_log)!r}
+argv = sys.argv[1:]
+is_fork = "--fork-session" in argv
+sid = "claude-forked-sid-999" if is_fork else "claude-parent-sid-111"
+with open(log_path, "a", encoding="utf-8") as lf:
+    lf.write(json.dumps({{"kind": "argv", "argv": argv}}) + "\\n")
+sys.stdout.write(json.dumps({{"type": "system", "subtype": "init", "session_id": sid, "model": "claude-sonnet-4-6"}}) + "\\n")
+sys.stdout.flush()
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        turn += 1
+        uid = f"asst-uuid-{{sid}}-{{turn}}"
+        sys.stdout.write(json.dumps({{
+            "type": "assistant",
+            "uuid": uid,
+            "message": {{"role": "assistant", "content": [{{"type": "text", "text": f"Reply {{turn}} from {{sid}}"}}]}},
+        }}) + "\\n")
+        sys.stdout.write(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "session_id": sid,
+            "duration_ms": 100,
+        }}) + "\\n")
+        sys.stdout.flush()
+""",
+        )
+
+        st_c, _, body_c = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "title": "Main Analysis"},
+        )
+        self.assertEqual(st_c, 201)
+        parent_id = body_c["session"]["id"]
+
+        png_b64 = base64.b64encode(self._SAMPLE_PNG).decode("ascii")
+        st_att, _, att_body = self.request(
+            "POST",
+            f"/api/sessions/{parent_id}/attachments",
+            body={"filename": "arch.png", "media_type": "image/png", "data_base64": png_b64},
+        )
+        self.assertEqual(st_att, 201)
+        parent_att_id = att_body["attachment"]["id"]
+
+        ws_parent = RawWSClient(self.host, self.port, f"/ws/chat/{parent_id}?token={self.auth_token}")
+        self.assertEqual(ws_parent.status_code, 101)
+        fork1_id = ""
+        fork_latest_id = ""
+        try:
+            self.drain_until(ws_parent, lambda m, _: m.get("type") == "snapshot")
+            st_m1, _, m1_body = self.request(
+                "POST",
+                f"/api/sessions/{parent_id}/messages",
+                body={"text": "Turn 1 prompt", "attachment_ids": [parent_att_id]},
+            )
+            self.assertEqual(st_m1, 202)
+            u1_id = m1_body["message"]["id"]
+            self.drain_until(ws_parent, lambda m, _: m.get("type") == "status" and m.get("status") == "idle")
+
+            st_m2, _, m2_body = self.request(
+                "POST",
+                f"/api/sessions/{parent_id}/messages",
+                body={"text": "Turn 2 prompt"},
+            )
+            self.assertEqual(st_m2, 202)
+            u2_id = m2_body["message"]["id"]
+            self.drain_until(ws_parent, lambda m, _: m.get("type") == "status" and m.get("status") == "idle")
+
+            st_f1, _, f1_body = self.request(
+                "POST",
+                f"/api/sessions/{parent_id}/fork",
+                body={"turn_message_id": u1_id},
+            )
+            self.assertEqual(st_f1, 201)
+            fork1 = f1_body["session"]
+            fork1_id = fork1["id"]
+            self.assertEqual(fork1["title"], "Main Analysis (Fork)")
+            self.assertEqual(fork1["fork_parent_session_id"], parent_id)
+            self.assertEqual(fork1["pending_fork_session_id"], "claude-parent-sid-111")
+            self.assertEqual(fork1["pending_fork_resume_at"], "asst-uuid-claude-parent-sid-111-1")
+
+            f1_msgs = f1_body["messages"]
+            f1_user_texts = [m["content"] for m in f1_msgs if m["role"] == "user"]
+            self.assertEqual(f1_user_texts, ["Turn 1 prompt"])
+            self.assertTrue(any("Reply 1" in m["content"] for m in f1_msgs if m["role"] == "assistant"))
+            self.assertFalse(any("Turn 2" in m["content"] for m in f1_msgs))
+
+            cloned_atts = f1_msgs[0]["metadata"]["attachments"]
+            self.assertEqual(len(cloned_atts), 1)
+            cloned_att_id = cloned_atts[0]["id"]
+            self.assertNotEqual(cloned_att_id, parent_att_id)
+
+            st_fl, _, fl_body = self.request(
+                "POST",
+                f"/api/sessions/{parent_id}/fork",
+                body={"turn_message_id": u2_id},
+            )
+            self.assertEqual(st_fl, 201)
+            fork_latest = fl_body["session"]
+            fork_latest_id = fork_latest["id"]
+            self.assertEqual(fork_latest["pending_fork_session_id"], "claude-parent-sid-111")
+            self.assertEqual(fork_latest["pending_fork_resume_at"], "")
+            self.assertEqual(
+                [m["content"] for m in fl_body["messages"] if m["role"] == "user"],
+                ["Turn 1 prompt", "Turn 2 prompt"],
+            )
+
+            ws_parent.close()
+            st_del_p, _, _ = self.request("DELETE", f"/api/sessions/{parent_id}")
+            self.assertEqual(st_del_p, 200)
+            st_get_att, _, raw_att = self.request_bytes("GET", f"/api/attachments/{cloned_att_id}", auth=True)
+            self.assertEqual(st_get_att, 200)
+            self.assertEqual(raw_att, self._SAMPLE_PNG)
+
+            ws_fork1 = RawWSClient(self.host, self.port, f"/ws/chat/{fork1_id}?token={self.auth_token}")
+            self.assertEqual(ws_fork1.status_code, 101)
+            try:
+                self.drain_until(ws_fork1, lambda m, _: m.get("type") == "snapshot")
+                st_fm, _, _ = self.request(
+                    "POST",
+                    f"/api/sessions/{fork1_id}/messages",
+                    body={"text": "Follow-up in fork 1"},
+                )
+                self.assertEqual(st_fm, 202)
+                self.drain_until(ws_fork1, lambda m, _: m.get("type") == "status" and m.get("status") == "idle")
+            finally:
+                ws_fork1.close()
+
+            fork_entries = [json.loads(l) for l in claude_log.read_text(encoding="utf-8").splitlines() if l]
+            fork_argv = fork_entries[-1]["argv"]
+            self.assertIn("--fork-session", fork_argv)
+            self.assertIn("--resume", fork_argv)
+            self.assertIn("claude-parent-sid-111", fork_argv)
+            self.assertIn("--resume-session-at", fork_argv)
+            self.assertIn("asst-uuid-claude-parent-sid-111-1", fork_argv)
+
+            updated_fork1 = self.app.store.get_session(fork1_id)
+            assert updated_fork1 is not None
+            self.assertEqual(updated_fork1.provider_session_id, "claude-forked-sid-999")
+            self.assertEqual(updated_fork1.pending_fork_session_id, "")
+            self.assertEqual(updated_fork1.pending_fork_resume_at, "")
+        finally:
+            try:
+                ws_parent.close()
+            except Exception:
+                pass
+            if fork1_id:
+                self.request("DELETE", f"/api/sessions/{fork1_id}")
+            if fork_latest_id:
+                self.request("DELETE", f"/api/sessions/{fork_latest_id}")
+
+        codex_log = self.tmp_dir / "fork_codex_log.jsonl"
+        _write_executable(
+            self.fake_bin / "codex",
+            f"""#!/usr/bin/python3
+import json, sys
+log_path = {str(codex_log)!r}
+turn_n = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "thread/start":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"thread": {{"id": "codex-thr-parent"}}}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "turn/start":
+        turn_n += 1
+        tid = f"codex-turn-{{turn_n}}"
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"turn": {{"id": tid}}}}}}) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"itemId": f"item-{{turn_n}}", "delta": f"Codex reply {{turn_n}}"}}}}) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": tid, "status": "completed"}}}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "thread/fork":
+        params = msg.get("params") or {{}}
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(params) + "\\n")
+        new_id = "codex-thr-fork-mid" if params.get("lastTurnId") else "codex-thr-fork-end"
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"thread": {{"id": new_id}}}}}}) + "\\n")
+        sys.stdout.flush()
+""",
+        )
+
+        st_cx, _, cx_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex", "title": "Codex Main"},
+        )
+        self.assertEqual(st_cx, 201)
+        cx_parent_id = cx_body["session"]["id"]
+        ws_cx = RawWSClient(self.host, self.port, f"/ws/chat/{cx_parent_id}?token={self.auth_token}")
+        self.assertEqual(ws_cx.status_code, 101)
+        cx_fork_mid_id = ""
+        cx_fork_end_id = ""
+        try:
+            self.drain_until(ws_cx, lambda m, _: m.get("type") == "snapshot")
+            _, _, cm1 = self.request("POST", f"/api/sessions/{cx_parent_id}/messages", body={"text": "Codex T1"})
+            self.drain_until(ws_cx, lambda m, _: m.get("type") == "status" and m.get("status") == "idle")
+            _, _, cm2 = self.request("POST", f"/api/sessions/{cx_parent_id}/messages", body={"text": "Codex T2"})
+            self.drain_until(ws_cx, lambda m, _: m.get("type") == "status" and m.get("status") == "idle")
+
+            st_cfm, _, cfm_body = self.request(
+                "POST",
+                f"/api/sessions/{cx_parent_id}/fork",
+                body={"turn_message_id": cm1["message"]["id"]},
+            )
+            self.assertEqual(st_cfm, 201)
+            cx_fork_mid_id = cfm_body["session"]["id"]
+            self.assertEqual(cfm_body["session"]["provider_session_id"], "codex-thr-fork-mid")
+            self.assertEqual(
+                [m["content"] for m in cfm_body["messages"] if m["role"] == "user"],
+                ["Codex T1"],
+            )
+
+            st_cfe, _, cfe_body = self.request(
+                "POST",
+                f"/api/sessions/{cx_parent_id}/fork",
+                body={"turn_message_id": cm2["message"]["id"]},
+            )
+            self.assertEqual(st_cfe, 201)
+            cx_fork_end_id = cfe_body["session"]["id"]
+            self.assertEqual(cfe_body["session"]["provider_session_id"], "codex-thr-fork-end")
+            self.assertEqual(
+                [m["content"] for m in cfe_body["messages"] if m["role"] == "user"],
+                ["Codex T1", "Codex T2"],
+            )
+
+            codex_calls = [json.loads(l) for l in codex_log.read_text(encoding="utf-8").splitlines() if l]
+            self.assertEqual(len(codex_calls), 2)
+            self.assertEqual(codex_calls[0]["threadId"], "codex-thr-parent")
+            self.assertEqual(codex_calls[0]["lastTurnId"], "codex-turn-1")
+            self.assertEqual(codex_calls[1]["threadId"], "codex-thr-parent")
+            self.assertNotIn("lastTurnId", codex_calls[1])
+        finally:
+            ws_cx.close()
+            self.request("DELETE", f"/api/sessions/{cx_parent_id}")
+            if cx_fork_mid_id:
+                self.request("DELETE", f"/api/sessions/{cx_fork_mid_id}")
+            if cx_fork_end_id:
+                self.request("DELETE", f"/api/sessions/{cx_fork_end_id}")
+
+    def test_fork_edge_cases_rewound_claude_missing_checkpoint_and_title_source(self) -> None:
+        st_other, _, other_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "title": "Other Session"},
+        )
+        self.assertEqual(st_other, 201)
+        other_sid = other_body["session"]["id"]
+
+        st_p, _, p_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "title": "Claude Edge Parent"},
+        )
+        self.assertEqual(st_p, 201)
+        parent_id = p_body["session"]["id"]
+        fork_rewound_id = ""
+        try:
+            st_att, _, foreign_att = self.request(
+                "POST",
+                f"/api/sessions/{other_sid}/attachments",
+                body={
+                    "filename": "foreign.png",
+                    "media_type": "image/png",
+                    "data_base64": base64.b64encode(self._SAMPLE_PNG).decode("ascii"),
+                },
+            )
+            self.assertEqual(st_att, 201)
+            foreign_att_id = foreign_att["attachment"]["id"]
+
+            self.app.chat_manager.get_or_load(parent_id).update_record_fields(
+                broadcast=False,
+                provider_session_id="claude-edge-sid-1",
+            )
+            u1 = self.app.store.append_chat_message(
+                session_id=parent_id,
+                role="user",
+                kind="message",
+                content="Turn 1",
+                metadata={"attachments": [{"id": foreign_att_id, "filename": "foreign.png"}]},
+            )
+            self.app.store.append_chat_message(
+                session_id=parent_id,
+                role="assistant",
+                kind="message",
+                content="Reply 1",
+                metadata={"provider_uuid": "uuid-turn-1"},
+            )
+            u2 = self.app.store.append_chat_message(
+                session_id=parent_id,
+                role="user",
+                kind="message",
+                content="Turn 2 without uuid",
+                metadata={},
+            )
+            self.app.store.append_chat_message(
+                session_id=parent_id,
+                role="assistant",
+                kind="message",
+                content="Interrupted reply 2",
+                metadata={},
+            )
+            u3 = self.app.store.append_chat_message(
+                session_id=parent_id,
+                role="user",
+                kind="message",
+                content="Turn 3",
+                metadata={},
+            )
+            self.app.store.append_chat_message(
+                session_id=parent_id,
+                role="assistant",
+                kind="message",
+                content="Reply 3",
+                metadata={"provider_uuid": "uuid-turn-3"},
+            )
+
+            st_bad, _, err_bad = self.request(
+                "POST",
+                f"/api/sessions/{parent_id}/fork",
+                body={"turn_message_id": u2.id},
+            )
+            self.assertEqual(st_bad, 400)
+            self.assertIn("checkpoint", err_bad["error"].lower())
+
+            st_rw, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{parent_id}/rewind",
+                body={"message_id": u2.id},
+            )
+            self.assertEqual(st_rw, 200)
+
+            st_fk, _, fk_body = self.request(
+                "POST",
+                f"/api/sessions/{parent_id}/fork",
+                body={"turn_message_id": u1.id, "title": "Explicit Fork Name"},
+            )
+            self.assertEqual(st_fk, 201)
+            fork_rewound_id = fk_body["session"]["id"]
+            self.assertEqual(fk_body["session"]["pending_fork_session_id"], "claude-edge-sid-1")
+            self.assertEqual(fk_body["session"]["pending_fork_resume_at"], "uuid-turn-1")
+            self.assertEqual(fk_body["session"]["title"], "Explicit Fork Name")
+            stored_fork = self.app.store.get_session(fork_rewound_id)
+            assert stored_fork is not None
+            self.assertEqual(stored_fork.title_source, "user")
+            fork_u1 = next(m for m in fk_body["messages"] if m["role"] == "user")
+            self.assertEqual(fork_u1["metadata"].get("attachments"), [])
+        finally:
+            self.request("DELETE", f"/api/sessions/{other_sid}")
+            self.request("DELETE", f"/api/sessions/{parent_id}")
+            if fork_rewound_id:
+                self.request("DELETE", f"/api/sessions/{fork_rewound_id}")
+
 
 if __name__ == "__main__":
     unittest.main()

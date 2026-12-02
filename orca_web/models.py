@@ -165,6 +165,9 @@ class SessionRecord:
     title_source: str = "default"
     updated_at: str = ""
     resolved_model: str = ""
+    fork_parent_session_id: str = ""
+    pending_fork_session_id: str = ""
+    pending_fork_resume_at: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)

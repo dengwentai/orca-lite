@@ -214,6 +214,14 @@ const chatManager = new ChatManager({
     const catalog = state.health && state.health.available_models;
     return catalog && Array.isArray(catalog[agentType]) ? catalog[agentType] : [];
   },
+  async onSessionForked(forkedSession) {
+    if (!forkedSession || !forkedSession.id) {
+      return;
+    }
+    await refreshFleet();
+    await selectWorktree(forkedSession.worktree_id || state.activeWorktreeId, forkedSession.id);
+    showToast(`Forked to "${forkedSession.title || forkedSession.agent_type}"`, "success");
+  },
   onStatus(sessionId, status, exitCode) {
     applySessionStatus(sessionId, status, exitCode);
   },

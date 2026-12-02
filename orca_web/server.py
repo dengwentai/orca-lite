@@ -308,6 +308,64 @@ class OrcaApp:
             self.cleanup_attachment_file(str(disk_path))
             raise
 
+    def clone_attachment_for_session(
+        self,
+        source_attachment_id: str,
+        target_session_id: str,
+        expected_source_session_id: Optional[str] = None,
+    ) -> Optional[Attachment]:
+        source = self.store.get_attachment(source_attachment_id)
+        if source is None:
+            return None
+        if expected_source_session_id and source.session_id != expected_source_session_id:
+            return None
+        src_path = Path(source.disk_path)
+        if not src_path.is_file():
+            return None
+        ext = _ALLOWED_IMAGE_TYPES.get(source.media_type) or src_path.suffix or ".png"
+        new_id = uuid.uuid4().hex[:12]
+        session_dir = self.attachments_dir / target_session_id
+        self.attachments_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.attachments_dir, 0o700)
+            os.chmod(session_dir, 0o700)
+        except OSError:
+            pass
+        dst_path = session_dir / f"{new_id}{ext}"
+        try:
+            with open(src_path, "rb") as src_fh:
+                fd = os.open(str(dst_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    dst_fh = os.fdopen(fd, "wb")
+                except Exception:
+                    os.close(fd)
+                    raise
+                with dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+                    dst_fh.flush()
+            try:
+                os.chmod(dst_path, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            self.cleanup_attachment_file(str(dst_path))
+            return None
+        cloned = Attachment(
+            id=new_id,
+            session_id=target_session_id,
+            filename=source.filename,
+            media_type=source.media_type,
+            size=source.size,
+            disk_path=str(dst_path),
+            created_at=utc_now_iso(),
+        )
+        try:
+            return self.store.create_attachment(cloned)
+        except Exception:
+            self.cleanup_attachment_file(str(dst_path))
+            raise
+
     def cleanup_attachment_file(self, disk_path: str) -> None:
         if not disk_path:
             return
@@ -1292,6 +1350,26 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 raise ValidationError("message_id is required")
             result = app.chat_manager.rewind_session(sid, message_id.strip())
             self._send_json(HTTPStatus.OK, result)
+            return
+
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "fork" and method == "POST":
+            sid = parts[2]
+            body = self._read_json_body()
+            turn_message_id = body.get("turn_message_id")
+            if turn_message_id is not None and not isinstance(turn_message_id, str):
+                raise ValidationError("turn_message_id must be a string")
+            title = body.get("title")
+            if title is not None and not isinstance(title, str):
+                raise ValidationError("title must be a string")
+            result = app.chat_manager.fork_session(
+                sid,
+                turn_message_id=turn_message_id,
+                title=title,
+                clone_attachment=app.clone_attachment_for_session,
+                cleanup_attachments=app.cleanup_session_attachments,
+            )
+            app.broadcast_sessions_changed()
+            self._send_json(HTTPStatus.CREATED, result)
             return
 
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "interrupt" and method == "POST":
