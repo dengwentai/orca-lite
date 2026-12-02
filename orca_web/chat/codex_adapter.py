@@ -470,7 +470,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self,
         item: Dict[str, Any],
         item_id: str = "",
-        allow_empty_plan: bool = False,
+        allow_empty_text: bool = False,
     ) -> Tuple[str, str, Dict[str, Any]]:
         itype = str(item.get("type") or "")
         cwd = self._session.record.cwd
@@ -636,12 +636,14 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             summary = _summarize_tool_call("Read", {"path": path}, cwd=cwd)
             return "tool_use", summary, _build_tool_metadata("imageView", {"path": path}, cwd, summary)
         if itype == "reasoning":
-            return "thinking", _extract_text_blocks(item.get("summary") or item.get("text") or item.get("content")), {}
+            reasoning_text = _extract_text_blocks(item.get("summary") or item.get("text") or item.get("content"))
+            return ("thinking", reasoning_text, {}) if (reasoning_text.strip() or allow_empty_text) else ("skip", "", {})
         if itype == "plan":
             plan_text = _extract_text_blocks(item.get("text") or item.get("content"))
-            return ("plan", plan_text, {}) if (plan_text.strip() or allow_empty_plan) else ("skip", "", {})
+            return ("plan", plan_text, {}) if (plan_text.strip() or allow_empty_text) else ("skip", "", {})
         if itype == "agentMessage":
-            return "text", _extract_text_blocks(item.get("text") or item.get("content")), {}
+            msg_text = _extract_text_blocks(item.get("text") or item.get("content"))
+            return ("text", msg_text, {}) if (msg_text.strip() or allow_empty_text) else ("skip", "", {})
         fallback_text = _extract_text_blocks(item.get("text") or item.get("content"))
         if not fallback_text.strip():
             return "skip", "", {}
@@ -749,7 +751,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 return
             raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
             scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
-            kind, content, meta = self._summarize_codex_item(item, item_id=scoped_id, allow_empty_plan=True)
+            kind, content, meta = self._summarize_codex_item(item, item_id=scoped_id, allow_empty_text=False)
             if kind == "skip":
                 return
             if is_child_thread:
@@ -778,6 +780,10 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
             delta = str(params.get("delta") or params.get("text") or "")
             if not delta:
+                return
+            with self._state_lock:
+                already_exists = scoped_id in self._item_msgs
+            if not already_exists and not delta.strip():
                 return
             child_meta = {"parent_tool_use_id": child_parent_call_id} if is_child_thread else None
             entry = self._ensure_item_message(
@@ -843,7 +849,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             with self._state_lock:
                 has_existing = scoped_id in self._item_msgs
             kind, content, meta = self._summarize_codex_item(
-                item, item_id=scoped_id, allow_empty_plan=has_existing
+                item, item_id=scoped_id, allow_empty_text=has_existing
             )
             if kind == "skip":
                 return
@@ -1173,6 +1179,8 @@ class CodexExecAdapter(_BaseChatAdapter):
                 self._session.update_message(
                     existing_id, content=content, metadata=meta or None, status=status
                 )
+            elif kind in ("text", "thinking") and not content.strip():
+                return False
             else:
                 msg = self._session.append_message(
                     role="assistant", kind=kind, content=content, metadata=meta, status=status

@@ -556,6 +556,9 @@ export function renderMessageItemHtml(
   }
 
   if (msg.kind === "thinking") {
+    if (!String(msg.content || "").trim()) {
+      return "";
+    }
     const isOpen = isExpanded(msg.id, false);
     const heading = msg.status === "streaming" ? "Thinking..." : "Thought process";
     return `
@@ -576,6 +579,9 @@ export function renderMessageItemHtml(
   }
 
   if (msg.kind === "plan") {
+    if (!String(msg.content || "").trim()) {
+      return "";
+    }
     const defaultOpen = !isIntermediate;
     const isOpen = isExpanded(msg.id, defaultOpen);
     const meta = msg.metadata || {};

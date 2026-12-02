@@ -375,17 +375,18 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 if prev_blk is not None:
                     self._session.update_message(prev_blk["msg_id"], content=prev_blk["content"], status="done")
                 initial = str(cb.get("text" if cb_type == "text" else "thinking") or "")
-                msg = self._session.append_message(
-                    role="assistant",
-                    kind=cb_type,
-                    content=initial,
-                    metadata=child_meta,
-                    status="streaming",
-                )
-                with self._state_lock:
-                    self._stream_blocks[block_key] = {"msg_id": msg.id, "kind": cb_type, "content": initial}
-                    bucket = self._turn_streamed.setdefault(parent_id, {"text": [], "thinking": []})
-                    bucket[cb_type].append(msg.id)
+                if initial.strip():
+                    msg = self._session.append_message(
+                        role="assistant",
+                        kind=cb_type,
+                        content=initial,
+                        metadata=child_meta,
+                        status="streaming",
+                    )
+                    with self._state_lock:
+                        self._stream_blocks[block_key] = {"msg_id": msg.id, "kind": cb_type, "content": initial}
+                        bucket = self._turn_streamed.setdefault(parent_id, {"text": [], "thinking": []})
+                        bucket[cb_type].append(msg.id)
             elif cb_type == "tool_use":
                 tool_id = str(cb.get("id") or _new_id())
                 tool_name = str(cb.get("name") or "tool")
@@ -423,6 +424,8 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             with self._state_lock:
                 blk = self._stream_blocks.get(block_key)
             if blk is None:
+                if not chunk.strip():
+                    return
                 msg = self._session.append_message(
                     role="assistant",
                     kind=kind,
@@ -491,6 +494,8 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             btype = block.get("type")
             if btype == "thinking":
                 text_val = str(block.get("thinking") or "")
+                if not text_val.strip():
+                    continue
                 if thinking_idx < len(streamed_thinking):
                     msg_id = streamed_thinking[thinking_idx]
                     thinking_idx += 1
@@ -500,12 +505,14 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                         metadata=self._merge_assistant_meta(msg_id, uuid_str, parent_id),
                         status="done",
                     )
-                elif text_val:
+                else:
                     self._session.append_message(
                         role="assistant", kind="thinking", content=text_val, metadata=base_meta, status="done"
                     )
             elif btype == "text":
                 text_val = str(block.get("text") or "")
+                if not text_val.strip():
+                    continue
                 if text_idx < len(streamed_text):
                     msg_id = streamed_text[text_idx]
                     text_idx += 1
@@ -515,7 +522,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                         metadata=self._merge_assistant_meta(msg_id, uuid_str, parent_id),
                         status="done",
                     )
-                elif text_val:
+                else:
                     self._session.append_message(
                         role="assistant", kind="text", content=text_val, metadata=base_meta, status="done"
                     )

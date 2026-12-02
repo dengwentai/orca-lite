@@ -20,6 +20,19 @@ export function isSubagentToolMessage(msg) {
   return name === "agent" || name === "task" || name === "collabagenttoolcall";
 }
 
+function isEmptyStreamMessage(msg) {
+  if (!msg) {
+    return true;
+  }
+  if (msg.kind === "thinking" || msg.kind === "plan") {
+    return !String(msg.content || "").trim();
+  }
+  if (msg.role === "assistant" && msg.kind === "text") {
+    return !String(msg.content || "").trim();
+  }
+  return false;
+}
+
 export function extractTurnAnchorLabel(turn) {
   const index = turn && Number.isFinite(turn.index) ? turn.index : 1;
   const userMsg = turn ? turn.userMessage : null;
@@ -184,7 +197,7 @@ export function groupMessagesIntoTurns(messages, { isActiveSession = false } = {
     if (!parentKey || !toolUseIds.has(parentKey)) {
       continue;
     }
-    if (msg.role === "assistant" && msg.kind === "text" && msg.status !== "streaming" && !String(msg.content || "").trim()) {
+    if (isEmptyStreamMessage(msg)) {
       nestedChildIds.add(msg.id);
       continue;
     }
@@ -208,7 +221,7 @@ export function groupMessagesIntoTurns(messages, { isActiveSession = false } = {
     if (msg.kind === "tool_result" && pairedResultIds.has(msg.id)) {
       continue;
     }
-    if (msg.role === "assistant" && msg.kind === "text" && msg.status !== "streaming" && !String(msg.content || "").trim()) {
+    if (isEmptyStreamMessage(msg)) {
       continue;
     }
 

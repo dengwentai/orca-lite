@@ -4427,6 +4427,142 @@ for raw in sys.stdin:
             ws.close()
             self.request("DELETE", f"/api/sessions/{sid}")
 
+    def test_empty_reasoning_thinking_plan_and_text_items_are_not_persisted(self) -> None:
+        _write_executable(
+            self.fake_bin / "codex",
+            """#!/usr/bin/python3
+import json, sys
+
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.180.0", flush=True)
+    sys.exit(0)
+if sys.argv[1:] == ["app-server", "--help"]:
+    print("Usage: codex app-server", flush=True)
+    sys.exit(0)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"serverInfo": {"name": "codex"}}})
+    elif method == "thread/start":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": "thr_empty_1", "model": "gpt-5.4"}}})
+    elif method == "turn/start":
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"turn": {"id": "turn_empty_1"}}})
+        emit({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "thr_empty_1", "turn": {"id": "turn_empty_1"}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_empty_1", "item": {"id": "rs_empty_1", "type": "reasoning", "summary": [], "content": []}}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_empty_1", "item": {"id": "rs_empty_1", "type": "reasoning", "summary": [], "content": []}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_empty_1", "item": {"id": "rs_ws_2", "type": "reasoning", "summary": []}}})
+        emit({"jsonrpc": "2.0", "method": "item/reasoning/summaryTextDelta", "params": {"threadId": "thr_empty_1", "itemId": "rs_ws_2", "delta": "   \\n"}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_empty_1", "item": {"id": "rs_ws_2", "type": "reasoning", "summary": []}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_empty_1", "item": {"id": "rs_real_3", "type": "reasoning", "summary": []}}})
+        emit({"jsonrpc": "2.0", "method": "item/reasoning/summaryTextDelta", "params": {"threadId": "thr_empty_1", "itemId": "rs_real_3", "delta": "Real thought"}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_empty_1", "item": {"id": "rs_real_3", "type": "reasoning", "summary": [{"text": "Real thought"}]}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_empty_1", "item": {"id": "pl_empty", "type": "plan"}}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_empty_1", "item": {"id": "pl_empty", "type": "plan", "text": ""}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_empty_1", "item": {"id": "am_empty", "type": "agentMessage"}}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_empty_1", "item": {"id": "am_empty", "type": "agentMessage", "text": "   "}}})
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "thr_empty_1", "item": {"id": "am_real", "type": "agentMessage"}}})
+        emit({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": "thr_empty_1", "itemId": "am_real", "delta": "Final answer"}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "thr_empty_1", "item": {"id": "am_real", "type": "agentMessage", "text": "Final answer"}}})
+        emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "thr_empty_1", "turn": {"id": "turn_empty_1", "status": "completed"}}})
+""",
+        )
+        st, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "codex"},
+        )
+        self.assertEqual(st, 201)
+        sid = created["session"]["id"]
+        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
+        try:
+            ws.recv_json(timeout=3.0)
+            self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Check empty reasoning"})
+            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
+            msgs = state["messages"]
+            thinkings = [m for m in msgs if m["kind"] == "thinking"]
+            self.assertEqual([m["content"] for m in thinkings], ["Real thought"])
+            plans = [m for m in msgs if m["kind"] == "plan"]
+            self.assertEqual(plans, [])
+            asst_texts = [m for m in msgs if m["role"] == "assistant" and m["kind"] == "text"]
+            self.assertEqual([m["content"] for m in asst_texts], ["Final answer"])
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
+        _write_executable(
+            self.fake_bin / "claude",
+            """#!/usr/bin/python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg.get("request_id", ""), "response": {}}})
+        continue
+    if msg.get("type") == "user":
+        emit({"type": "system", "subtype": "init", "session_id": "cl_empty_1", "model": "claude-sonnet-4-6"})
+        emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+        emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "thinking", "thinking": ""}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "thinking_delta", "thinking": "Kept thought"}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 1}})
+        emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "Claude answer"}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 2}})
+        emit({
+            "type": "assistant",
+            "uuid": "u_empty_cl_1",
+            "message": {
+                "content": [
+                    {"type": "thinking", "thinking": ""},
+                    {"type": "thinking", "thinking": "Kept thought"},
+                    {"type": "text", "text": "Claude answer"},
+                ]
+            },
+        })
+        emit({"type": "result", "session_id": "cl_empty_1", "is_error": False})
+""",
+        )
+        st_cl, _, created_cl = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
+        )
+        self.assertEqual(st_cl, 201)
+        cl_sid = created_cl["session"]["id"]
+        ws_cl = RawWSClient(self.host, self.port, f"/ws/chat/{cl_sid}?token={self.auth_token}")
+        try:
+            ws_cl.recv_json(timeout=3.0)
+            self.request("POST", f"/api/sessions/{cl_sid}/messages", body={"text": "Check claude empty thinking"})
+            self.drain_until(ws_cl, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
+            _, _, cl_state = self.request("GET", f"/api/sessions/{cl_sid}/messages")
+            cl_msgs = cl_state["messages"]
+            cl_thinkings = [m for m in cl_msgs if m["kind"] == "thinking"]
+            self.assertEqual([m["content"] for m in cl_thinkings], ["Kept thought"])
+            cl_texts = [m for m in cl_msgs if m["role"] == "assistant" and m["kind"] == "text"]
+            self.assertEqual([m["content"] for m in cl_texts], ["Claude answer"])
+        finally:
+            ws_cl.close()
+            self.request("DELETE", f"/api/sessions/{cl_sid}")
+
 
 if __name__ == "__main__":
     unittest.main()
