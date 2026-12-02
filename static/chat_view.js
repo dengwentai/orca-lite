@@ -50,6 +50,17 @@ const EDIT_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" heig
 const BASH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
 const SEARCH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"></circle><path d="M10.2 10.2L13.5 13.5"></path></svg>`;
 const SPINNER_SVG = `<svg class="chat-spinner-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg>`;
+const IMAGE_ICON_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.6"></rect><circle cx="5.5" cy="6.2" r="1"></circle><path d="M2.5 11.4l3.1-3.1 2.2 2.2 2.3-2.3 3.4 3.2"></path></svg>`;
+
+const MAX_ATTACHMENTS_PER_MESSAGE = 6;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const MEDIA_TYPE_EXT = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
 
 const COMPOSER_IDLE_PLACEHOLDER = "Ask anything, @ to mention files, / for commands...";
 const COMPOSER_STEER_PLACEHOLDER = "Steer agent mid-turn (Enter to steer)...";
@@ -61,6 +72,91 @@ const MERMAID_CACHE_MAX = 120;
 let mermaidRenderSeq = 0;
 let mermaidInitTheme = null;
 let mermaidRenderChain = Promise.resolve();
+let activeLightboxCleanup = null;
+
+function normalizeImageType(rawType) {
+  const clean = String(rawType || "").trim().toLowerCase();
+  if (clean === "image/jpg") {
+    return "image/jpeg";
+  }
+  return clean;
+}
+
+function defaultFilenameForMediaType(mediaType) {
+  const ext = MEDIA_TYPE_EXT[mediaType] || "png";
+  return `pasted-image.${ext}`;
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Failed to read image file"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function closeImageLightbox() {
+  if (activeLightboxCleanup) {
+    activeLightboxCleanup();
+    activeLightboxCleanup = null;
+  }
+}
+
+function openImageLightbox(src, filename = "Image") {
+  if (!src || typeof document === "undefined") {
+    return;
+  }
+  closeImageLightbox();
+
+  const overlay = document.createElement("div");
+  overlay.className = "image-lightbox-overlay";
+  overlay.dataset.testid = "image-lightbox";
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
+  overlay.setAttribute("aria-label", filename || "Image preview");
+  overlay.innerHTML = `
+    <div class="image-lightbox-card">
+      <div class="image-lightbox-header">
+        <span class="image-lightbox-filename mono">${escapeHtml(filename || "Image")}</span>
+        <button
+          type="button"
+          class="image-lightbox-close"
+          data-action="close-lightbox"
+          data-testid="image-lightbox-close"
+          title="Close (Esc)"
+          aria-label="Close preview"
+        >&times;</button>
+      </div>
+      <div class="image-lightbox-body">
+        <img src="${escapeHtml(src)}" alt="${escapeHtml(filename || "Image")}" class="image-lightbox-img">
+      </div>
+    </div>
+  `;
+
+  const onKeyDown = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeImageLightbox();
+    }
+  };
+  const onClick = (event) => {
+    if (event.target === overlay || event.target.closest('[data-action="close-lightbox"]')) {
+      closeImageLightbox();
+    }
+  };
+
+  overlay.addEventListener("click", onClick);
+  document.addEventListener("keydown", onKeyDown, true);
+  document.body.appendChild(overlay);
+
+  activeLightboxCleanup = () => {
+    overlay.removeEventListener("click", onClick);
+    document.removeEventListener("keydown", onKeyDown, true);
+    overlay.remove();
+  };
+}
 
 function getDocumentTheme() {
   return typeof document !== "undefined" && document.documentElement.dataset.theme === "light"
@@ -267,6 +363,8 @@ export class ChatPane {
     this.messages = [];
     this.pendingApprovals = new Map();
     this.submittingApprovals = new Set();
+    this.pendingAttachments = [];
+    this.dragDepth = 0;
     this.expandedIds = new Set();
     this.connectionState = "connecting";
     this.theme = getDocumentTheme();
@@ -297,6 +395,10 @@ export class ChatPane {
 
     this.timelineEl = this.hostEl.querySelector('[data-role="timeline"]');
     this.mentionMenuEl = this.hostEl.querySelector('[data-role="mention-menu"]');
+    this.composerCardEl = this.hostEl.querySelector('[data-role="composer-card"]');
+    this.attachmentStripEl = this.hostEl.querySelector('[data-role="attachment-strip"]');
+    this.attachImageBtn = this.hostEl.querySelector('[data-testid="chat-attach-image-btn"]');
+    this.attachmentInputEl = this.hostEl.querySelector('[data-role="attachment-input"]');
     this.composerInput = this.hostEl.querySelector('[data-testid="chat-composer-input"]');
     this.permissionSelect = this.hostEl.querySelector('[data-testid="chat-permission-select"]');
     this.modelBtnEl = this.hostEl.querySelector('[data-testid="chat-model-btn"]');
@@ -327,7 +429,8 @@ export class ChatPane {
       <div class="chat-timeline" data-role="timeline" data-testid="chat-timeline"></div>
       <div class="chat-composer-dock">
         <div class="chat-mention-menu hidden" data-role="mention-menu" data-testid="chat-mention-menu"></div>
-        <div class="chat-composer-card">
+        <div class="chat-composer-card" data-role="composer-card">
+          <div class="chat-attachment-strip hidden" data-role="attachment-strip" data-testid="chat-attachment-strip"></div>
           <textarea
             class="chat-composer-input"
             rows="1"
@@ -343,6 +446,22 @@ export class ChatPane {
                 title="Mention file (@)"
                 aria-label="Mention file"
               >+</button>
+              <button
+                type="button"
+                class="chat-tool-btn"
+                data-action="attach-image"
+                data-testid="chat-attach-image-btn"
+                title="Attach image (PNG, JPEG, WEBP, GIF)"
+                aria-label="Attach image"
+              >${IMAGE_ICON_SVG}</button>
+              <input
+                type="file"
+                class="hidden"
+                data-role="attachment-input"
+                data-testid="chat-attachment-input"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                multiple
+              />
               <label class="chat-perm-wrap" title="Permission mode">
                 ${SHIELD_SVG}
                 <select
@@ -427,6 +546,169 @@ export class ChatPane {
     return this.isTurnActive() || this.rewinding;
   }
 
+  hasUploadingAttachments() {
+    return this.pendingAttachments.some((att) => att.uploading);
+  }
+
+  renderAttachmentStrip() {
+    if (!this.attachmentStripEl) {
+      return;
+    }
+    if (this.pendingAttachments.length === 0) {
+      this.attachmentStripEl.classList.add("hidden");
+      this.attachmentStripEl.innerHTML = "";
+      return;
+    }
+    this.attachmentStripEl.classList.remove("hidden");
+    this.attachmentStripEl.innerHTML = this.pendingAttachments
+      .map((att) => {
+        const src = escapeHtml(att.url || att.previewUrl || "");
+        const filename = escapeHtml(att.filename || "image");
+        const uploadingClass = att.uploading ? " is-uploading" : "";
+        const spinnerHtml = att.uploading
+          ? `<span class="chat-attachment-uploading" aria-label="Uploading">${SPINNER_SVG}</span>`
+          : "";
+        return `
+          <div class="chat-attachment-chip${uploadingClass}" data-testid="chat-attachment-chip" title="${filename}">
+            <img
+              src="${src}"
+              alt="${filename}"
+              class="chat-attachment-thumb"
+              data-action="preview-image"
+              data-src="${src}"
+              data-filename="${filename}"
+            >
+            ${spinnerHtml}
+            <button
+              type="button"
+              class="chat-attachment-remove"
+              data-action="remove-attachment"
+              data-temp-id="${escapeHtml(att.tempId)}"
+              data-attachment-id="${escapeHtml(att.id || "")}"
+              data-testid="chat-attachment-remove"
+              title="Remove ${filename}"
+              aria-label="Remove ${filename}"
+            >&times;</button>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async attachImageFiles(rawFiles) {
+    if (this.disposed || this.rewinding) {
+      return;
+    }
+    const files = Array.from(rawFiles || []).filter(Boolean);
+    if (files.length === 0) {
+      return;
+    }
+    for (const file of files) {
+      if (this.pendingAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(`Maximum ${MAX_ATTACHMENTS_PER_MESSAGE} images per message`, "info");
+        }
+        break;
+      }
+      const mediaType = normalizeImageType(file.type);
+      if (!ALLOWED_IMAGE_TYPES.has(mediaType)) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast("Only PNG, JPEG, WEBP, or GIF images are supported", "error");
+        }
+        continue;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(`Image exceeds 10 MB limit (${file.name || "image"})`, "error");
+        }
+        continue;
+      }
+      const filename =
+        (typeof file.name === "string" && file.name.trim()) || defaultFilenameForMediaType(mediaType);
+      const tempId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      let dataUrl = "";
+      try {
+        dataUrl = await readFileAsDataUrl(file);
+      } catch (err) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(err.message || "Failed to read image", "error");
+        }
+        continue;
+      }
+      if (this.disposed) {
+        return;
+      }
+      if (this.pendingAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(`Maximum ${MAX_ATTACHMENTS_PER_MESSAGE} images per message`, "info");
+        }
+        break;
+      }
+      const commaIdx = dataUrl.indexOf(",");
+      const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+      const entry = {
+        tempId,
+        id: "",
+        filename,
+        media_type: mediaType,
+        size: file.size || 0,
+        url: "",
+        previewUrl: dataUrl,
+        uploading: true,
+      };
+      this.pendingAttachments.push(entry);
+      this.renderAttachmentStrip();
+      this.syncComposerControls();
+      this.uploadPendingAttachment(entry, dataBase64);
+    }
+  }
+
+  async uploadPendingAttachment(entry, dataBase64) {
+    try {
+      const res = await api.uploadSessionAttachment(this.sessionId, {
+        filename: entry.filename,
+        media_type: entry.media_type,
+        data_base64: dataBase64,
+      });
+      const uploaded = (res && (res.attachment || res)) || {};
+      const stillPending = this.pendingAttachments.find((a) => a.tempId === entry.tempId);
+      if (this.disposed || !stillPending) {
+        if (uploaded.id) {
+          api.deleteAttachment(uploaded.id).catch(() => {});
+        }
+        return;
+      }
+      stillPending.id = String(uploaded.id || "");
+      stillPending.filename = uploaded.filename || stillPending.filename;
+      stillPending.media_type = uploaded.media_type || stillPending.media_type;
+      stillPending.size = uploaded.size ?? stillPending.size;
+      stillPending.url = uploaded.url || stillPending.previewUrl;
+      stillPending.uploading = false;
+      this.renderAttachmentStrip();
+      this.syncComposerControls();
+    } catch (err) {
+      this.pendingAttachments = this.pendingAttachments.filter((a) => a.tempId !== entry.tempId);
+      this.renderAttachmentStrip();
+      this.syncComposerControls();
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message || "Failed to upload image", "error");
+      }
+    }
+  }
+
+  removePendingAttachment(tempId) {
+    const idx = this.pendingAttachments.findIndex((a) => a.tempId === tempId);
+    if (idx === -1) {
+      return;
+    }
+    const [removed] = this.pendingAttachments.splice(idx, 1);
+    this.renderAttachmentStrip();
+    this.syncComposerControls();
+    if (removed && removed.id) {
+      api.deleteAttachment(removed.id).catch(() => {});
+    }
+  }
+
   syncComposerControls() {
     const mode = this.session.permission_mode || "default";
     if (this.permissionSelect && this.permissionSelect.value !== mode) {
@@ -438,10 +720,18 @@ export class ChatPane {
         wrap.dataset.perm = mode;
       }
     }
+    const configuredModel = String(this.session.model || "").trim();
+    const resolvedModel = String(this.session.resolved_model || "").trim();
     if (this.modelLabelEl) {
-      const modelEntry = this.findModelEntry(this.session.model);
-      const shortModel =
-        (modelEntry && modelEntry.display_name) || compactModelLabel(this.session.model) || "Default";
+      let shortModel = "Default";
+      if (configuredModel) {
+        const modelEntry = this.findModelEntry(configuredModel);
+        shortModel = (modelEntry && modelEntry.display_name) || compactModelLabel(configuredModel) || configuredModel;
+      } else if (resolvedModel) {
+        const resolvedEntry = this.findModelEntry(resolvedModel);
+        const resolvedLabel = (resolvedEntry && resolvedEntry.display_name) || compactModelLabel(resolvedModel);
+        shortModel = resolvedLabel ? `Default (${resolvedLabel})` : "Default";
+      }
       const effort = String(this.session.reasoning_effort || "").trim();
       this.modelLabelEl.textContent = effort ? `${shortModel} · ${effort}` : shortModel;
     }
@@ -449,6 +739,7 @@ export class ChatPane {
     const isNeedsInput = this.session.status === "needs_input";
     const isTurnActive = this.isTurnActive();
     const isBusy = this.isBusy();
+    const isUploading = this.hasUploadingAttachments();
     if (this.composerInput) {
       this.composerInput.disabled = this.rewinding;
       this.composerInput.placeholder = isRunning
@@ -457,6 +748,9 @@ export class ChatPane {
           ? COMPOSER_APPROVAL_PLACEHOLDER
           : COMPOSER_IDLE_PLACEHOLDER;
     }
+    if (this.attachImageBtn) {
+      this.attachImageBtn.disabled = this.rewinding;
+    }
     if (this.modelBtnEl) {
       this.modelBtnEl.disabled = isBusy;
       const effortNote = this.session.reasoning_effort ? ` · effort: ${this.session.reasoning_effort}` : "";
@@ -464,24 +758,30 @@ export class ChatPane {
         ? "Rewinding conversation..."
         : isTurnActive
           ? "Wait for current turn to finish or Stop to switch model"
-          : this.session.model
-            ? `Model: ${this.session.model}${effortNote} (click to configure)`
-            : `Using CLI default model${effortNote} (click to configure)`;
+          : configuredModel
+            ? `Model: ${configuredModel}${effortNote} (click to configure)`
+            : resolvedModel
+              ? `Using CLI default (${resolvedModel})${effortNote} (click to configure)`
+              : `Using CLI default model${effortNote} (click to configure)`;
       if (isBusy && this.modelMenuOpen) {
         this.closeModelMenu();
       }
     }
     if (this.steerBtn) {
       this.steerBtn.classList.toggle("hidden", !isRunning);
-      this.steerBtn.disabled = this.rewinding;
+      this.steerBtn.disabled = this.rewinding || isUploading;
     }
     if (this.submitBtn) {
       this.submitBtn.classList.toggle("is-stop", isTurnActive);
       this.submitBtn.dataset.testid = isTurnActive ? "chat-stop-btn" : "chat-send-btn";
-      this.submitBtn.title = isTurnActive ? "Stop current turn" : "Send message (Enter)";
+      this.submitBtn.title = isTurnActive
+        ? "Stop current turn"
+        : isUploading
+          ? "Uploading image..."
+          : "Send message (Enter)";
       this.submitBtn.setAttribute("aria-label", isTurnActive ? "Stop current turn" : "Send message");
       this.submitBtn.innerHTML = isTurnActive ? STOP_SQUARE_SVG : SEND_ARROW_SVG;
-      this.submitBtn.disabled = this.rewinding;
+      this.submitBtn.disabled = this.rewinding || (!isTurnActive && isUploading);
     }
   }
 
@@ -517,59 +817,164 @@ export class ChatPane {
     }
   }
 
-  async sendText(rawText) {
+  async submitFromComposer(mode) {
     if (this.rewinding) {
-      return;
+      return false;
     }
     if (this.session.status === "needs_input") {
       if (this.callbacks.onToast) {
         this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
       }
-      return;
+      return false;
+    }
+    if (this.hasUploadingAttachments()) {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast("Wait for image upload to finish", "info");
+      }
+      return false;
+    }
+    const prevRawText = this.composerInput ? this.composerInput.value : "";
+    const text = prevRawText.trim();
+    const readyAttachments = this.pendingAttachments.filter((a) => !a.uploading && a.id);
+    const attachmentIds = readyAttachments.map((a) => a.id);
+    if (!text && attachmentIds.length === 0) {
+      if (this.composerInput) {
+        this.composerInput.focus();
+      }
+      return false;
+    }
+    const prevAttachments = [...this.pendingAttachments];
+    if (this.composerInput) {
+      this.composerInput.value = "";
+      this.autoResizeInput();
+    }
+    this.pendingAttachments = [];
+    this.renderAttachmentStrip();
+    this.syncComposerControls();
+
+    const ok =
+      mode === "steer"
+        ? await this.steerText(text, { attachmentIds })
+        : await this.sendText(text, { attachmentIds });
+
+    if (!ok && !this.disposed) {
+      if (this.composerInput && !this.composerInput.value) {
+        this.composerInput.value = prevRawText;
+        this.autoResizeInput();
+      }
+      if (prevAttachments.length > 0) {
+        const existingTempIds = new Set(this.pendingAttachments.map((a) => a.tempId));
+        const restored = prevAttachments.filter((a) => !existingTempIds.has(a.tempId));
+        this.pendingAttachments = [...restored, ...this.pendingAttachments];
+        this.renderAttachmentStrip();
+        this.syncComposerControls();
+      }
+    }
+    return ok;
+  }
+
+  async sendText(rawText, { attachmentIds = [] } = {}) {
+    if (this.rewinding) {
+      return false;
+    }
+    if (this.session.status === "needs_input") {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
+      }
+      return false;
     }
     if (this.session.status === "running") {
-      return;
+      return false;
     }
     const text = String(rawText ?? "").trim();
-    if (!text) {
-      return;
+    const cleanAttachmentIds = Array.isArray(attachmentIds)
+      ? attachmentIds.filter((id) => typeof id === "string" && id.trim())
+      : [];
+    if (!text && cleanAttachmentIds.length === 0) {
+      return false;
     }
     this.closeMentionMenu();
     this.pinnedToBottom = true;
     const permission_mode = this.permissionSelect ? this.permissionSelect.value : this.session.permission_mode;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "send", text, permission_mode }));
-      return;
+      try {
+        const payload = { type: "send", text, permission_mode };
+        if (cleanAttachmentIds.length > 0) {
+          payload.attachment_ids = cleanAttachmentIds;
+        }
+        this.ws.send(JSON.stringify(payload));
+        return true;
+      } catch (err) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(err.message || "Failed to send message", "error");
+        }
+        return false;
+      }
     }
     try {
-      await api.sendChatMessage(this.sessionId, { text, permission_mode });
+      const body = { text, permission_mode };
+      if (cleanAttachmentIds.length > 0) {
+        body.attachment_ids = cleanAttachmentIds;
+      }
+      await api.sendChatMessage(this.sessionId, body);
+      return true;
     } catch (err) {
       if (this.callbacks.onToast) {
         this.callbacks.onToast(err.message, "error");
       }
+      return false;
     }
   }
 
-  async steerText(rawText) {
-    if (this.rewinding || this.session.status !== "running") {
-      return;
+  async steerText(rawText, { attachmentIds = [] } = {}) {
+    if (this.rewinding) {
+      return false;
+    }
+    if (this.session.status === "needs_input") {
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
+      }
+      return false;
+    }
+    if (this.session.status !== "running") {
+      return false;
     }
     const text = String(rawText ?? "").trim();
-    if (!text) {
-      return;
+    const cleanAttachmentIds = Array.isArray(attachmentIds)
+      ? attachmentIds.filter((id) => typeof id === "string" && id.trim())
+      : [];
+    if (!text && cleanAttachmentIds.length === 0) {
+      return false;
     }
     this.closeMentionMenu();
     this.pinnedToBottom = true;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "steer", text }));
-      return;
+      try {
+        const payload = { type: "steer", text };
+        if (cleanAttachmentIds.length > 0) {
+          payload.attachment_ids = cleanAttachmentIds;
+        }
+        this.ws.send(JSON.stringify(payload));
+        return true;
+      } catch (err) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(err.message || "Failed to steer message", "error");
+        }
+        return false;
+      }
     }
     try {
-      await api.steerChatMessage(this.sessionId, { text });
+      const body = { text };
+      if (cleanAttachmentIds.length > 0) {
+        body.attachment_ids = cleanAttachmentIds;
+      }
+      await api.steerChatMessage(this.sessionId, body);
+      return true;
     } catch (err) {
       if (this.callbacks.onToast) {
         this.callbacks.onToast(err.message, "error");
       }
+      return false;
     }
   }
 
@@ -763,6 +1168,95 @@ export class ChatPane {
       this.detectMentionTrigger();
     });
 
+    this.composerInput.addEventListener("paste", (event) => {
+      const data = event.clipboardData;
+      if (!data) {
+        return;
+      }
+      const imageFiles = [];
+      if (data.items && data.items.length > 0) {
+        for (const item of Array.from(data.items)) {
+          if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) {
+              imageFiles.push(file);
+            }
+          }
+        }
+      }
+      if (imageFiles.length === 0 && data.files && data.files.length > 0) {
+        for (const file of Array.from(data.files)) {
+          if (file && file.type && file.type.startsWith("image/")) {
+            imageFiles.push(file);
+          }
+        }
+      }
+      if (imageFiles.length === 0) {
+        return;
+      }
+      const plainText = data.getData("text/plain");
+      if (!plainText) {
+        event.preventDefault();
+      }
+      this.attachImageFiles(imageFiles);
+    });
+
+    if (this.composerCardEl) {
+      const hasDraggedFiles = (event) =>
+        Boolean(event.dataTransfer && Array.from(event.dataTransfer.types || []).includes("Files"));
+
+      this.composerCardEl.addEventListener("dragenter", (event) => {
+        if (!hasDraggedFiles(event)) {
+          return;
+        }
+        event.preventDefault();
+        this.dragDepth += 1;
+        this.composerCardEl.classList.add("is-drag-over");
+      });
+
+      this.composerCardEl.addEventListener("dragover", (event) => {
+        if (!hasDraggedFiles(event)) {
+          return;
+        }
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+        this.composerCardEl.classList.add("is-drag-over");
+      });
+
+      this.composerCardEl.addEventListener("dragleave", (event) => {
+        if (!hasDraggedFiles(event)) {
+          return;
+        }
+        this.dragDepth = Math.max(0, this.dragDepth - 1);
+        if (this.dragDepth === 0) {
+          this.composerCardEl.classList.remove("is-drag-over");
+        }
+      });
+
+      this.composerCardEl.addEventListener("drop", (event) => {
+        if (!hasDraggedFiles(event)) {
+          return;
+        }
+        event.preventDefault();
+        this.dragDepth = 0;
+        this.composerCardEl.classList.remove("is-drag-over");
+        const droppedFiles = event.dataTransfer ? Array.from(event.dataTransfer.files || []) : [];
+        if (droppedFiles.length > 0) {
+          this.attachImageFiles(droppedFiles);
+        }
+      });
+    }
+
+    if (this.attachmentInputEl) {
+      this.attachmentInputEl.addEventListener("change", () => {
+        const picked = Array.from(this.attachmentInputEl.files || []);
+        this.attachmentInputEl.value = "";
+        if (picked.length > 0) {
+          this.attachImageFiles(picked);
+        }
+      });
+    }
+
     this.composerInput.addEventListener("keydown", (event) => {
       if (this.mentionState.open) {
         if (event.key === "ArrowDown") {
@@ -800,26 +1294,7 @@ export class ChatPane {
 
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
-        if (this.rewinding) {
-          return;
-        }
-        if (this.session.status === "needs_input") {
-          if (this.callbacks.onToast) {
-            this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
-          }
-          return;
-        }
-        const value = this.composerInput.value.trim();
-        if (!value) {
-          return;
-        }
-        this.composerInput.value = "";
-        this.autoResizeInput();
-        if (this.session.status === "running") {
-          this.steerText(value);
-          return;
-        }
-        this.sendText(value);
+        this.submitFromComposer(this.session.status === "running" ? "steer" : "send");
       }
     });
 
@@ -832,6 +1307,35 @@ export class ChatPane {
     });
 
     this.hostEl.addEventListener("click", async (event) => {
+      const previewImg = event.target.closest('[data-action="preview-image"]');
+      if (previewImg) {
+        event.stopPropagation();
+        const src = previewImg.dataset.src || previewImg.getAttribute("src") || "";
+        const filename = previewImg.dataset.filename || previewImg.getAttribute("alt") || "Image";
+        if (src) {
+          openImageLightbox(src, filename);
+        }
+        return;
+      }
+
+      const removeAttBtn = event.target.closest('[data-action="remove-attachment"]');
+      if (removeAttBtn) {
+        event.stopPropagation();
+        const tempId = removeAttBtn.dataset.tempId;
+        if (tempId) {
+          this.removePendingAttachment(tempId);
+        }
+        return;
+      }
+
+      const attachBtn = event.target.closest('[data-action="attach-image"]');
+      if (attachBtn) {
+        if (!this.rewinding && this.attachmentInputEl) {
+          this.attachmentInputEl.click();
+        }
+        return;
+      }
+
       const triggerBtn = event.target.closest('[data-action="trigger-mention"]');
       if (triggerBtn) {
         if (this.rewinding) {
@@ -896,26 +1400,10 @@ export class ChatPane {
 
       const steerBtn = event.target.closest('[data-action="steer"]');
       if (steerBtn) {
-        if (this.rewinding) {
+        if (steerBtn.disabled) {
           return;
         }
-        if (this.session.status === "needs_input") {
-          if (this.callbacks.onToast) {
-            this.callbacks.onToast(APPROVAL_BLOCKED_TOAST, "info");
-          }
-          return;
-        }
-        if (this.session.status !== "running") {
-          return;
-        }
-        const value = this.composerInput.value.trim();
-        if (!value) {
-          this.composerInput.focus();
-          return;
-        }
-        this.composerInput.value = "";
-        this.autoResizeInput();
-        await this.steerText(value);
+        await this.submitFromComposer("steer");
         return;
       }
 
@@ -928,14 +1416,7 @@ export class ChatPane {
           await this.interruptTurn();
           return;
         }
-        const value = this.composerInput.value.trim();
-        if (!value) {
-          this.composerInput.focus();
-          return;
-        }
-        this.composerInput.value = "";
-        this.autoResizeInput();
-        await this.sendText(value);
+        await this.submitFromComposer("send");
       }
     });
 
@@ -1448,12 +1929,29 @@ export class ChatPane {
                 ${rewindDisabled ? "disabled" : ""}
               >↺ Rewind</button>
             </div>`;
+        const attachments = Array.isArray(meta.attachments) ? meta.attachments : [];
+        const attachmentsHtml =
+          attachments.length > 0
+            ? `<div class="chat-msg-attachments" data-testid="chat-msg-attachments">${attachments
+                .map((att) => {
+                  const url = escapeHtml(att.url || "");
+                  const filename = escapeHtml(att.filename || "image");
+                  return `<button type="button" class="chat-msg-thumb-btn" data-action="preview-image" data-src="${url}" data-filename="${filename}" title="${filename}"><img src="${url}" alt="${filename}" class="chat-msg-thumb" data-action="preview-image" data-src="${url}" data-filename="${filename}" loading="lazy"></button>`;
+                })
+                .join("")}</div>`
+            : "";
+        const hasTextContent = Boolean(String(msg.content || "").trim());
+        const textHtml =
+          hasTextContent || attachments.length === 0
+            ? `<div class="chat-user-content">${renderUserPrompt(msg.content || "")}</div>`
+            : "";
         parts.push(`
           <div class="chat-msg chat-msg-user${isSteered ? " is-steered" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-user">
             ${actionsHtml}
             <div class="chat-user-bubble">
               ${isSteered ? `<span class="chat-steered-tag" data-testid="chat-steered-tag">Steered</span>` : ""}
-              <div class="chat-user-content">${renderUserPrompt(msg.content || "")}</div>
+              ${attachmentsHtml}
+              ${textHtml}
             </div>
           </div>
         `);
@@ -1655,6 +2153,9 @@ export class ChatPane {
 
     const pending = [];
     for (const block of blocks) {
+      if (block.dataset.mermaidIncomplete === "1") {
+        continue;
+      }
       if (block.dataset.mermaidTheme === currentTheme && block.dataset.mermaidRendered === "1") {
         continue;
       }
@@ -1750,7 +2251,7 @@ export class ChatPane {
     const rawServer =
       this.callbacks.getAvailableModels ? this.callbacks.getAvailableModels(agentType) || [] : [];
     const savedCustom = loadSavedCustomModels(agentType);
-    const seen = new Set();
+    const seenKeys = new Set();
     const merged = [];
     const pushEntry = (raw) => {
       const entry =
@@ -1775,10 +2276,16 @@ export class ChatPane {
                 is_default: Boolean(raw.is_default),
               }
             : null;
-      if (!entry || !entry.id || seen.has(entry.id)) {
+      if (!entry || !entry.id) {
         return;
       }
-      seen.add(entry.id);
+      if (seenKeys.has(entry.id) || (entry.resolved_model && seenKeys.has(entry.resolved_model))) {
+        return;
+      }
+      seenKeys.add(entry.id);
+      if (entry.resolved_model) {
+        seenKeys.add(entry.resolved_model);
+      }
       merged.push(entry);
     };
     for (const m of rawServer) {
@@ -1798,11 +2305,13 @@ export class ChatPane {
     if (!target) {
       return null;
     }
-    return this.getModelEntries().find((m) => m.id === target || m.resolved_model === target) || null;
+    const entries = this.getModelEntries();
+    return entries.find((m) => m.id === target) || entries.find((m) => m.resolved_model === target) || null;
   }
 
   getSupportedEfforts(entries) {
-    const currentEntry = this.findModelEntry(this.session.model);
+    const currentEntry =
+      this.findModelEntry(this.session.model) || this.findModelEntry(this.session.resolved_model);
     if (currentEntry && currentEntry.supported_efforts.length > 0) {
       return currentEntry.supported_efforts;
     }
@@ -1828,19 +2337,29 @@ export class ChatPane {
       return;
     }
     const current = String(this.session.model || "").trim();
+    const resolvedModel = String(this.session.resolved_model || "").trim();
     const currentEffort = String(this.session.reasoning_effort || "").trim();
     const entries = this.getModelEntries();
     const supportedEfforts = this.getSupportedEfforts(entries);
+
+    let activeEntryIdx = -1;
+    if (current) {
+      activeEntryIdx = entries.findIndex((entry) => entry.id === current);
+      if (activeEntryIdx === -1) {
+        activeEntryIdx = entries.findIndex((entry) => entry.resolved_model === current);
+      }
+    }
 
     const itemsHtml = [
       `<button type="button" class="chat-model-option ${!current ? "active" : ""}" data-action="pick-model" data-model="" data-testid="model-option-default">
         <span class="chat-model-opt-label">
           <span class="chat-model-opt-name">Default (CLI config)</span>
+          ${!current && resolvedModel ? `<span class="chat-model-opt-raw mono">${escapeHtml(resolvedModel)}</span>` : ""}
         </span>
         <span class="chat-model-opt-check">${!current ? "✓" : ""}</span>
       </button>`,
-      ...entries.map((entry) => {
-        const isCurrent = current === entry.id || (Boolean(current) && current === entry.resolved_model);
+      ...entries.map((entry, idx) => {
+        const isCurrent = Boolean(current) && idx === activeEntryIdx;
         const subParts = [];
         if (entry.resolved_model && entry.resolved_model !== entry.display_name) {
           subParts.push(entry.resolved_model);
@@ -2057,12 +2576,20 @@ export class ChatManager {
     return false;
   }
 
-  sendText(sessionId, text) {
+  sendText(sessionId, text, options = {}) {
     const pane = this.panes.get(sessionId);
     if (pane) {
-      return pane.sendText(text);
+      return pane.sendText(text, options);
     }
-    return Promise.resolve();
+    return Promise.resolve(false);
+  }
+
+  steerText(sessionId, text, options = {}) {
+    const pane = this.panes.get(sessionId);
+    if (pane) {
+      return pane.steerText(text, options);
+    }
+    return Promise.resolve(false);
   }
 
   dispose(sessionId) {

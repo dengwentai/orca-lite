@@ -641,14 +641,18 @@ function renderInline(text) {
       return label;
     }
     if (isSafeExternalHref(unescapedHref)) {
-      return `<a class="md-link" href="${escapeHtml(unescapedHref)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      return stash(
+        `<a class="md-link" href="${escapeHtml(unescapedHref)}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      );
     }
     const localFile = parseLocalFileHref(unescapedHref);
     if (localFile) {
       const lineAttrs = localFile.lineStart
         ? ` data-line-start="${localFile.lineStart}" data-line-end="${localFile.lineEnd || localFile.lineStart}"`
         : "";
-      return `<button type="button" class="md-link md-file-link" data-action="open-file" data-path="${escapeHtml(localFile.path)}"${lineAttrs}>${label}</button>`;
+      return stash(
+        `<button type="button" class="md-link md-file-link" data-action="open-file" data-path="${escapeHtml(localFile.path)}"${lineAttrs}>${label}</button>`
+      );
     }
     return label;
   });
@@ -658,12 +662,24 @@ function renderInline(text) {
   html = html.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
 
-  html = html.replace(/\u0000PH(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)] ?? "");
+  for (let pass = 0; pass < 3 && html.includes("\u0000PH"); pass += 1) {
+    html = html.replace(/\u0000PH(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)] ?? "");
+  }
   return html;
 }
 
-function renderMermaidBlock(code) {
+function renderMermaidBlock(code, { closed = true } = {}) {
   const escapedSource = escapeHtml(code);
+  if (!closed) {
+    return `
+      <div class="md-mermaid-block md-mermaid-streaming" data-testid="md-mermaid-block" data-mermaid-incomplete="1" data-mermaid-source="${escapedSource}">
+        <div class="md-code-header md-mermaid-header">
+          <span class="md-code-lang">mermaid</span>
+        </div>
+        <pre class="md-pre md-mermaid-source" data-role="mermaid-source"><code>${escapedSource}</code></pre>
+      </div>
+    `;
+  }
   return `
     <div class="md-mermaid-block" data-testid="md-mermaid-block" data-mermaid-source="${escapedSource}">
       <div class="md-code-header md-mermaid-header">
@@ -679,9 +695,9 @@ function renderMermaidBlock(code) {
   `;
 }
 
-function renderCodeBlock(code, lang) {
+function renderCodeBlock(code, lang, { closed = true } = {}) {
   if (String(lang || "").trim().toLowerCase() === "mermaid") {
-    return renderMermaidBlock(code);
+    return renderMermaidBlock(code, { closed });
   }
   const normalized = normalizeLanguage(lang);
   const displayLang = lang ? escapeHtml(lang) : "text";
@@ -803,15 +819,17 @@ export function renderMarkdown(markdownText) {
     if (fenceMatch) {
       const lang = fenceMatch[1] || "";
       const codeLines = [];
+      let closed = false;
       i += 1;
       while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
         codeLines.push(lines[i]);
         i += 1;
       }
       if (i < lines.length && /^\s*```\s*$/.test(lines[i])) {
+        closed = true;
         i += 1;
       }
-      blocks.push(renderCodeBlock(codeLines.join("\n"), lang));
+      blocks.push(renderCodeBlock(codeLines.join("\n"), lang, { closed }));
       continue;
     }
 

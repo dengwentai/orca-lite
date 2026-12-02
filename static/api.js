@@ -76,8 +76,8 @@ export const api = {
     });
   },
 
-  getHealth() {
-    return request("/api/health");
+  getHealth({ refresh = false } = {}) {
+    return request(refresh ? "/api/health?refresh=1" : "/api/health");
   },
 
   listRepos() {
@@ -198,7 +198,7 @@ export const api = {
     return request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`);
   },
 
-  sendChatMessage(sessionId, { text, permission_mode, model } = {}) {
+  sendChatMessage(sessionId, { text = "", permission_mode, model, attachment_ids } = {}) {
     const body = { text };
     if (permission_mode) {
       body.permission_mode = permission_mode;
@@ -206,9 +206,25 @@ export const api = {
     if (model) {
       body.model = model;
     }
+    if (Array.isArray(attachment_ids) && attachment_ids.length > 0) {
+      body.attachment_ids = attachment_ids;
+    }
     return request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       body,
+    });
+  },
+
+  uploadSessionAttachment(sessionId, { filename, media_type, data_base64 } = {}) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+      method: "POST",
+      body: { filename, media_type, data_base64 },
+    });
+  },
+
+  deleteAttachment(attachmentId) {
+    return request(`/api/attachments/${encodeURIComponent(attachmentId)}`, {
+      method: "DELETE",
     });
   },
 
@@ -233,10 +249,14 @@ export const api = {
     );
   },
 
-  steerChatMessage(sessionId, { text } = {}) {
+  steerChatMessage(sessionId, { text = "", attachment_ids } = {}) {
+    const body = { text };
+    if (Array.isArray(attachment_ids) && attachment_ids.length > 0) {
+      body.attachment_ids = attachment_ids;
+    }
     return request(`/api/sessions/${encodeURIComponent(sessionId)}/steer`, {
       method: "POST",
-      body: { text },
+      body,
     });
   },
 

@@ -693,6 +693,7 @@ function filterReposByQuery(repos, query) {
             (s.title || "").toLowerCase().includes(needle) ||
             (s.agent_type || "").toLowerCase().includes(needle) ||
             (s.model || "").toLowerCase().includes(needle) ||
+            (s.resolved_model || "").toLowerCase().includes(needle) ||
             (s.status || "").toLowerCase().includes(needle)
         );
         if (matchedSessions.length > 0) {
@@ -757,7 +758,8 @@ function renderSidebarRepos() {
                         state.renaming &&
                         state.renaming.sessionId === s.id &&
                         state.renaming.surface === "sidebar";
-                      const compactModel = formatCompactModel(s.model);
+                      const effectiveModel = s.model || s.resolved_model || "";
+                      const compactModel = formatCompactModel(effectiveModel);
                       const relTime = formatRelativeTime(s.updated_at || s.created_at);
                       const metaParts = [];
                       if (sStatus === "needs_input") {
@@ -774,7 +776,7 @@ function renderSidebarRepos() {
                           `<span class="status-text-${escapeHtml(sStatus)}">${escapeHtml(STATUS_LABEL[sStatus] || sStatus)}</span>`
                         );
                       }
-                      const metaBadge = `<span class="nested-session-meta" title="${escapeHtml(s.model || STATUS_LABEL[sStatus] || sStatus)}">${metaParts.join(" · ")}</span>`;
+                      const metaBadge = `<span class="nested-session-meta" title="${escapeHtml(effectiveModel || STATUS_LABEL[sStatus] || sStatus)}">${metaParts.join(" · ")}</span>`;
 
                       const titlePart = isRenaming
                         ? `<input
@@ -1075,7 +1077,7 @@ function updatePaneMetadataInPlace(visibleItems) {
     }
     const modelEl = paneEl.querySelector("[data-pane-model]");
     if (modelEl) {
-      const shortModel = formatCompactModel(session.model);
+      const shortModel = formatCompactModel(session.model || session.resolved_model);
       modelEl.textContent = shortModel;
       modelEl.classList.toggle("hidden", !shortModel);
     }
@@ -1223,7 +1225,7 @@ function renderTerminalStage() {
         status === "exited" && session.exit_code !== null && session.exit_code !== undefined
           ? `Exited (${session.exit_code})`
           : STATUS_LABEL[status] || status;
-      const shortModel = formatCompactModel(session.model);
+      const shortModel = formatCompactModel(session.model || session.resolved_model);
       const modePill = item.kind === "chat" ? `<span class="pane-mode-pill">Chat</span>` : `<span class="pane-mode-pill">PTY</span>`;
 
       paneEl.innerHTML = `
@@ -2196,7 +2198,7 @@ function bindGlobalEvents() {
 
   dom.envModalBtn.addEventListener("click", async () => {
     try {
-      state.health = await api.getHealth();
+      state.health = await api.getHealth({ refresh: true });
       renderHealth();
     } catch {}
     renderEnvModal();
@@ -2364,11 +2366,21 @@ function bindGlobalEvents() {
       if (activeSession && activeSession.mode === "chat") {
         chatManager.ensure(activeSession);
         if (submit) {
-          await chatManager.sendText(activeSession.id, text);
+          if (activeSession.status === "needs_input") {
+            showToast("Resolve the pending approval or click Stop first", "info");
+            return;
+          }
+          const ok =
+            activeSession.status === "running"
+              ? await chatManager.steerText(activeSession.id, text)
+              : await chatManager.sendText(activeSession.id, text);
+          if (ok) {
+            dom.quickSendInput.value = "";
+          }
         } else {
           chatManager.insertText(activeSession.id, text, { focus: true });
+          dom.quickSendInput.value = "";
         }
-        dom.quickSendInput.value = "";
       } else {
         await api.sendSessionInput(state.activeSessionId, text, submit);
         dom.quickSendInput.value = "";
