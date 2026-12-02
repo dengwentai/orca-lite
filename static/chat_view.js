@@ -443,6 +443,9 @@ export class ChatPane {
       if (this.slashState.open && !this.hostEl.contains(event.target)) {
         this.closeSlashMenu();
       }
+      if (this.mentionState.open && !this.hostEl.contains(event.target)) {
+        this.closeMentionMenu();
+      }
     };
     document.addEventListener("mousedown", this.boundOutsideClick);
     this.steerBtn = this.hostEl.querySelector('[data-role="steer-btn"]');
@@ -1242,13 +1245,32 @@ export class ChatPane {
       }
     });
 
-    this.composerInput.addEventListener("input", () => {
-      this.autoResizeInput();
+    const syncComposerTriggers = () => {
       this.detectMentionTrigger();
       if (this.mentionState.open) {
         this.closeSlashMenu();
       } else {
         this.detectSlashTrigger();
+      }
+    };
+
+    this.composerInput.addEventListener("input", () => {
+      this.autoResizeInput();
+      syncComposerTriggers();
+    });
+
+    this.composerInput.addEventListener("click", () => {
+      if (this.mentionState.open || this.slashState.open) {
+        syncComposerTriggers();
+      }
+    });
+
+    this.composerInput.addEventListener("keyup", (event) => {
+      if (
+        (this.mentionState.open || this.slashState.open) &&
+        (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End")
+      ) {
+        syncComposerTriggers();
       }
     });
 
@@ -1342,7 +1364,7 @@ export class ChatPane {
     }
 
     this.composerInput.addEventListener("keydown", (event) => {
-      if (this.mentionState.open) {
+      if (this.mentionState.open && !event.isComposing) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
           const count = this.mentionState.items.length;
@@ -1376,7 +1398,7 @@ export class ChatPane {
         }
       }
 
-      if (this.slashState.open) {
+      if (this.slashState.open && !event.isComposing) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
           const count = this.slashState.items.length;
@@ -1525,6 +1547,7 @@ export class ChatPane {
         if (this.rewinding) {
           return;
         }
+        this.closeSlashMenu();
         this.composerInput.focus();
         const start = this.composerInput.selectionStart ?? this.composerInput.value.length;
         const before = this.composerInput.value.slice(0, start);
@@ -1580,6 +1603,12 @@ export class ChatPane {
 
       if (this.modelMenuOpen && !event.target.closest(".chat-model-picker")) {
         this.closeModelMenu();
+      }
+      if (this.slashState.open && !event.target.closest(".chat-composer-dock")) {
+        this.closeSlashMenu();
+      }
+      if (this.mentionState.open && !event.target.closest(".chat-composer-dock")) {
+        this.closeMentionMenu();
       }
 
       const steerBtn = event.target.closest('[data-action="steer"]');
@@ -1880,7 +1909,7 @@ export class ChatPane {
           ? "Codex"
           : this.session.agent_type || "Agent";
 
-    if (this.slashState.loading && !this.slashState.loaded) {
+    if (this.slashState.loading && this.slashState.allCommands.length === 0) {
       this.slashMenuEl.innerHTML = `<div class="chat-mention-empty">Loading available ${escapeHtml(agentLabel)} commands...</div>`;
       return;
     }

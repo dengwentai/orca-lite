@@ -132,6 +132,23 @@
         <div id="needs-you-list" class="needs-you-list"></div>
       </section>
 
+      <section id="unread-done-strip" class="unread-done-strip hidden" data-testid="unread-done-strip">
+        <div class="section-heading section-heading-green">
+          <span class="unread-dot-inline"></span>
+          <span>Done</span>
+          <span id="unread-done-count" class="count-badge badge-green">0</span>
+          <button
+            type="button"
+            id="unread-clear-btn"
+            class="strip-clear-btn"
+            data-action="mark-all-read"
+            data-testid="unread-clear-btn"
+            title="Mark all as read"
+          >Clear</button>
+        </div>
+        <div id="unread-done-list" class="needs-you-list"></div>
+      </section>
+
       <div class="sidebar-scroll">
         <div class="section-heading">
           <span>Projects</span>
@@ -203,6 +220,24 @@
             <path d="M6 2.5v11"></path>
           </svg>
         </button>
+
+        <div id="workspace-unread-wrap" class="workspace-unread-wrap hidden" data-testid="workspace-unread-wrap">
+          <button
+            id="workspace-unread-pill"
+            class="workspace-unread-pill"
+            type="button"
+            data-action="toggle-unread-popover"
+            data-testid="workspace-unread-pill"
+            aria-haspopup="true"
+            aria-expanded="false"
+            title="Unread finished sessions & pending approvals"
+          ></button>
+          <div
+            id="workspace-unread-popover"
+            class="workspace-unread-popover hidden"
+            data-testid="workspace-unread-popover"
+          ></div>
+        </div>
 
         <div id="session-tabs" class="session-tabs" data-testid="session-tabs"></div>
 

@@ -6,6 +6,8 @@ import { TerminalManager } from "./terminal.js";
 
 const THEME_STORAGE_KEY = "orca_web_theme";
 const INSPECTOR_WIDTH_STORAGE_KEY = "orca.inspectorWidth";
+const UNREAD_STORAGE_KEY = "orca_web_unread_v1";
+const BASE_DOCUMENT_TITLE = "Orca Web — Offline Agentic IDE";
 const INSPECTOR_MIN_WIDTH = 300;
 const INSPECTOR_MAX_WIDTH = 780;
 
@@ -73,7 +75,48 @@ const state = {
   eventsAttempt: 0,
   eventsFailedOpens: 0,
   fleetRefreshTimer: null,
+  unreadDoneBySession: new Map(),
+  lastReadBySession: new Map(),
+  unreadPopoverOpen: false,
 };
+
+function loadUnreadStore() {
+  try {
+    const raw = window.localStorage.getItem(UNREAD_STORAGE_KEY);
+    if (!raw) {
+      return;
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      if (parsed.unread && typeof parsed.unread === "object") {
+        for (const [sid, ts] of Object.entries(parsed.unread)) {
+          if (sid && Number.isFinite(Number(ts))) {
+            state.unreadDoneBySession.set(sid, Number(ts));
+          }
+        }
+      }
+      if (parsed.lastRead && typeof parsed.lastRead === "object") {
+        for (const [sid, ts] of Object.entries(parsed.lastRead)) {
+          if (sid && Number.isFinite(Number(ts))) {
+            state.lastReadBySession.set(sid, Number(ts));
+          }
+        }
+      }
+    }
+  } catch {}
+}
+
+function saveUnreadStore() {
+  try {
+    const payload = {
+      unread: Object.fromEntries(state.unreadDoneBySession.entries()),
+      lastRead: Object.fromEntries(state.lastReadBySession.entries()),
+    };
+    window.localStorage.setItem(UNREAD_STORAGE_KEY, JSON.stringify(payload));
+  } catch {}
+}
+
+loadUnreadStore();
 
 const dom = {
   authOverlay: document.getElementById("auth-overlay"),
@@ -94,6 +137,13 @@ const dom = {
   needsYouStrip: document.getElementById("needs-you-strip"),
   needsYouCount: document.getElementById("needs-you-count"),
   needsYouList: document.getElementById("needs-you-list"),
+  unreadDoneStrip: document.getElementById("unread-done-strip"),
+  unreadDoneCount: document.getElementById("unread-done-count"),
+  unreadDoneList: document.getElementById("unread-done-list"),
+  unreadClearBtn: document.getElementById("unread-clear-btn"),
+  workspaceUnreadWrap: document.getElementById("workspace-unread-wrap"),
+  workspaceUnreadPill: document.getElementById("workspace-unread-pill"),
+  workspaceUnreadPopover: document.getElementById("workspace-unread-popover"),
   repoList: document.getElementById("repo-list"),
   detectedAgentsRow: document.getElementById("detected-agents-row"),
   tmuxBadge: document.getElementById("tmux-badge"),
@@ -630,40 +680,299 @@ function renderHealth() {
   }
 }
 
+function isSessionVisibleOnScreen(sessionId) {
+  if (!sessionId || document.hidden) {
+    return false;
+  }
+  return getVisibleItems().some((it) => it.kind === "chat" && it.id === sessionId);
+}
+
+function getSessionUpdatedMs(session) {
+  if (!session) {
+    return 0;
+  }
+  return Date.parse(session.updated_at || session.created_at || "") || 0;
+}
+
+function markSessionRead(sessionId, { persist = true, timestamp = Date.now(), session = null } = {}) {
+  if (!sessionId) {
+    return false;
+  }
+  const target = session || findSessionById(sessionId);
+  const hadUnread = state.unreadDoneBySession.delete(sessionId);
+  const prevRead = state.lastReadBySession.get(sessionId) || 0;
+  const nextRead = Math.max(prevRead, timestamp, getSessionUpdatedMs(target));
+  const readChanged = nextRead !== prevRead;
+  if (readChanged) {
+    state.lastReadBySession.set(sessionId, nextRead);
+  }
+  if (persist && (hadUnread || readChanged)) {
+    saveUnreadStore();
+  }
+  return hadUnread;
+}
+
+function markVisibleSessionsRead({ rerender = true } = {}) {
+  if (document.hidden) {
+    return false;
+  }
+  const now = Date.now();
+  let clearedAny = false;
+  let dirty = false;
+  for (const item of getVisibleItems()) {
+    if (item.kind !== "chat") {
+      continue;
+    }
+    const hadUnread = state.unreadDoneBySession.delete(item.id);
+    const prevRead = state.lastReadBySession.get(item.id) || 0;
+    const nextRead = Math.max(prevRead, now, getSessionUpdatedMs(item.session));
+    if (hadUnread) {
+      clearedAny = true;
+      dirty = true;
+    }
+    if (nextRead > prevRead) {
+      state.lastReadBySession.set(item.id, nextRead);
+      dirty = true;
+    }
+  }
+  if (dirty) {
+    saveUnreadStore();
+  }
+  if (clearedAny && rerender) {
+    renderNeedsYou();
+    renderSidebarRepos();
+    renderSessionTabs();
+  }
+  return clearedAny;
+}
+
+function markAllUnreadRead() {
+  const now = Date.now();
+  state.unreadDoneBySession.clear();
+  for (const { session } of getAllSessions()) {
+    if (session.mode === "chat") {
+      const prevRead = state.lastReadBySession.get(session.id) || 0;
+      state.lastReadBySession.set(session.id, Math.max(prevRead, now, getSessionUpdatedMs(session)));
+    }
+  }
+  state.unreadPopoverOpen = false;
+  saveUnreadStore();
+  renderNeedsYou();
+  renderSidebarRepos();
+  renderSessionTabs();
+}
+
+function handleChatCompletionTransition(session, prevStatus, nextStatus) {
+  if (!session || session.mode !== "chat") {
+    return;
+  }
+  if (nextStatus === "running") {
+    if (state.unreadDoneBySession.delete(session.id)) {
+      saveUnreadStore();
+    }
+    return;
+  }
+  const wasActive = prevStatus === "running" || prevStatus === "needs_input";
+  const isFinished = nextStatus === "idle" || nextStatus === "exited";
+  if (!wasActive || !isFinished) {
+    return;
+  }
+  if (isSessionVisibleOnScreen(session.id)) {
+    markSessionRead(session.id, { persist: true });
+    return;
+  }
+  state.unreadDoneBySession.set(session.id, Date.now());
+  saveUnreadStore();
+}
+
+function syncUnreadWithFleet(prevStatusById = null) {
+  const validChatIds = new Set();
+  const now = Date.now();
+  let dirty = false;
+
+  for (const { session } of getAllSessions()) {
+    if (session.mode !== "chat") {
+      continue;
+    }
+    validChatIds.add(session.id);
+    const updatedMs = Date.parse(session.updated_at || session.created_at || "") || 0;
+    if (prevStatusById && prevStatusById.has(session.id)) {
+      handleChatCompletionTransition(session, prevStatusById.get(session.id), session.status);
+    } else if (!state.lastReadBySession.has(session.id)) {
+      state.lastReadBySession.set(session.id, Math.max(now, updatedMs));
+      dirty = true;
+    } else if (
+      session.status === "idle" &&
+      updatedMs > state.lastReadBySession.get(session.id) + 1500 &&
+      !isSessionVisibleOnScreen(session.id)
+    ) {
+      if (!state.unreadDoneBySession.has(session.id)) {
+        state.unreadDoneBySession.set(session.id, updatedMs);
+        dirty = true;
+      }
+    }
+    if (session.status === "running" && state.unreadDoneBySession.delete(session.id)) {
+      dirty = true;
+    }
+  }
+
+  for (const sid of Array.from(state.unreadDoneBySession.keys())) {
+    if (!validChatIds.has(sid)) {
+      state.unreadDoneBySession.delete(sid);
+      dirty = true;
+    }
+  }
+  for (const sid of Array.from(state.lastReadBySession.keys())) {
+    if (!validChatIds.has(sid)) {
+      state.lastReadBySession.delete(sid);
+      dirty = true;
+    }
+  }
+
+  if (dirty) {
+    saveUnreadStore();
+  }
+  markVisibleSessionsRead({ rerender: false });
+}
+
+function getUnreadDoneEntries() {
+  return getAllSessions()
+    .filter(
+      ({ session }) =>
+        session.mode === "chat" &&
+        state.unreadDoneBySession.has(session.id) &&
+        session.status !== "needs_input"
+    )
+    .sort(
+      (a, b) =>
+        (state.unreadDoneBySession.get(b.session.id) || 0) -
+        (state.unreadDoneBySession.get(a.session.id) || 0)
+    );
+}
+
+function closeUnreadPopover() {
+  if (!state.unreadPopoverOpen) {
+    return;
+  }
+  state.unreadPopoverOpen = false;
+  if (dom.workspaceUnreadPopover) {
+    dom.workspaceUnreadPopover.classList.add("hidden");
+  }
+  if (dom.workspaceUnreadPill) {
+    dom.workspaceUnreadPill.setAttribute("aria-expanded", "false");
+  }
+}
+
+function renderNotificationItemHtml({ repo, worktree, session }, variant) {
+  const isDone = variant === "done";
+  const itemCls = isDone ? "needs-you-item unread-done-item" : "needs-you-item";
+  const pillCls = isDone ? "needs-you-pill unread-done-pill" : "needs-you-pill";
+  const testPrefix = isDone ? "unread-done-item" : "needs-you-item";
+  return `
+    <button
+      type="button"
+      class="${itemCls}"
+      data-action="jump-session"
+      data-worktree-id="${escapeHtml(worktree.id)}"
+      data-session-id="${escapeHtml(session.id)}"
+      data-testid="${testPrefix}-${escapeHtml(session.id)}"
+    >
+      <div class="needs-you-main">
+        <span class="needs-you-title">
+          ${renderAgentIcon(session.agent_type, 11)}
+          <span>${escapeHtml(session.title || session.agent_type)}</span>
+        </span>
+        <span class="needs-you-sub">${escapeHtml(repo.name)} · ${escapeHtml(worktree.branch)}</span>
+      </div>
+      <span class="${pillCls}">Jump</span>
+    </button>
+  `;
+}
+
 function renderNeedsYou() {
   const needing = getAllSessions().filter(({ session }) => session.status === "needs_input");
-  dom.needsYouCount.textContent = String(needing.length);
+  const unreadDone = getUnreadDoneEntries();
 
+  dom.needsYouCount.textContent = String(needing.length);
   if (needing.length === 0) {
     dom.needsYouStrip.classList.add("hidden");
     dom.needsYouList.innerHTML = "";
+  } else {
+    dom.needsYouStrip.classList.remove("hidden");
+    dom.needsYouList.innerHTML = needing.map((entry) => renderNotificationItemHtml(entry, "needs_you")).join("");
+  }
+
+  dom.unreadDoneCount.textContent = String(unreadDone.length);
+  if (unreadDone.length === 0) {
+    dom.unreadDoneStrip.classList.add("hidden");
+    dom.unreadDoneList.innerHTML = "";
+  } else {
+    dom.unreadDoneStrip.classList.remove("hidden");
+    dom.unreadDoneList.innerHTML = unreadDone.map((entry) => renderNotificationItemHtml(entry, "done")).join("");
+  }
+
+  const totalAlerts = needing.length + unreadDone.length;
+  document.title = totalAlerts > 0 ? `(${totalAlerts}) ${BASE_DOCUMENT_TITLE}` : BASE_DOCUMENT_TITLE;
+
+  if (totalAlerts === 0) {
+    state.unreadPopoverOpen = false;
+    dom.workspaceUnreadWrap.classList.add("hidden");
+    dom.workspaceUnreadPill.innerHTML = "";
+    dom.workspaceUnreadPill.setAttribute("aria-expanded", "false");
+    dom.workspaceUnreadPopover.classList.add("hidden");
+    dom.workspaceUnreadPopover.innerHTML = "";
     return;
   }
 
-  dom.needsYouStrip.classList.remove("hidden");
-  dom.needsYouList.innerHTML = needing
-    .map(
-      ({ repo, worktree, session }) => `
-      <button
-        type="button"
-        class="needs-you-item"
-        data-action="jump-session"
-        data-worktree-id="${escapeHtml(worktree.id)}"
-        data-session-id="${escapeHtml(session.id)}"
-        data-testid="needs-you-item-${escapeHtml(session.id)}"
-      >
-        <div class="needs-you-main">
-          <span class="needs-you-title">
-            ${renderAgentIcon(session.agent_type, 11)}
-            <span>${escapeHtml(session.title || session.agent_type)}</span>
-          </span>
-          <span class="needs-you-sub">${escapeHtml(repo.name)} · ${escapeHtml(worktree.branch)}</span>
+  dom.workspaceUnreadWrap.classList.remove("hidden");
+  dom.workspaceUnreadPill.classList.toggle("has-needs-you", needing.length > 0);
+  dom.workspaceUnreadPill.classList.toggle("has-done-only", needing.length === 0 && unreadDone.length > 0);
+
+  const pillParts = [];
+  if (needing.length > 0) {
+    pillParts.push(
+      `<span class="workspace-unread-seg"><span class="status-dot status-needs_input"></span><span>${needing.length} Needs You</span></span>`
+    );
+  }
+  if (unreadDone.length > 0) {
+    pillParts.push(
+      `<span class="workspace-unread-seg"><span class="unread-dot-inline"></span><span>${unreadDone.length} Done</span></span>`
+    );
+  }
+  dom.workspaceUnreadPill.innerHTML = pillParts.join(`<span class="workspace-unread-sep">·</span>`);
+  dom.workspaceUnreadPill.setAttribute("aria-expanded", state.unreadPopoverOpen ? "true" : "false");
+
+  const popSections = [];
+  if (needing.length > 0) {
+    popSections.push(`
+      <div class="workspace-unread-section">
+        <div class="workspace-unread-section-head is-amber">
+          <span class="status-dot status-needs_input"></span>
+          <span>Needs You (${needing.length})</span>
         </div>
-        <span class="needs-you-pill">Jump</span>
-      </button>
-    `
-    )
-    .join("");
+        ${needing.map((entry) => renderNotificationItemHtml(entry, "needs_you")).join("")}
+      </div>
+    `);
+  }
+  if (unreadDone.length > 0) {
+    popSections.push(`
+      <div class="workspace-unread-section">
+        <div class="workspace-unread-section-head is-green">
+          <span class="unread-dot-inline"></span>
+          <span>Finished (${unreadDone.length})</span>
+          <button
+            type="button"
+            class="strip-clear-btn"
+            data-action="mark-all-read"
+            data-testid="mark-all-read-btn"
+          >Mark all read</button>
+        </div>
+        ${unreadDone.map((entry) => renderNotificationItemHtml(entry, "done")).join("")}
+      </div>
+    `);
+  }
+  dom.workspaceUnreadPopover.innerHTML = popSections.join("");
+  dom.workspaceUnreadPopover.classList.toggle("hidden", !state.unreadPopoverOpen);
 }
 
 function filterReposByQuery(repos, query) {
@@ -754,6 +1063,7 @@ function renderSidebarRepos() {
                     .map((s) => {
                       const isActiveSession = isActiveWt && s.id === state.activeItemId;
                       const sStatus = s.status || "idle";
+                      const isUnreadDone = s.mode === "chat" && state.unreadDoneBySession.has(s.id) && sStatus !== "needs_input";
                       const isRenaming =
                         state.renaming &&
                         state.renaming.sessionId === s.id &&
@@ -764,6 +1074,8 @@ function renderSidebarRepos() {
                       const metaParts = [];
                       if (sStatus === "needs_input") {
                         metaParts.push(`<span class="status-text-needs_input">Needs You</span>`);
+                      } else if (isUnreadDone) {
+                        metaParts.push(`<span class="status-text-done">Done</span>`);
                       }
                       if (compactModel) {
                         metaParts.push(escapeHtml(compactModel));
@@ -797,7 +1109,7 @@ function renderSidebarRepos() {
                         <div
                           role="button"
                           tabindex="0"
-                          class="nested-session-row${isActiveSession ? " active" : ""}"
+                          class="nested-session-row${isActiveSession ? " active" : ""}${isUnreadDone ? " is-unread" : ""}"
                           data-action="jump-session"
                           data-worktree-id="${escapeHtml(wt.id)}"
                           data-session-id="${escapeHtml(s.id)}"
@@ -805,7 +1117,7 @@ function renderSidebarRepos() {
                         >
                           <div class="nested-session-top">
                             <span class="nested-session-left">
-                              ${renderStatusGlyph(sStatus)}
+                              ${isUnreadDone ? `<span class="unread-dot" data-testid="unread-dot-${escapeHtml(s.id)}" title="Finished (unread)"></span>` : renderStatusGlyph(sStatus)}
                               ${renderAgentIcon(s.agent_type, 12)}
                               ${titlePart}
                             </span>
@@ -950,6 +1262,7 @@ function renderSessionTabs() {
       }
 
       const s = item.session;
+      const isUnreadDone = s.mode === "chat" && state.unreadDoneBySession.has(s.id) && (s.status || "idle") !== "needs_input";
       const isRenaming =
         state.renaming &&
         state.renaming.sessionId === s.id &&
@@ -972,12 +1285,12 @@ function renderSessionTabs() {
 
       return `
         <div
-          class="session-tab${active}${visible}"
+          class="session-tab${active}${visible}${isUnreadDone ? " is-unread" : ""}"
           data-action="select-item"
           data-item-id="${escapeHtml(s.id)}"
           data-testid="session-tab-${escapeHtml(s.id)}"
         >
-          ${renderStatusGlyph(s.status || "idle")}
+          ${isUnreadDone ? `<span class="unread-dot" title="Finished (unread)"></span>` : renderStatusGlyph(s.status || "idle")}
           ${renderAgentIcon(s.agent_type, 12)}
           ${titleHtml}
           <button
@@ -1042,6 +1355,10 @@ async function commitInlineRename(inputEl) {
   try {
     const res = await api.updateSession(sessionId, { title: nextTitle });
     if (res.session) {
+      if (!state.unreadDoneBySession.has(sessionId)) {
+        const ts = Math.max(Date.now(), Date.parse(res.session.updated_at || "") || 0);
+        markSessionRead(sessionId, { persist: true, timestamp: ts });
+      }
       applySessionUpdated(res.session);
     }
   } catch (err) {
@@ -1286,6 +1603,8 @@ function selectWorkspaceItem(itemId, { focus = true } = {}) {
   ensureItemVisible(item.id, {
     companionId: item.kind === "file" ? state.activeSessionId : prevActiveId,
   });
+  markVisibleSessionsRead({ rerender: false });
+  renderNeedsYou();
   renderSidebarRepos();
   renderSessionTabs();
   renderTerminalStage();
@@ -1404,6 +1723,9 @@ function closeFileTab(fileId) {
       null;
     state.activeItemId = fallback ? fallback.id : null;
   }
+  markVisibleSessionsRead({ rerender: false });
+  renderNeedsYou();
+  renderSidebarRepos();
   renderSessionTabs();
   renderTerminalStage();
   if (state.inspector.tab === "files") {
@@ -1430,6 +1752,8 @@ function mentionInChat(worktreeId, mentionText) {
       state.activeSessionId = targetChat.id;
       state.activeItemId = targetChat.id;
       ensureItemVisible(targetChat.id, { companionId: prevActiveId });
+      markVisibleSessionsRead({ rerender: false });
+      renderNeedsYou();
       renderSidebarRepos();
       renderSessionTabs();
       renderTerminalStage();
@@ -1523,18 +1847,21 @@ function renderAll() {
 }
 
 function applySessionStatus(sessionId, status, exitCode) {
-  let updated = false;
+  let matched = null;
+  let prevStatus = null;
   for (const { session } of getAllSessions()) {
     if (session.id === sessionId) {
+      prevStatus = session.status;
       session.status = status;
       session.exit_code = exitCode;
-      updated = true;
+      matched = session;
       break;
     }
   }
-  if (!updated) {
+  if (!matched) {
     return;
   }
+  handleChatCompletionTransition(matched, prevStatus, status);
   renderNeedsYou();
   renderSidebarRepos();
   renderSessionTabs();
@@ -1546,8 +1873,10 @@ function applySessionUpdated(incoming) {
     return;
   }
   let matched = null;
+  let prevStatus = null;
   for (const { session } of getAllSessions()) {
     if (session.id === incoming.id) {
+      prevStatus = session.status;
       Object.assign(session, incoming);
       matched = session;
       break;
@@ -1556,6 +1885,15 @@ function applySessionUpdated(incoming) {
   if (!matched) {
     scheduleFleetRefresh();
     return;
+  }
+  handleChatCompletionTransition(matched, prevStatus, matched.status);
+  if (
+    matched.mode === "chat" &&
+    prevStatus === "idle" &&
+    matched.status === "idle" &&
+    !state.unreadDoneBySession.has(matched.id)
+  ) {
+    markSessionRead(matched.id, { persist: true, session: matched });
   }
   if (matched.mode === "chat") {
     chatManager.updateSession(matched);
@@ -1622,8 +1960,10 @@ function reconcileSelection() {
 
 async function refreshFleet({ reloadInspector = false } = {}) {
   const data = await api.listRepos();
+  const prevStatusById = new Map(getAllSessions().map(({ session }) => [session.id, session.status]));
   state.repos = data.repos || [];
   reconcileSelection();
+  syncUnreadWithFleet(prevStatusById);
   renderAll();
   if (reloadInspector) {
     await refreshInspectorData();
@@ -1798,6 +2138,7 @@ async function selectWorktree(worktreeId, preferredSessionId = null) {
   if (state.activeItemId) {
     ensureItemVisible(state.activeItemId, { companionId: prevActiveId });
   }
+  markVisibleSessionsRead({ rerender: false });
 
   renderAll();
   if (state.activeItemId) {
@@ -2084,6 +2425,7 @@ async function bootstrapApp() {
     state.health = health;
     state.repos = reposRes.repos || [];
     reconcileSelection();
+    syncUnreadWithFleet(null);
     renderAll();
     connectEventsSocket();
     await refreshInspectorData();
@@ -2324,6 +2666,9 @@ function bindGlobalEvents() {
             : null,
       });
     }
+    markVisibleSessionsRead({ rerender: false });
+    renderNeedsYou();
+    renderSidebarRepos();
     renderLayoutButtons();
     renderSessionTabs();
     renderTerminalStage();
@@ -2399,6 +2744,60 @@ function bindGlobalEvents() {
       return;
     }
     selectWorktree(btn.dataset.worktreeId, btn.dataset.sessionId);
+  });
+
+  dom.unreadDoneStrip.addEventListener("click", (event) => {
+    const clearBtn = event.target.closest('[data-action="mark-all-read"]');
+    if (clearBtn) {
+      event.stopPropagation();
+      markAllUnreadRead();
+      return;
+    }
+    const btn = event.target.closest('[data-action="jump-session"]');
+    if (btn) {
+      selectWorktree(btn.dataset.worktreeId, btn.dataset.sessionId);
+    }
+  });
+
+  dom.workspaceUnreadWrap.addEventListener("click", (event) => {
+    const clearBtn = event.target.closest('[data-action="mark-all-read"]');
+    if (clearBtn) {
+      event.stopPropagation();
+      markAllUnreadRead();
+      return;
+    }
+    const jumpBtn = event.target.closest('[data-action="jump-session"]');
+    if (jumpBtn) {
+      event.stopPropagation();
+      closeUnreadPopover();
+      selectWorktree(jumpBtn.dataset.worktreeId, jumpBtn.dataset.sessionId);
+      return;
+    }
+    const toggleBtn = event.target.closest('[data-action="toggle-unread-popover"]');
+    if (toggleBtn) {
+      event.stopPropagation();
+      state.unreadPopoverOpen = !state.unreadPopoverOpen;
+      dom.workspaceUnreadPopover.classList.toggle("hidden", !state.unreadPopoverOpen);
+      dom.workspaceUnreadPill.setAttribute("aria-expanded", state.unreadPopoverOpen ? "true" : "false");
+    }
+  });
+
+  document.addEventListener("mousedown", (event) => {
+    if (state.unreadPopoverOpen && !dom.workspaceUnreadWrap.contains(event.target)) {
+      closeUnreadPopover();
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      markVisibleSessionsRead({ rerender: true });
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    if (!document.hidden) {
+      markVisibleSessionsRead({ rerender: true });
+    }
   });
 
   dom.repoList.addEventListener("click", async (event) => {
@@ -2502,6 +2901,7 @@ function bindGlobalEvents() {
       return;
     }
     if (event.key === "Escape") {
+      closeUnreadPopover();
       closeAllModals();
     }
   });
