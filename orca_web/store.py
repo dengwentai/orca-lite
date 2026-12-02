@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     resolved_model TEXT NOT NULL DEFAULT '',
     fork_parent_session_id TEXT NOT NULL DEFAULT '',
     pending_fork_session_id TEXT NOT NULL DEFAULT '',
-    pending_fork_resume_at TEXT NOT NULL DEFAULT ''
+    pending_fork_resume_at TEXT NOT NULL DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -103,6 +104,7 @@ _SESSION_V2_COLUMNS = (
     ("fork_parent_session_id", "TEXT NOT NULL DEFAULT ''"),
     ("pending_fork_session_id", "TEXT NOT NULL DEFAULT ''"),
     ("pending_fork_resume_at", "TEXT NOT NULL DEFAULT ''"),
+    ("archived", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _UPDATABLE_SESSION_FIELDS = frozenset(
@@ -121,6 +123,7 @@ _UPDATABLE_SESSION_FIELDS = frozenset(
         "fork_parent_session_id",
         "pending_fork_session_id",
         "pending_fork_resume_at",
+        "archived",
     }
 )
 
@@ -174,6 +177,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         fork_parent_session_id=row["fork_parent_session_id"] or "",
         pending_fork_session_id=row["pending_fork_session_id"] or "",
         pending_fork_resume_at=row["pending_fork_resume_at"] or "",
+        archived=bool(row["archived"]),
     )
 
 
@@ -427,8 +431,8 @@ class Store:
                     "id, worktree_id, title, agent_type, command, cwd, tmux_session, "
                     "env_overrides_json, created_at, mode, provider_session_id, model, "
                     "reasoning_effort, permission_mode, title_source, updated_at, resolved_model, "
-                    "fork_parent_session_id, pending_fork_session_id, pending_fork_resume_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "fork_parent_session_id, pending_fork_session_id, pending_fork_resume_at, archived"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -450,6 +454,7 @@ class Store:
                         record.fork_parent_session_id,
                         record.pending_fork_session_id,
                         record.pending_fork_resume_at,
+                        1 if record.archived else 0,
                     ),
                 )
             return record
@@ -459,10 +464,13 @@ class Store:
         for key, value in fields.items():
             if key not in _UPDATABLE_SESSION_FIELDS:
                 raise ValueError(f"Unsupported session field: {key}")
-            updates[key] = value
+            if key == "archived":
+                updates[key] = 1 if value else 0
+            else:
+                updates[key] = value
         if not updates:
             return self.get_session(session_id)
-        if "updated_at" not in updates:
+        if "updated_at" not in updates and set(updates.keys()) != {"archived"}:
             updates["updated_at"] = utc_now_iso()
         set_clause = ", ".join(f"{col} = ?" for col in updates)
         params = list(updates.values()) + [session_id]

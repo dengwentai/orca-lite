@@ -1174,15 +1174,29 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 if clean_effort and not re.match(r"^[a-zA-Z0-9_-]{1,32}$", clean_effort):
                     raise ValidationError("Invalid reasoning_effort")
                 fields["reasoning_effort"] = clean_effort
+            if "archived" in body and body["archived"] is not None:
+                archived_val = body["archived"]
+                if not isinstance(archived_val, bool):
+                    raise ValidationError("archived must be a boolean")
+                fields["archived"] = archived_val
 
-            chat_live = app.chat_manager.get(sid)
-            if chat_live is not None:
-                summary = chat_live.update_settings(**fields) if fields else chat_live.summary()
+            if existing.mode == SessionMode.CHAT.value:
+                chat_live = app.chat_manager.get_or_load(sid) if fields else app.chat_manager.get(sid)
+                if chat_live is not None:
+                    summary = chat_live.update_settings(**fields) if fields else chat_live.summary()
+                else:
+                    summary = app.summarize_session(existing)
             else:
+                pty_live = app.pty_manager.get(sid)
+                if fields.get("archived") is True and pty_live is not None:
+                    if pty_live.summary().get("status") in (
+                        SessionStatus.RUNNING.value,
+                        SessionStatus.NEEDS_INPUT.value,
+                    ):
+                        raise ConflictError("Stop the active session before archiving")
                 updated = app.store.update_session(sid, **fields) if fields else existing
                 if updated is None:
                     raise NotFoundError(f"Session not found: {sid}")
-                pty_live = app.pty_manager.get(sid)
                 if pty_live is not None:
                     pty_live.record = updated
                 summary = app.summarize_session(updated)

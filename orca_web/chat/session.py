@@ -195,6 +195,11 @@ class ChatSession:
         if not fields:
             return
         with self._lock:
+            if fields.get("archived") is True and self.status in (
+                SessionStatus.RUNNING,
+                SessionStatus.NEEDS_INPUT,
+            ):
+                raise ConflictError("Stop the active session before archiving")
             rec = self.record
             settings_changed = (
                 ("permission_mode" in fields and fields["permission_mode"] != rec.permission_mode)
@@ -367,6 +372,7 @@ class ChatSession:
                 if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
                     raise ConflictError("A turn is already in progress; steer or stop it first")
                 needs_auto_title = self.record.title_source == "default"
+                was_archived = bool(self.record.archived)
 
             resolved_attachments = self._resolve_attachments(attachment_ids)
             if not cleaned and not resolved_attachments:
@@ -387,6 +393,8 @@ class ChatSession:
                 metadata=msg_meta,
                 status="done",
             )
+            if was_archived:
+                self.update_record_fields(archived=False)
             self.set_status(SessionStatus.RUNNING)
             try:
                 adapter = self._ensure_adapter_unlocked()
@@ -397,6 +405,8 @@ class ChatSession:
                 )
             except Exception:
                 self.store.delete_chat_message(user_msg.id)
+                if was_archived:
+                    self.update_record_fields(archived=True)
                 self.set_status(SessionStatus.IDLE)
                 raise
 
