@@ -22,6 +22,8 @@
   --btn-primary-bg: #ededed;
   --btn-primary-ink: #111111;
   --btn-primary-hover: #ffffff;
+  --btn-danger-bg: #dc2626;
+  --btn-danger-hover: #b91c1c;
   --diff-add-bg: #1c2b1e;
   --diff-add-gutter: #223525;
   --diff-add-ink: #4ade80;
@@ -91,6 +93,8 @@
   --btn-primary-bg: #171717;
   --btn-primary-ink: #fafafa;
   --btn-primary-hover: #2b2b2b;
+  --btn-danger-bg: #dc2626;
+  --btn-danger-hover: #b91c1c;
   --diff-add-bg: #e8f7ec;
   --diff-add-gutter: #d7f1de;
   --diff-add-ink: #15803d;
@@ -2003,6 +2007,18 @@ body.is-resizing-inspector * {
   border-color: var(--btn-primary-hover);
 }
 
+.btn-danger {
+  background: var(--btn-danger-bg);
+  border-color: var(--btn-danger-bg);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--btn-danger-hover);
+  border-color: var(--btn-danger-hover);
+}
+
 .btn-secondary {
   background: var(--bg-card);
   border-color: var(--border-strong);
@@ -2048,6 +2064,11 @@ body.is-resizing-inspector * {
 .icon-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .icon-btn-danger:hover:not(:disabled) {
@@ -2140,6 +2161,60 @@ body.is-resizing-inspector * {
 
 .modal-card-wide {
   max-width: 720px;
+}
+
+.modal-confirm {
+  max-width: 430px;
+}
+
+.confirm-session-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.confirm-session-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.confirm-session-warning {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.confirm-session-warning p {
+  margin: 0;
+}
+
+.confirm-session-alert {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--red);
+  background: var(--toast-err-bg);
+  color: var(--toast-err-ink);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.confirm-session-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .auth-card-top {

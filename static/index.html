@@ -514,6 +514,21 @@
     </div>
   </div>
 
+  <div id="close-session-modal" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="close-session-modal-title" aria-describedby="close-session-warning" data-testid="close-session-modal">
+    <div class="modal-card modal-confirm">
+      <div class="modal-header">
+        <h3 id="close-session-modal-title">Delete session?</h3>
+        <button type="button" class="icon-btn modal-close" id="close-session-dismiss-btn" data-close-modal="close-session-modal" aria-label="Close">&times;</button>
+      </div>
+      <div id="close-session-target" class="confirm-session-target"></div>
+      <div id="close-session-warning" class="confirm-session-warning"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="close-session-cancel-btn" data-close-modal="close-session-modal" data-testid="cancel-close-session-btn">Cancel</button>
+        <button type="button" class="btn btn-danger" id="close-session-confirm-btn" data-testid="confirm-close-session-btn">Delete session</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script src="./vendor/xterm.js"></script>

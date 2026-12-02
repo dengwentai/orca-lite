@@ -78,6 +78,9 @@ const state = {
   unreadDoneBySession: new Map(),
   lastReadBySession: new Map(),
   unreadPopoverOpen: false,
+  pendingCloseSessionId: null,
+  closingSession: false,
+  closeSessionReturnFocus: null,
 };
 
 function loadUnreadStore() {
@@ -188,6 +191,12 @@ const dom = {
   importCliList: document.getElementById("import-cli-list"),
   envModal: document.getElementById("env-modal"),
   envModalContent: document.getElementById("env-modal-content"),
+  closeSessionModal: document.getElementById("close-session-modal"),
+  closeSessionTarget: document.getElementById("close-session-target"),
+  closeSessionWarning: document.getElementById("close-session-warning"),
+  closeSessionCancelBtn: document.getElementById("close-session-cancel-btn"),
+  closeSessionConfirmBtn: document.getElementById("close-session-confirm-btn"),
+  closeSessionDismissBtn: document.getElementById("close-session-dismiss-btn"),
   toastContainer: document.getElementById("toast-container"),
 };
 
@@ -599,22 +608,40 @@ function openModal(modalId) {
   }
 }
 
-function closeModal(modalId) {
+function closeModal(modalId, { force = false, restoreFocus = false } = {}) {
+  if (modalId === "close-session-modal" && state.closingSession && !force) {
+    return;
+  }
   const el = document.getElementById(modalId);
   if (el) {
     el.classList.add("hidden");
   }
+  if (modalId === "close-session-modal") {
+    state.pendingCloseSessionId = null;
+    const ret = state.closeSessionReturnFocus;
+    state.closeSessionReturnFocus = null;
+    if (restoreFocus && ret) {
+      let target = ret.el && ret.el.isConnected ? ret.el : null;
+      if (!target && ret.testId) {
+        target = document.querySelector(`[data-testid="${ret.testId}"]`);
+      }
+      if (target && typeof target.focus === "function") {
+        target.focus();
+      }
+    }
+  }
 }
 
-function closeAllModals() {
+function closeAllModals({ force = false } = {}) {
   for (const id of [
     "add-repo-modal",
     "worktree-modal",
     "custom-cmd-modal",
     "import-cli-modal",
     "env-modal",
+    "close-session-modal",
   ]) {
-    closeModal(id);
+    closeModal(id, { force, restoreFocus: !force });
   }
 }
 
@@ -629,6 +656,7 @@ function lockAuth(errorMessage = "") {
   terminalManager.disposeAll();
   chatManager.disposeAll();
   codeViewerManager.disposeAll();
+  closeAllModals({ force: true });
   state.visibleGridKey = "";
   dom.authOverlay.classList.remove("hidden");
   if (errorMessage) {
@@ -1307,7 +1335,8 @@ function renderSessionTabs() {
             data-action="close-session"
             data-session-id="${escapeHtml(s.id)}"
             data-testid="session-close-${escapeHtml(s.id)}"
-            title="Close session"
+            title="Close and delete session"
+            aria-label="Close and delete session"
           >&times;</button>
         </div>
       `;
@@ -1569,7 +1598,9 @@ function renderTerminalStage() {
             class="tab-close-btn"
             data-action="close-session"
             data-session-id="${escapeHtml(session.id)}"
-            title="Close session"
+            data-testid="pane-session-close-${escapeHtml(session.id)}"
+            title="Close and delete session"
+            aria-label="Close and delete session"
           >&times;</button>
         </div>
         <div class="pane-body${item.kind === "chat" ? " pane-body-flush" : ""}"></div>
@@ -1972,6 +2003,9 @@ async function refreshFleet({ reloadInspector = false } = {}) {
   state.repos = data.repos || [];
   reconcileSelection();
   syncUnreadWithFleet(prevStatusById);
+  if (state.pendingCloseSessionId && !state.closingSession && !findSessionById(state.pendingCloseSessionId)) {
+    closeModal("close-session-modal");
+  }
   renderAll();
   if (reloadInspector) {
     await refreshInspectorData();
@@ -2256,14 +2290,109 @@ async function openImportCliModal(worktreeId, branchLabel = "") {
   }
 }
 
+function requestCloseSession(sessionId, triggerEl = null) {
+  if (!sessionId || state.closingSession) {
+    return;
+  }
+  const session = findSessionById(sessionId);
+  if (!session) {
+    refreshFleet().catch(() => {});
+    return;
+  }
+  state.pendingCloseSessionId = session.id;
+  const focusOrigin = triggerEl || document.activeElement;
+  state.closeSessionReturnFocus = focusOrigin
+    ? {
+        el: focusOrigin,
+        testId:
+          focusOrigin.dataset && typeof focusOrigin.dataset.testid === "string"
+            ? focusOrigin.dataset.testid
+            : "",
+      }
+    : null;
+  const isChat = session.mode === "chat";
+  const status = session.status || "idle";
+  const isActive = status === "running" || status === "needs_input";
+  const title = session.title || session.agent_type || "Session";
+  const modeLabel = isChat ? "Chat" : "PTY";
+  const statusBadge = isActive
+    ? `<span class="pane-status-text status-text-${escapeHtml(status)}">${escapeHtml(STATUS_LABEL[status] || status)}</span>`
+    : "";
+
+  dom.closeSessionTarget.innerHTML = `
+    ${renderAgentIcon(session.agent_type, 14)}
+    <span class="confirm-session-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+    <span class="pane-mode-pill">${modeLabel}</span>
+    ${statusBadge}
+  `;
+
+  if (isChat) {
+    const activeWarning = isActive
+      ? `<div class="confirm-session-alert">This session is currently active and will be stopped immediately.</div>`
+      : "";
+    dom.closeSessionWarning.innerHTML = `
+      <p>Closing this session will <strong>permanently delete</strong> its chat history and uploaded attachments from Orca Web. This action cannot be undone.</p>
+      ${activeWarning}
+      <p class="confirm-session-note">Files in your Git worktree and any native CLI transcript on disk are not deleted.</p>
+    `;
+  } else {
+    dom.closeSessionWarning.innerHTML = `
+      <p>Closing this session will <strong>terminate</strong> the running terminal process and permanently remove its session record and scrollback from Orca Web.</p>
+      <p class="confirm-session-note">Files in your Git worktree are not affected.</p>
+    `;
+  }
+
+  dom.closeSessionConfirmBtn.disabled = false;
+  dom.closeSessionConfirmBtn.textContent = "Delete session";
+  dom.closeSessionCancelBtn.disabled = false;
+  dom.closeSessionDismissBtn.disabled = false;
+  openModal("close-session-modal");
+  dom.closeSessionCancelBtn.focus();
+}
+
+async function confirmCloseSession() {
+  const sessionId = state.pendingCloseSessionId;
+  if (!sessionId || state.closingSession) {
+    return;
+  }
+  state.closingSession = true;
+  dom.closeSessionConfirmBtn.disabled = true;
+  dom.closeSessionConfirmBtn.textContent = "Deleting...";
+  dom.closeSessionCancelBtn.disabled = true;
+  dom.closeSessionDismissBtn.disabled = true;
+  let shouldClose = false;
+  try {
+    shouldClose = await closeSession(sessionId);
+  } finally {
+    state.closingSession = false;
+    dom.closeSessionConfirmBtn.disabled = false;
+    dom.closeSessionConfirmBtn.textContent = "Delete session";
+    dom.closeSessionCancelBtn.disabled = false;
+    dom.closeSessionDismissBtn.disabled = false;
+    if (shouldClose) {
+      closeModal("close-session-modal", { force: true });
+    } else if (!dom.closeSessionModal.classList.contains("hidden")) {
+      dom.closeSessionCancelBtn.focus();
+    }
+  }
+}
+
 async function closeSession(sessionId) {
   try {
     await api.deleteSession(sessionId, true);
     terminalManager.dispose(sessionId);
     chatManager.dispose(sessionId);
-    await refreshFleet();
+    await refreshFleet().catch(() => {});
+    return true;
   } catch (err) {
+    if (err && err.status === 404) {
+      terminalManager.dispose(sessionId);
+      chatManager.dispose(sessionId);
+      await refreshFleet().catch(() => {});
+      return true;
+    }
     showToast(err.message, "error");
+    return false;
   }
 }
 
@@ -2898,6 +3027,30 @@ function bindGlobalEvents() {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (!dom.closeSessionModal.classList.contains("hidden") && event.key === "Tab") {
+      const focusables = [
+        dom.closeSessionDismissBtn,
+        dom.closeSessionCancelBtn,
+        dom.closeSessionConfirmBtn,
+      ].filter((el) => el && !el.disabled);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement;
+      if (event.shiftKey) {
+        if (current === first || !focusables.includes(current)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (current === last || !focusables.includes(current)) {
+        event.preventDefault();
+        first.focus();
+      }
+      return;
+    }
     if (event.target.matches('[data-testid="rename-session-input"]')) {
       if (event.key === "Enter") {
         event.preventDefault();
@@ -2932,7 +3085,7 @@ function bindGlobalEvents() {
     const closeBtn = event.target.closest('[data-action="close-session"]');
     if (closeBtn) {
       event.stopPropagation();
-      closeSession(closeBtn.dataset.sessionId);
+      requestCloseSession(closeBtn.dataset.sessionId, closeBtn);
       return;
     }
     const closeFileBtn = event.target.closest('[data-action="close-file-tab"]');
@@ -2974,7 +3127,7 @@ function bindGlobalEvents() {
     const closeBtn = event.target.closest('[data-action="close-session"]');
     if (closeBtn) {
       event.stopPropagation();
-      closeSession(closeBtn.dataset.sessionId);
+      requestCloseSession(closeBtn.dataset.sessionId, closeBtn);
       return;
     }
     const closeFileBtn = event.target.closest('[data-action="close-file-tab"]');
@@ -3155,14 +3308,18 @@ function bindGlobalEvents() {
     }
   });
 
+  dom.closeSessionConfirmBtn.addEventListener("click", () => {
+    confirmCloseSession();
+  });
+
   document.addEventListener("click", (event) => {
     const closeBtn = event.target.closest("[data-close-modal]");
     if (closeBtn) {
-      closeModal(closeBtn.dataset.closeModal);
+      closeModal(closeBtn.dataset.closeModal, { restoreFocus: true });
       return;
     }
     if (event.target.classList.contains("overlay") && event.target.id !== "auth-overlay") {
-      closeModal(event.target.id);
+      closeModal(event.target.id, { restoreFocus: true });
     }
   });
 }
