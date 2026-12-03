@@ -74,7 +74,7 @@ function createFitAddon() {
   return new FitCtor();
 }
 
-export class TerminalPane {
+class TerminalPane {
   constructor(sessionId, { onStatus, onConnectionState, onAuthExpired, onSessionMissing, theme } = {}) {
     this.sessionId = sessionId;
     this.onStatus = onStatus || null;

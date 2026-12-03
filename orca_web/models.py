@@ -22,6 +22,8 @@ _SENSITIVE_ENV_MARKERS = (
     "CREDENTIAL",
 )
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+VALID_EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+MAX_ATTACHMENTS_PER_MESSAGE = 6
 
 
 def new_id() -> str:
@@ -109,6 +111,9 @@ class AgentType(str, Enum):
     CUSTOM = "custom"
 
 
+CHAT_AGENT_TYPES = frozenset({AgentType.CLAUDE.value, AgentType.CODEX.value})
+
+
 class OrcaError(Exception):
     status_code: int = 400
 
@@ -153,6 +158,13 @@ def validate_env_overrides(env_overrides: Optional[Dict[str, str]]) -> Dict[str,
         if not ENV_KEY_RE.match(key_str):
             raise ValidationError(f"Invalid environment variable name: {key_str}")
         clean[key_str] = str(val)
+    return clean
+
+
+def validate_reasoning_effort(raw: str) -> str:
+    clean = raw.strip()
+    if clean and not VALID_EFFORT_RE.match(clean):
+        raise ValidationError("Invalid reasoning_effort")
     return clean
 
 

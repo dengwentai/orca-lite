@@ -14,15 +14,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from .. import __version__
 from ..models import (
-    ENV_KEY_RE as _ENV_KEY_RE,
     ORCA_CTL_ENV_KEYS,
-    AgentType,
     Attachment,
-    PermissionMode,
     SessionStatus,
     ValidationError,
-    new_id as _new_id,
-    validate_env_overrides as _validate_env_overrides,
 )
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
@@ -63,8 +58,6 @@ def rewrite_ctl_command(text: str, *, orca_ctl_enabled: bool) -> Tuple[str, str,
 
 _STRIPPED_ENV_KEYS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", *ORCA_CTL_ENV_KEYS)
 _LEADING_MENTION_RE = re.compile(r"^(?:@\S+\s+)+")
-_CHAT_AGENT_TYPES = {AgentType.CLAUDE.value, AgentType.CODEX.value}
-_VALID_EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _REASONING_HEADLINE_RE = re.compile(r"^\s*\*\*([^*\n]+?)\*\*\s*$")
 
 _COLLAB_ACTION_LABELS: Dict[str, Tuple[str, str]] = {

@@ -15,6 +15,7 @@ from ..models import (
     PermissionMode,
     SessionStatus,
     ValidationError,
+    new_id,
     resolve_binary,
     utc_now_iso,
 )
@@ -29,7 +30,6 @@ from .common import (
     _finalize_pipe_process,
     _iter_json_stream,
     _match_question_answers,
-    _new_id,
     _normalize_questions,
     _normalize_todos,
     _spawn_pipe_process,
@@ -283,7 +283,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 self._write_line(
                     {
                         "type": "control_request",
-                        "request_id": _new_id(),
+                        "request_id": new_id(),
                         "request": {
                             "subtype": "set_permission_mode",
                             "mode": "bypassPermissions",
@@ -302,7 +302,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             self._write_line(
                 {
                     "type": "control_request",
-                    "request_id": _new_id(),
+                    "request_id": new_id(),
                     "request": {"subtype": "interrupt"},
                 }
             )
@@ -393,7 +393,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                         bucket = self._turn_streamed.setdefault(parent_id, {"text": [], "thinking": []})
                         bucket[cb_type].append(msg.id)
             elif cb_type == "tool_use":
-                tool_id = str(cb.get("id") or _new_id())
+                tool_id = str(cb.get("id") or new_id())
                 tool_name = str(cb.get("name") or "tool")
                 tool_input = cb.get("input") if isinstance(cb.get("input"), dict) else {}
                 if not parent_id:
@@ -552,7 +552,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                         role="assistant", kind="text", content=text_val, metadata=base_meta, status="done"
                     )
             elif btype == "tool_use":
-                tool_id = str(block.get("id") or _new_id())
+                tool_id = str(block.get("id") or new_id())
                 tool_name = str(block.get("name") or "tool")
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
                 if tool_name == "TodoWrite" and not parent_id and isinstance(tool_input.get("todos"), list):
@@ -637,7 +637,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 )
 
     def _handle_control_request(self, obj: Dict[str, Any]) -> None:
-        request_id = str(obj.get("request_id") or _new_id())
+        request_id = str(obj.get("request_id") or new_id())
         req = obj.get("request")
         if not isinstance(req, dict) or str(req.get("subtype") or "") != "can_use_tool":
             return
