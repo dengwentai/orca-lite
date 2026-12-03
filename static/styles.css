@@ -4687,6 +4687,7 @@ body.is-resizing-inspector * {
 }
 
 .chat-perm-wrap {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -4695,12 +4696,22 @@ body.is-resizing-inspector * {
   border-radius: 6px;
   border: 1px solid transparent;
   color: var(--text-muted);
+  line-height: 1;
   cursor: pointer;
 }
 
-.chat-perm-wrap:hover {
+.chat-perm-wrap:hover:not(.is-disabled) {
   background: var(--bg-hover);
   border-color: var(--border);
+}
+
+.chat-perm-wrap:focus-within {
+  border-color: var(--border-strong);
+}
+
+.chat-perm-wrap.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .chat-perm-wrap[data-perm="full"] {
@@ -4719,19 +4730,35 @@ body.is-resizing-inspector * {
   flex-shrink: 0;
 }
 
-.chat-perm-select {
-  border: none;
-  background: transparent;
-  color: inherit;
+.chat-perm-label {
   font-family: var(--font-sans);
   font-size: 11.5px;
   font-weight: 550;
-  cursor: pointer;
-  padding: 0;
+  line-height: 1;
+  white-space: nowrap;
 }
 
-.chat-perm-select:focus {
-  outline: none;
+.chat-perm-caret {
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.chat-perm-select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  border: none;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+.chat-perm-select:disabled {
+  cursor: not-allowed;
 }
 
 .chat-perm-select option {
@@ -4752,6 +4779,7 @@ body.is-resizing-inspector * {
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 550;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
