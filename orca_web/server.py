@@ -27,7 +27,6 @@ from .chat import (
     probe_cli_capabilities,
 )
 from .models import (
-    VALID_PERMISSION_MODES as _VALID_PERMISSION_MODES,
     AgentType,
     Attachment,
     ConflictError,
@@ -41,6 +40,7 @@ from .models import (
     ValidationError,
     Worktree,
     new_id,
+    normalize_permission_mode,
     resolve_binary,
     utc_now_iso,
 )
@@ -269,6 +269,24 @@ def _parse_chat_input(
     return text, attachment_ids
 
 
+def _build_sender_metadata(app: OrcaApp, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    raw_from = body.get("from_session_id")
+    if raw_from is None:
+        return None
+    if not isinstance(raw_from, str):
+        raise ValidationError("from_session_id must be a string")
+    from_sid = raw_from.strip()
+    if not from_sid:
+        return None
+    from_rec = app.store.get_session(from_sid)
+    from_title = from_rec.title if from_rec is not None else ""
+    return {
+        "source": "orca-ctl",
+        "from_session_id": from_sid,
+        "from_session_title": from_title,
+    }
+
+
 class OrcaApp:
     def __init__(
         self,
@@ -305,14 +323,35 @@ class OrcaApp:
             use_tmux=use_tmux,
             idle_threshold=idle_threshold,
             on_status_change=self._on_session_status,
-            control_env_provider=self.build_agent_control_env,
         )
         self.chat_manager = ChatManager(
             store=self.store,
             on_status_change=self._on_session_status,
             on_session_updated=self._on_session_updated,
             control_env_provider=self.build_agent_control_env,
+            orca_ctl_enabled_provider=self.is_orca_ctl_enabled,
         )
+
+    def is_orca_ctl_enabled(self) -> bool:
+        return _parse_bool(self.store.get_setting("orca_ctl_enabled", "1"), default=True)
+
+    def get_settings(self) -> Dict[str, Any]:
+        return {"orca_ctl_enabled": self.is_orca_ctl_enabled()}
+
+    def update_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        changed = False
+        for key, val in updates.items():
+            if key == "orca_ctl_enabled":
+                if not isinstance(val, bool):
+                    raise ValidationError("orca_ctl_enabled must be a boolean")
+                self.store.set_setting("orca_ctl_enabled", "1" if val else "0")
+                changed = True
+            else:
+                raise ValidationError(f"Unsupported setting: {key}")
+        settings = self.get_settings()
+        if changed:
+            self.event_hub.broadcast({"type": "settings_updated", "settings": settings})
+        return settings
 
     def set_server_url(self, host: str, port: int) -> None:
         clean_host = (host or "").strip()
@@ -322,14 +361,22 @@ class OrcaApp:
             clean_host = f"[{clean_host}]"
         self.server_url = f"http://{clean_host}:{int(port)}"
 
-    def build_agent_control_env(self, session_id: str, worktree_id: str) -> Dict[str, str]:
-        if not self.server_url:
+    def build_agent_control_env(
+        self,
+        session_id: str,
+        worktree_id: str,
+        parent_session_id: str = "",
+    ) -> Dict[str, str]:
+        if not self.server_url or not self.is_orca_ctl_enabled():
             return {}
         env: Dict[str, str] = {
             "ORCA_WEB_URL": self.server_url,
             "ORCA_WEB_SESSION_ID": session_id,
             "ORCA_WEB_WORKTREE_ID": worktree_id,
         }
+        clean_parent = (parent_session_id or "").strip()
+        if clean_parent:
+            env["ORCA_WEB_PARENT_SESSION_ID"] = clean_parent
         if self.auth_required and self.auth_token:
             env["ORCA_WEB_TOKEN"] = self.auth_token
         base_path = os.environ.get("PATH", "")
@@ -541,11 +588,11 @@ class OrcaApp:
         self.pty_manager.terminate_for_worktree(worktree_id, kill_tmux=True)
         return session_ids
 
-    def hydrate_repo(self, repo_id: str) -> Dict[str, Any]:
+    def hydrate_repo(self, repo_id: str, *, include_git_status: bool = True) -> Dict[str, Any]:
         repo = self.store.get_repo(repo_id)
         if repo is None:
             raise NotFoundError(f"Repository not found: {repo_id}")
-        if Path(repo.path).is_dir():
+        if include_git_status and Path(repo.path).is_dir():
             try:
                 live_wts = git_service.list_worktrees(repo.path)
                 live_paths = {item["path"] for item in live_wts}
@@ -565,7 +612,7 @@ class OrcaApp:
                 for rec in self.store.list_sessions(wt.id)
             ]
             item = wt.to_dict()
-            item["dirty_count"] = git_service.get_dirty_count(wt.path)
+            item["dirty_count"] = git_service.get_dirty_count(wt.path) if include_git_status else 0
             item["sessions"] = sessions
             wt_dicts.append(item)
 
@@ -857,12 +904,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                         if parsed_in is None:
                             continue
                         text, attachment_ids = parsed_in
-                        perm = msg.get("permission_mode")
+                        raw_perm = msg.get("permission_mode")
+                        perm = normalize_permission_mode(raw_perm) if raw_perm is not None else None
                         model = msg.get("model")
                         app.chat_manager.send_message(
                             session_id,
                             text,
-                            permission_mode=perm if isinstance(perm, str) else None,
+                            permission_mode=perm,
                             model=model if isinstance(model, str) else None,
                             attachment_ids=attachment_ids,
                         )
@@ -989,10 +1037,14 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         parts = [unquote(p) for p in raw_path.split("/") if p]
         self._dispatch_api(method, parts, query)
 
-    def _handle_repos_api(self, method: str, parts: List[str]) -> bool:
+    def _handle_repos_api(self, method: str, parts: List[str], query: Dict[str, List[str]]) -> bool:
         app = self._app()
         if parts == ["api", "repos"] and method == "GET":
-            repos = [app.hydrate_repo(r.id) for r in app.store.list_repos()]
+            include_git_status = _parse_bool(query.get("include_git_status", [None])[0], default=True)
+            repos = [
+                app.hydrate_repo(r.id, include_git_status=include_git_status)
+                for r in app.store.list_repos()
+            ]
             self._send_json(HTTPStatus.OK, {"repos": repos})
             return True
 
@@ -1221,13 +1273,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         else:
             raise ValidationError(f"Unsupported agent_type: {agent_type}")
 
-        permission_mode = (
-            PermissionMode.FULL.value
-            if body.get("permission_mode") is None
-            else body.get("permission_mode")
-        )
-        if not isinstance(permission_mode, str) or permission_mode not in _VALID_PERMISSION_MODES:
-            raise ValidationError("Invalid permission_mode")
+        permission_mode = normalize_permission_mode(body.get("permission_mode"))
         model = "" if body.get("model") is None else body.get("model")
         if not isinstance(model, str) or "\x00" in model:
             raise ValidationError("model must be a string without null bytes")
@@ -1237,13 +1283,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         provider_sid = "" if body.get("provider_session_id") is None else body.get("provider_session_id")
         if not isinstance(provider_sid, str) or "\x00" in provider_sid:
             raise ValidationError("provider_session_id must be a string without null bytes")
-        raw_ctl = body.get("orca_ctl_enabled")
-        if raw_ctl is None:
-            orca_ctl_enabled = True
-        elif isinstance(raw_ctl, bool):
-            orca_ctl_enabled = raw_ctl
-        else:
-            raise ValidationError("orca_ctl_enabled must be a boolean")
 
         if mode == SessionMode.CHAT.value:
             chat_live = app.chat_manager.create_session(
@@ -1256,7 +1295,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 reasoning_effort=reasoning_effort,
                 provider_session_id=provider_sid,
                 env_overrides=env_overrides,
-                orca_ctl_enabled=orca_ctl_enabled,
             )
             try:
                 app.store.create_session(chat_live.record)
@@ -1281,7 +1319,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             cols=cols,
             rows=rows,
             env_overrides=env_overrides,
-            orca_ctl_enabled=orca_ctl_enabled,
         )
         try:
             app.store.create_session(live.record)
@@ -1303,10 +1340,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             fields["title"] = new_title.strip()
             fields["title_source"] = "user"
         if "permission_mode" in body and body["permission_mode"] is not None:
-            perm = body["permission_mode"]
-            if not isinstance(perm, str) or perm not in _VALID_PERMISSION_MODES:
-                raise ValidationError("Invalid permission_mode")
-            fields["permission_mode"] = perm
+            fields["permission_mode"] = normalize_permission_mode(body["permission_mode"])
         if "model" in body and body["model"] is not None:
             model_val = body["model"]
             if not isinstance(model_val, str) or "\x00" in model_val:
@@ -1325,11 +1359,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(archived_val, bool):
                 raise ValidationError("archived must be a boolean")
             fields["archived"] = archived_val
-        if "orca_ctl_enabled" in body and body["orca_ctl_enabled"] is not None:
-            ctl_val = body["orca_ctl_enabled"]
-            if not isinstance(ctl_val, bool):
-                raise ValidationError("orca_ctl_enabled must be a boolean")
-            fields["orca_ctl_enabled"] = ctl_val
 
         if existing.mode == SessionMode.CHAT.value:
             chat_live = app.chat_manager.get_or_load(sid) if fields else app.chat_manager.get(sid)
@@ -1338,8 +1367,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             else:
                 summary = app.summarize_session(existing)
         else:
-            if "orca_ctl_enabled" in fields:
-                raise ValidationError("orca_ctl_enabled cannot be changed on terminal sessions")
             pty_live = app.pty_manager.get(sid)
             if fields.get("archived") is True and pty_live is not None:
                 if pty_live.summary().get("status") in (
@@ -1477,18 +1504,19 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 parsed_in = _parse_chat_input(body, require_non_empty=True)
                 assert parsed_in is not None
                 text, attachment_ids = parsed_in
-                perm = body.get("permission_mode")
-                if perm is not None and not isinstance(perm, str):
-                    raise ValidationError("permission_mode must be a string")
+                raw_perm = body.get("permission_mode")
+                perm = normalize_permission_mode(raw_perm) if raw_perm is not None else None
                 model_val = body.get("model")
                 if model_val is not None and not isinstance(model_val, str):
                     raise ValidationError("model must be a string")
+                sender_meta = _build_sender_metadata(app, body)
                 user_msg, summary = app.chat_manager.send_message(
                     sid,
                     text,
                     permission_mode=perm,
                     model=model_val,
                     attachment_ids=attachment_ids,
+                    extra_metadata=sender_meta,
                 )
                 self._send_json(HTTPStatus.ACCEPTED, {"message": user_msg.to_dict(), "session": summary})
                 return True
@@ -1499,7 +1527,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             parsed_in = _parse_chat_input(body, require_non_empty=True)
             assert parsed_in is not None
             text, attachment_ids = parsed_in
-            user_msg, summary = app.chat_manager.steer_message(sid, text, attachment_ids=attachment_ids)
+            sender_meta = _build_sender_metadata(app, body)
+            user_msg, summary = app.chat_manager.steer_message(
+                sid,
+                text,
+                attachment_ids=attachment_ids,
+                extra_metadata=sender_meta,
+            )
             self._send_json(HTTPStatus.ACCEPTED, {"message": user_msg.to_dict(), "session": summary})
             return True
 
@@ -1579,12 +1613,44 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         app = self._app()
         body = self._read_json_body()
 
+        raw_parent_sid = body.get("parent_session_id")
+        if raw_parent_sid is not None and not isinstance(raw_parent_sid, str):
+            raise ValidationError("parent_session_id must be a string")
+        parent_sid = raw_parent_sid.strip() if isinstance(raw_parent_sid, str) else ""
+        parent_rec: Optional[SessionRecord] = None
+        if parent_sid:
+            parent_rec = app.store.get_session(parent_sid)
+            if parent_rec is None:
+                parent_sid = ""
+
+        raw_source_wt_id = body.get("source_worktree_id")
+        if raw_source_wt_id is not None and not isinstance(raw_source_wt_id, str):
+            raise ValidationError("source_worktree_id must be a string")
+        source_wt_id = raw_source_wt_id.strip() if isinstance(raw_source_wt_id, str) else ""
+
+        caller_wt: Optional[Worktree] = None
+        if parent_rec is not None:
+            caller_wt = app.store.get_worktree(parent_rec.worktree_id)
+        if caller_wt is None and source_wt_id:
+            caller_wt = app.store.get_worktree(source_wt_id)
+
         raw_repo = body.get("repo")
-        if not isinstance(raw_repo, str) or not raw_repo.strip():
+        if raw_repo is not None and not isinstance(raw_repo, str):
+            raise ValidationError("repo must be a string")
+        repo_ref = raw_repo.strip() if isinstance(raw_repo, str) else ""
+        if repo_ref:
+            repo = _resolve_dispatch_repo(app, repo_ref)
+        elif caller_wt is not None:
+            caller_repo = app.store.get_repo(caller_wt.repo_id)
+            if caller_repo is None:
+                raise ValidationError("Could not resolve repository from caller worktree")
+            repo = caller_repo
+        else:
             repos = app.store.list_repos()
             avail = ", ".join(r.name for r in repos) if repos else "(none)"
-            raise ValidationError(f"repo is required. Available repos: {avail}")
-        repo = _resolve_dispatch_repo(app, raw_repo.strip())
+            raise ValidationError(
+                f"repo is required when not dispatching from an existing session/worktree. Available repos: {avail}"
+            )
 
         raw_prompt = body.get("prompt")
         if not isinstance(raw_prompt, str) or not raw_prompt.strip():
@@ -1618,25 +1684,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 "branch and base_branch can only be used with new_worktree (use worktree to target an existing branch)"
             )
 
-        raw_parent_sid = body.get("parent_session_id")
-        if raw_parent_sid is not None and not isinstance(raw_parent_sid, str):
-            raise ValidationError("parent_session_id must be a string")
-        parent_sid = raw_parent_sid.strip() if isinstance(raw_parent_sid, str) else ""
-        parent_rec: Optional[SessionRecord] = None
-        if parent_sid:
-            parent_rec = app.store.get_session(parent_sid)
-            if parent_rec is None:
-                parent_sid = ""
-
-        raw_perm = body.get("permission_mode")
-        if raw_perm is not None:
-            if not isinstance(raw_perm, str) or raw_perm not in _VALID_PERMISSION_MODES:
-                raise ValidationError("Invalid permission_mode")
-            permission_mode = raw_perm
-        elif parent_rec is not None:
-            permission_mode = parent_rec.permission_mode
-        else:
-            permission_mode = PermissionMode.FULL.value
+        permission_mode = normalize_permission_mode(body.get("permission_mode"))
 
         raw_agent = body.get("agent_type")
         if raw_agent is not None:
@@ -1648,25 +1696,25 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         else:
             agent_type = AgentType.CODEX.value
 
-        model = "" if body.get("model") is None else body.get("model")
-        if not isinstance(model, str) or "\x00" in model:
+        raw_model = body.get("model")
+        if raw_model is not None and (not isinstance(raw_model, str) or "\x00" in raw_model):
             raise ValidationError("model must be a string without null bytes")
-        reasoning_effort = "" if body.get("reasoning_effort") is None else body.get("reasoning_effort")
-        if not isinstance(reasoning_effort, str) or "\x00" in reasoning_effort:
+        raw_effort = body.get("reasoning_effort")
+        if raw_effort is not None and (not isinstance(raw_effort, str) or "\x00" in raw_effort):
             raise ValidationError("reasoning_effort must be a string without null bytes")
-        clean_effort = reasoning_effort.strip()
+
+        model = raw_model.strip() if isinstance(raw_model, str) else ""
+        clean_effort = raw_effort.strip() if isinstance(raw_effort, str) else ""
+        if parent_rec is not None and agent_type == parent_rec.agent_type:
+            if raw_model is None:
+                model = parent_rec.model
+            if raw_effort is None:
+                clean_effort = parent_rec.reasoning_effort
         if clean_effort and not re.match(r"^[a-zA-Z0-9_-]{1,32}$", clean_effort):
             raise ValidationError("Invalid reasoning_effort")
         title = body.get("title")
         if title is not None and (not isinstance(title, str) or "\x00" in title):
             raise ValidationError("title must be a string without null bytes")
-        raw_ctl = body.get("orca_ctl_enabled")
-        if raw_ctl is None:
-            orca_ctl_enabled = True
-        elif isinstance(raw_ctl, bool):
-            orca_ctl_enabled = raw_ctl
-        else:
-            raise ValidationError("orca_ctl_enabled must be a boolean")
         if not resolve_binary(agent_type):
             raise ValidationError(f"Executable not found on PATH: {agent_type}")
 
@@ -1701,7 +1749,12 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             else:
                 if not worktrees:
                     raise ValidationError(f"Repository '{repo.name}' has no worktrees")
-                wt = next((w for w in worktrees if w.is_main), worktrees[0])
+                same_repo_caller_wt = (
+                    next((w for w in worktrees if w.id == caller_wt.id), None)
+                    if caller_wt is not None and caller_wt.repo_id == repo.id
+                    else None
+                )
+                wt = same_repo_caller_wt or next((w for w in worktrees if w.is_main), worktrees[0])
 
         created_session_id = ""
         session_persisted = False
@@ -1713,8 +1766,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 title=title,
                 permission_mode=permission_mode,
                 model=model,
-                reasoning_effort=reasoning_effort,
-                orca_ctl_enabled=orca_ctl_enabled,
+                reasoning_effort=clean_effort,
                 parent_session_id=parent_sid,
             )
             created_session_id = chat_live.record.id
@@ -1781,6 +1833,12 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         )
         return True
 
+    def _handle_patch_settings(self) -> None:
+        app = self._app()
+        body = self._read_json_body()
+        updated = app.update_settings(body)
+        self._send_json(HTTPStatus.OK, {"settings": updated})
+
     def _dispatch_api(self, method: str, parts: List[str], query: Dict[str, List[str]]) -> None:
         app = self._app()
         if parts == ["api", "health"] and method == "GET":
@@ -1795,13 +1853,18 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     "cli_capabilities": probe_cli_capabilities(force_refresh=refresh),
                     "available_models": discover_available_models(app.store, force_refresh=refresh),
                     "gateway_env": inspect_gateway_env(),
+                    "settings": app.get_settings(),
                 },
             )
             return
 
+        if parts == ["api", "settings"] and method == "PATCH":
+            self._handle_patch_settings()
+            return
+
         if self._handle_dispatch_api(method, parts):
             return
-        if self._handle_repos_api(method, parts):
+        if self._handle_repos_api(method, parts, query):
             return
         if self._handle_worktrees_api(method, parts, query):
             return

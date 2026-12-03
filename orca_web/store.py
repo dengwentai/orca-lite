@@ -61,8 +61,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     pending_fork_session_id TEXT NOT NULL DEFAULT '',
     pending_fork_resume_at TEXT NOT NULL DEFAULT '',
     archived INTEGER NOT NULL DEFAULT 0,
-    orca_ctl_enabled INTEGER NOT NULL DEFAULT 1,
     parent_session_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -107,7 +111,6 @@ _SESSION_V2_COLUMNS = (
     ("pending_fork_session_id", "TEXT NOT NULL DEFAULT ''"),
     ("pending_fork_resume_at", "TEXT NOT NULL DEFAULT ''"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
-    ("orca_ctl_enabled", "INTEGER NOT NULL DEFAULT 1"),
     ("parent_session_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
@@ -128,7 +131,6 @@ _UPDATABLE_SESSION_FIELDS = frozenset(
         "pending_fork_session_id",
         "pending_fork_resume_at",
         "archived",
-        "orca_ctl_enabled",
     }
 )
 
@@ -157,6 +159,12 @@ def _row_to_worktree(row: sqlite3.Row) -> Worktree:
 
 def _row_to_session(row: sqlite3.Row) -> SessionRecord:
     created_at = row["created_at"]
+    raw_perm = row["permission_mode"]
+    permission_mode = (
+        PermissionMode.READ_ONLY.value
+        if raw_perm in (PermissionMode.READ_ONLY.value, "plan")
+        else PermissionMode.FULL.value
+    )
     return SessionRecord(
         id=row["id"],
         worktree_id=row["worktree_id"],
@@ -171,7 +179,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         provider_session_id=row["provider_session_id"] or "",
         model=row["model"] or "",
         reasoning_effort=row["reasoning_effort"] or "",
-        permission_mode=row["permission_mode"] or PermissionMode.FULL.value,
+        permission_mode=permission_mode,
         title_source=row["title_source"] or "default",
         updated_at=row["updated_at"] or created_at,
         resolved_model=row["resolved_model"] or "",
@@ -179,7 +187,6 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         pending_fork_session_id=row["pending_fork_session_id"] or "",
         pending_fork_resume_at=row["pending_fork_resume_at"] or "",
         archived=bool(row["archived"]),
-        orca_ctl_enabled=bool(row["orca_ctl_enabled"]),
         parent_session_id=row["parent_session_id"] or "",
     )
 
@@ -275,11 +282,33 @@ class Store:
         self._conn.execute(
             "UPDATE sessions SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL"
         )
+        self._conn.execute(
+            "UPDATE sessions SET permission_mode = 'read_only' WHERE permission_mode = 'plan'"
+        )
+        self._conn.execute(
+            "UPDATE sessions SET permission_mode = 'full' "
+            "WHERE permission_mode IS NULL OR permission_mode NOT IN ('full', 'read_only')"
+        )
         self._conn.execute("DROP TABLE IF EXISTS diff_notes")
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?", (key,)
+            ).fetchone()
+            return str(row["value"]) if row is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+                    (key, str(value)),
+                )
 
     def upsert_repo(self, name: str, path: str, default_branch: str) -> Repo:
         with self._lock:
@@ -435,8 +464,8 @@ class Store:
                     "env_overrides_json, created_at, mode, provider_session_id, model, "
                     "reasoning_effort, permission_mode, title_source, updated_at, resolved_model, "
                     "fork_parent_session_id, pending_fork_session_id, pending_fork_resume_at, "
-                    "archived, orca_ctl_enabled, parent_session_id"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "archived, parent_session_id"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -459,7 +488,6 @@ class Store:
                         record.pending_fork_session_id,
                         record.pending_fork_resume_at,
                         1 if record.archived else 0,
-                        1 if record.orca_ctl_enabled else 0,
                         record.parent_session_id,
                     ),
                 )
@@ -470,7 +498,7 @@ class Store:
         for key, value in fields.items():
             if key not in _UPDATABLE_SESSION_FIELDS:
                 raise ValueError(f"Unsupported session field: {key}")
-            if key in ("archived", "orca_ctl_enabled"):
+            if key == "archived":
                 updates[key] = 1 if value else 0
             else:
                 updates[key] = value

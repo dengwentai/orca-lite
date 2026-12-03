@@ -57,6 +57,10 @@ const state = {
     cli_capabilities: {},
     gateway_env: {},
   },
+  settings: {
+    orca_ctl_enabled: true,
+  },
+  togglingOrcaCtl: false,
   repos: [],
   activeWorktreeId: null,
   activeSessionId: null,
@@ -303,6 +307,7 @@ const dom = {
   appVersion: document.getElementById("app-version"),
   themeToggleBtn: document.getElementById("theme-toggle-btn"),
   footerThemeBtn: document.getElementById("footer-theme-btn"),
+  footerOrcaCtlBtn: document.getElementById("footer-orca-ctl-btn"),
   themeModeLabel: document.getElementById("theme-mode-label"),
   sidebarCollapseBtn: document.getElementById("sidebar-collapse-btn"),
   sidebarExpandBtn: document.getElementById("sidebar-expand-btn"),
@@ -404,11 +409,11 @@ const chatManager = new ChatManager({
   getSessionById(sessionId) {
     return findSessionById(sessionId);
   },
+  isOrcaCtlEnabled() {
+    return state.settings.orca_ctl_enabled !== false;
+  },
   onOpenSession(sessionId) {
     openDispatchedSession(sessionId);
-  },
-  onConfirmAction(options) {
-    return requestConfirmAction(options);
   },
   async onSessionForked(forkedSession) {
     if (!forkedSession || !forkedSession.id) {
@@ -950,6 +955,32 @@ function renderHealth() {
     dom.tmuxBadge.className = "meta-badge warn";
     dom.tmuxBadge.title = "Direct PTY backend (tmux not found)";
   }
+
+  renderOrcaCtlToggle();
+}
+
+function renderOrcaCtlToggle() {
+  if (!dom.footerOrcaCtlBtn) {
+    return;
+  }
+  const enabled = state.settings.orca_ctl_enabled !== false;
+  dom.footerOrcaCtlBtn.textContent = enabled ? "orca-ctl: on" : "orca-ctl: off";
+  dom.footerOrcaCtlBtn.classList.toggle("is-on", enabled);
+  dom.footerOrcaCtlBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
+  dom.footerOrcaCtlBtn.disabled = state.togglingOrcaCtl;
+  dom.footerOrcaCtlBtn.title = enabled
+    ? "orca-ctl enabled globally (applies to new/restarted sessions) — click to disable"
+    : "orca-ctl disabled globally (applies to new/restarted sessions) — click to enable";
+}
+
+function applySettings(nextSettings) {
+  if (nextSettings && typeof nextSettings === "object") {
+    if (typeof nextSettings.orca_ctl_enabled === "boolean") {
+      state.settings.orca_ctl_enabled = nextSettings.orca_ctl_enabled;
+    }
+  }
+  renderOrcaCtlToggle();
+  chatManager.refreshSlashMenus();
 }
 
 function isSessionVisibleOnScreen(sessionId) {
@@ -2415,6 +2446,7 @@ function applySessionUpdated(incoming) {
   if (matched.mode === "chat") {
     chatManager.updateSession(matched);
   }
+  chatManager.syncAllLineage();
   if (archivedChanged) {
     reconcileSelection();
     markVisibleSessionsRead({ rerender: false });
@@ -2505,6 +2537,7 @@ async function refreshFleet({ reloadInspector = false } = {}) {
   }
   renderAll();
   chatManager.syncAllDispatchCardStatuses();
+  chatManager.syncAllLineage();
   const activeWorktreeChanged = prevActiveWorktreeId !== state.activeWorktreeId;
   if (reloadInspector || activeWorktreeChanged) {
     await refreshInspectorData();
@@ -2708,7 +2741,7 @@ async function selectWorktree(worktreeId, preferredSessionId = null) {
 
 async function openDispatchedSession(sessionId) {
   if (!sessionId) {
-    showToast("Dispatched session no longer exists", "error");
+    showToast("Session no longer exists", "error");
     return;
   }
   let entry = findSessionEntryById(sessionId);
@@ -2719,7 +2752,7 @@ async function openDispatchedSession(sessionId) {
     entry = findSessionEntryById(sessionId);
   }
   if (!entry) {
-    showToast("Dispatched session no longer exists", "error");
+    showToast("Session no longer exists", "error");
     return;
   }
   if (entry.session.archived && !state.showArchived) {
@@ -3226,6 +3259,8 @@ function connectEventsSocket() {
       applySessionUpdated(msg.session);
     } else if (msg.type === "sessions_changed") {
       scheduleFleetRefresh();
+    } else if (msg.type === "settings_updated" && msg.settings) {
+      applySettings(msg.settings);
     }
   };
 
@@ -3340,6 +3375,9 @@ async function bootstrapApp() {
   try {
     const [health, reposRes] = await Promise.all([api.getHealth(), api.listRepos()]);
     state.health = health;
+    if (health && health.settings) {
+      applySettings(health.settings);
+    }
     state.repos = reposRes.repos || [];
     reconcileSelection();
     syncUnreadWithFleet(null);
@@ -3445,11 +3483,40 @@ function bindSidebarEvents() {
   dom.envModalBtn.addEventListener("click", async () => {
     try {
       state.health = await api.getHealth({ refresh: true });
+      if (state.health && state.health.settings) {
+        applySettings(state.health.settings);
+      }
       renderHealth();
     } catch {}
     renderEnvModal();
     openModal("env-modal");
   });
+
+  if (dom.footerOrcaCtlBtn) {
+    dom.footerOrcaCtlBtn.addEventListener("click", async () => {
+      if (state.togglingOrcaCtl) {
+        return;
+      }
+      const nextVal = !(state.settings.orca_ctl_enabled !== false);
+      state.togglingOrcaCtl = true;
+      renderOrcaCtlToggle();
+      try {
+        const res = await api.updateSettings({ orca_ctl_enabled: nextVal });
+        applySettings(res.settings || { orca_ctl_enabled: nextVal });
+        showToast(
+          nextVal
+            ? "orca-ctl enabled (applies to new/restarted sessions)"
+            : "orca-ctl disabled (applies to new/restarted sessions)",
+          "info"
+        );
+      } catch (err) {
+        showToast(err.message || "Failed to update settings", "error");
+      } finally {
+        state.togglingOrcaCtl = false;
+        renderOrcaCtlToggle();
+      }
+    });
+  }
 
   dom.needsYouList.addEventListener("click", (event) => {
     const btn = event.target.closest('[data-action="jump-session"]');

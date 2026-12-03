@@ -6,17 +6,27 @@ const ORCA_CTL_SLASH_COMMAND = {
   name: "ctl",
   prefix: "/",
   insert_text: "/ctl",
-  scope: "orca-web",
-  description: "Control Orca Web via orca-ctl (dispatch, send, status, sessions, repos, worktrees)",
+  usage: "/ctl <instruction>",
+  scope: "orca-ctl",
+  description: "Hand off or control sessions via orca-ctl (worktree, repo, Claude <-> Codex)",
   argument_hint: "<instruction>",
 };
 
 export class ChatAutocompleteController {
-  constructor({ inputEl, mentionMenuEl, slashMenuEl, getSession, isDisposed, onResizeInput } = {}) {
+  constructor({
+    inputEl,
+    mentionMenuEl,
+    slashMenuEl,
+    getSession,
+    isOrcaCtlEnabled,
+    isDisposed,
+    onResizeInput,
+  } = {}) {
     this.inputEl = inputEl || null;
     this.mentionMenuEl = mentionMenuEl || null;
     this.slashMenuEl = slashMenuEl || null;
     this.getSession = typeof getSession === "function" ? getSession : () => ({});
+    this.isOrcaCtlEnabled = typeof isOrcaCtlEnabled === "function" ? isOrcaCtlEnabled : () => true;
     this.isDisposed = typeof isDisposed === "function" ? isDisposed : () => false;
     this.onResizeInput = typeof onResizeInput === "function" ? onResizeInput : () => {};
 
@@ -391,9 +401,8 @@ export class ChatAutocompleteController {
   }
 
   getAvailableSlashCommands() {
-    const session = this.getSession();
     const base = Array.isArray(this.slashState.allCommands) ? this.slashState.allCommands : [];
-    const includeCtl = this.slashState.trigger === "/" && session.orca_ctl_enabled !== false;
+    const includeCtl = this.slashState.trigger === "/" && Boolean(this.isOrcaCtlEnabled());
     if (!includeCtl) {
       return base;
     }

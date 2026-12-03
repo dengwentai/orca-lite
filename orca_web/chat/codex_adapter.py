@@ -22,7 +22,6 @@ from ..models import (
 )
 from .common import (
     ORCA_CTL_ENV_KEYS,
-    ORCA_CTL_NATIVE_HINT,
     _AppServerRpcError,
     _AppServerUnavailableError,
     _BaseChatAdapter,
@@ -52,6 +51,7 @@ from .common import (
     _truncate_tool_output,
     _wait_or_kill_process,
     _write_json_line,
+    build_orca_ctl_pointer,
 )
 
 if TYPE_CHECKING:
@@ -66,11 +66,9 @@ _DECISION_MAP = {
 
 
 def _codex_permission_policy(mode: str) -> Tuple[str, str]:
-    if mode == PermissionMode.FULL.value:
-        return "never", "danger-full-access"
-    if mode == PermissionMode.PLAN.value:
+    if mode == PermissionMode.READ_ONLY.value:
         return "on-request", "read-only"
-    return "on-request", "workspace-write"
+    return "never", "danger-full-access"
 
 
 class CodexAppServerAdapter(_BaseChatAdapter):
@@ -124,8 +122,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         }
         if rec.model:
             base_params["model"] = rec.model
-        if rec.orca_ctl_enabled and self._env_overrides.get("ORCA_WEB_URL"):
-            base_params["developerInstructions"] = ORCA_CTL_NATIVE_HINT
+        if self._session.is_orca_ctl_enabled() and self._env_overrides.get("ORCA_WEB_URL"):
+            base_params["developerInstructions"] = build_orca_ctl_pointer()
             shell_config: Dict[str, Any] = {}
             for key in (*ORCA_CTL_ENV_KEYS, "PATH"):
                 val = self._env_overrides.get(key)
@@ -1375,14 +1373,14 @@ class CodexExecAdapter(_BaseChatAdapter):
             raise ValidationError("Executable not found on PATH: codex")
         rec = self._session.record
         perm_flags: List[str] = []
-        if rec.permission_mode == PermissionMode.FULL.value:
-            perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
-        elif rec.permission_mode == PermissionMode.PLAN.value:
+        if rec.permission_mode == PermissionMode.READ_ONLY.value:
             perm_flags.extend(["--sandbox", "read-only"])
+        else:
+            perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
         if rec.reasoning_effort:
             perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
-        if rec.orca_ctl_enabled and self._env_overrides.get("ORCA_WEB_URL"):
-            perm_flags.extend(["-c", f"developer_instructions={json.dumps(ORCA_CTL_NATIVE_HINT)}"])
+        if self._session.is_orca_ctl_enabled() and self._env_overrides.get("ORCA_WEB_URL"):
+            perm_flags.extend(["-c", f"developer_instructions={json.dumps(build_orca_ctl_pointer())}"])
             for key in (*ORCA_CTL_ENV_KEYS, "PATH"):
                 val = self._env_overrides.get(key)
                 if val:

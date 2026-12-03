@@ -19,7 +19,6 @@ from ..models import (
     utc_now_iso,
 )
 from .common import (
-    ORCA_CTL_NATIVE_HINT,
     _BaseChatAdapter,
     _build_claude_tool_use_meta,
     _build_context_usage,
@@ -38,6 +37,7 @@ from .common import (
     _summarize_tool_call,
     _truncate_tool_output,
     _write_json_line,
+    build_orca_ctl_pointer,
 )
 
 if TYPE_CHECKING:
@@ -91,19 +91,13 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if rec.permission_mode == PermissionMode.FULL.value:
             argv.append("--dangerously-skip-permissions")
         else:
-            argv.extend(["--permission-prompt-tool", "stdio"])
-            if rec.permission_mode in (
-                PermissionMode.DEFAULT.value,
-                PermissionMode.ACCEPT_EDITS.value,
-                PermissionMode.PLAN.value,
-            ):
-                argv.extend(["--permission-mode", rec.permission_mode])
+            argv.extend(["--permission-prompt-tool", "stdio", "--permission-mode", "plan"])
         if rec.model:
             argv.extend(["--model", rec.model])
         if rec.reasoning_effort:
             argv.extend(["--effort", rec.reasoning_effort])
-        if rec.orca_ctl_enabled and self._env_overrides.get("ORCA_WEB_URL"):
-            argv.extend(["--append-system-prompt", ORCA_CTL_NATIVE_HINT])
+        if self._session.is_orca_ctl_enabled() and self._env_overrides.get("ORCA_WEB_URL"):
+            argv.extend(["--append-system-prompt", build_orca_ctl_pointer()])
         if rec.pending_fork_session_id:
             argv.extend(["--resume", rec.pending_fork_session_id, "--fork-session"])
             effective_resume_at = resume_at_uuid or rec.pending_fork_resume_at
@@ -283,7 +277,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if (
             kind == "plan"
             and decision in ("allow", "allow_session")
-            and self._session.record.permission_mode == PermissionMode.PLAN.value
+            and self._session.record.permission_mode == PermissionMode.READ_ONLY.value
         ):
             try:
                 self._write_line(
@@ -292,13 +286,13 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                         "request_id": _new_id(),
                         "request": {
                             "subtype": "set_permission_mode",
-                            "mode": PermissionMode.DEFAULT.value,
+                            "mode": "bypassPermissions",
                         },
                     }
                 )
             except ValidationError:
                 pass
-            self._session.update_record_fields(permission_mode=PermissionMode.DEFAULT.value)
+            self._session.update_record_fields(permission_mode=PermissionMode.FULL.value)
 
     def interrupt(self) -> None:
         proc = self._proc
