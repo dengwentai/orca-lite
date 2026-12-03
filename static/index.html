@@ -545,6 +545,20 @@
     </div>
   </div>
 
+  <div id="confirm-action-modal" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-action-title" aria-describedby="confirm-action-body" data-testid="confirm-action-modal">
+    <div class="modal-card modal-confirm">
+      <div class="modal-header">
+        <h3 id="confirm-action-title">Confirm</h3>
+        <button type="button" class="icon-btn modal-close" id="confirm-action-dismiss-btn" data-close-modal="confirm-action-modal" aria-label="Close">&times;</button>
+      </div>
+      <div id="confirm-action-body" class="confirm-session-warning"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="confirm-action-cancel-btn" data-close-modal="confirm-action-modal" data-testid="confirm-action-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="confirm-action-ok-btn" data-testid="confirm-action-ok-btn">Continue</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script src="./vendor/xterm.js"></script>
