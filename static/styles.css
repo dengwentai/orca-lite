@@ -678,12 +678,94 @@ body {
   padding: 4px 6px;
 }
 
-.repo-title-wrap {
+.repo-title-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 1;
+  padding: 2px 5px 2px 3px;
+  margin-left: -3px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.repo-title-btn:hover:not(:disabled) {
+  background: var(--bg-sidebar-hover);
+}
+
+.repo-title-btn:disabled {
+  cursor: default;
+}
+
+.repo-title-btn:disabled .sidebar-chevron-svg,
+.wt-collapse-btn:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.sidebar-chevron-svg {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 0.12s ease;
+}
+
+.repo-title-btn.is-collapsed .sidebar-chevron-svg,
+.wt-collapse-btn.is-collapsed .sidebar-chevron-svg {
+  transform: rotate(-90deg);
+}
+
+.sidebar-collapse-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.sidebar-collapse-count,
+.wt-session-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.wt-collapse-btn,
+.wt-collapse-spacer {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: -2px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.wt-collapse-btn {
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.wt-collapse-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .repo-folder-icon {
