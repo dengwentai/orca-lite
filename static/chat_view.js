@@ -738,6 +738,7 @@ export class ChatPane {
       this.orcaCtlBtn.setAttribute("aria-pressed", ctlEnabled ? "true" : "false");
       this.orcaCtlBtn.disabled = isBusy || this.togglingOrcaCtl;
       this.orcaCtlBtn.title = this.getOrcaCtlTitle(ctlEnabled);
+      this.autocomplete.refreshSlashMenuIfOpen();
     }
     this.modelPicker.syncButton({
       isTurnActive,
@@ -888,6 +889,24 @@ export class ChatPane {
       : [];
     if (!text && cleanAttachmentIds.length === 0) {
       return false;
+    }
+    const ctlMatch = text.match(/^\s*\/ctl(?:\s+([\s\S]*))?$/i);
+    if (ctlMatch) {
+      if (this.session.orca_ctl_enabled === false) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast(
+            "orca-ctl is disabled for this session; enable the orca-ctl toggle first to use /ctl",
+            "error"
+          );
+        }
+        return false;
+      }
+      if (!(ctlMatch[1] || "").trim()) {
+        if (this.callbacks.onToast) {
+          this.callbacks.onToast("Usage: /ctl <instruction>", "error");
+        }
+        return false;
+      }
     }
     this.autocomplete.closeAll();
     this.pinnedToBottom = true;

@@ -2,6 +2,15 @@ import { api } from "./api.js";
 import { FILE_ICON_SVG } from "./chat_cards.js";
 import { escapeHtml } from "./markdown.js";
 
+const ORCA_CTL_SLASH_COMMAND = {
+  name: "ctl",
+  prefix: "/",
+  insert_text: "/ctl",
+  scope: "orca-web",
+  description: "Control Orca Web via orca-ctl (dispatch, send, status, sessions, repos, worktrees)",
+  argument_hint: "<instruction>",
+};
+
 export class ChatAutocompleteController {
   constructor({ inputEl, mentionMenuEl, slashMenuEl, getSession, isDisposed, onResizeInput } = {}) {
     this.inputEl = inputEl || null;
@@ -381,9 +390,28 @@ export class ChatAutocompleteController {
     this.slashState.inFlightPromise = req;
   }
 
+  getAvailableSlashCommands() {
+    const session = this.getSession();
+    const base = Array.isArray(this.slashState.allCommands) ? this.slashState.allCommands : [];
+    const includeCtl = this.slashState.trigger === "/" && session.orca_ctl_enabled !== false;
+    if (!includeCtl) {
+      return base;
+    }
+    const filtered = base.filter(
+      (cmd) => !((cmd.prefix || "/") === "/" && String(cmd.name || "").toLowerCase() === "ctl")
+    );
+    return [ORCA_CTL_SLASH_COMMAND, ...filtered];
+  }
+
+  refreshSlashMenuIfOpen() {
+    if (this.slashState.open) {
+      this.updateSlashMatches();
+    }
+  }
+
   updateSlashMatches() {
     const needle = String(this.slashState.query || "").trim().toLowerCase();
-    const all = this.slashState.allCommands || [];
+    const all = this.getAvailableSlashCommands();
     let matched = [];
     if (!needle) {
       matched = all.slice(0, 48);
@@ -435,7 +463,7 @@ export class ChatAutocompleteController {
           ? "Codex"
           : session.agent_type || "Agent";
 
-    if (this.slashState.loading && this.slashState.allCommands.length === 0) {
+    if (this.slashState.loading && this.slashState.items.length === 0) {
       this.slashMenuEl.innerHTML = `<div class="chat-mention-empty">Loading available ${escapeHtml(agentLabel)} commands...</div>`;
       return;
     }

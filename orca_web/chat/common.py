@@ -36,12 +36,32 @@ ORCA_CTL_ENV_KEYS = (
     "ORCA_WEB_TOKEN",
 )
 ORCA_CTL_NATIVE_HINT = (
-    "You are running inside Orca Web with the `orca-ctl` CLI on PATH (already connected to this Orca Web server). "
-    "ONLY when the user explicitly asks to interact with Orca Web—such as inspecting registered repos/worktrees, "
-    "creating/deleting worktrees, or dispatching/managing separate Claude/Codex sessions across projects—run "
-    "`orca-ctl --help` and use `orca-ctl` instead of launching `claude`/`codex` directly in shell. "
-    "Never run mutating `orca-ctl` actions unprompted."
+    "You are running inside Orca Web with the `orca-ctl` CLI on PATH (pre-configured for this Orca Web server).\n"
+    "Commands: `repos`, `dispatch`, `sessions`, `status`, `send`, `worktree create|delete` "
+    "(run `orca-ctl <cmd> --help` for flags).\n"
+    "Use `orca-ctl` instead of built-in subagents or raw `claude`/`codex`/`git worktree` shell commands when the user asks to:\n"
+    "- work in another registered repo, or spin up an isolated worktree/branch for a task,\n"
+    "- launch or switch to a different agent type (e.g. Claude <-> Codex) or a separate persistent session visible in Orca Web,\n"
+    "- inspect, check status of, or send follow-up/steer instructions to other sessions,\n"
+    "- create or delete a worktree.\n"
+    "Keep built-in subagents for local, ephemeral subtasks inside the current repo.\n"
+    "Read-only queries (`repos`, `sessions`, `status`) are safe whenever context helps; "
+    "only run mutating commands (`dispatch`, `send`, `worktree create|delete`) when aligned with the user's request."
 )
+_CTL_COMMAND_RE = re.compile(r"^\s*/ctl(?:\s+([\s\S]*))?$", re.IGNORECASE)
+
+
+def rewrite_ctl_command(text: str, *, orca_ctl_enabled: bool) -> Tuple[str, str, bool]:
+    match = _CTL_COMMAND_RE.match(text or "")
+    if not match:
+        return text, text.strip(), False
+    if not orca_ctl_enabled:
+        raise ValidationError("orca-ctl is disabled for this session; enable the orca-ctl toggle first to use /ctl")
+    body = (match.group(1) or "").strip()
+    if not body:
+        raise ValidationError("Usage: /ctl <instruction>")
+    adapter_text = f"[orca-ctl] Use `orca-ctl` to handle this request:\n{body}"
+    return adapter_text, body, True
 
 _STRIPPED_ENV_KEYS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", *ORCA_CTL_ENV_KEYS)
 _LEADING_MENTION_RE = re.compile(r"^(?:@\S+\s+)+")
