@@ -1216,19 +1216,62 @@ body {
   flex-shrink: 0;
 }
 
+.session-tabs-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+  height: 100%;
+}
+
+.session-tabs-scroll-btn {
+  align-self: center;
+  width: 20px;
+  height: 24px;
+  font-size: 15px;
+  line-height: 1;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.session-tabs-scroll-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
 .session-tabs {
   display: flex;
   align-items: stretch;
   gap: 2px;
   overflow-x: auto;
+  overflow-y: hidden;
   min-width: 0;
   flex: 1 1 auto;
   height: 100%;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.session-tabs:hover {
+  scrollbar-color: var(--border-strong) transparent;
 }
 
 .session-tabs::-webkit-scrollbar {
-  display: none;
+  height: 3px;
+}
+
+.session-tabs::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.session-tabs::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 3px;
+}
+
+.session-tabs:hover::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
 }
 
 .tabs-empty-hint {
@@ -2747,16 +2790,29 @@ body.is-resizing-inspector * {
 
 .session-rename-btn,
 .session-archive-btn,
-.session-archive-btn:disabled {
+.session-archive-btn:disabled,
+.session-close-btn {
   opacity: 0;
   width: 18px;
   height: 18px;
   flex-shrink: 0;
 }
 
+.session-close-btn {
+  font-size: 14px;
+  line-height: 1;
+}
+
+.session-close-btn:hover {
+  color: var(--danger);
+}
+
 .nested-session-row:hover .session-rename-btn,
 .nested-session-row:focus-within .session-rename-btn,
 .session-rename-btn:focus,
+.nested-session-row:hover .session-close-btn,
+.nested-session-row:focus-within .session-close-btn,
+.session-close-btn:focus,
 .nested-session-row:hover .session-archive-btn:not(:disabled),
 .nested-session-row:focus-within .session-archive-btn:not(:disabled),
 .session-archive-btn:focus:not(:disabled),
