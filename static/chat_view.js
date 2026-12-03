@@ -31,8 +31,16 @@ import {
 const MAX_CONSECUTIVE_FAILED_OPENS = 3;
 
 const PERMISSION_OPTIONS = [
-  { value: "full", label: "Full Access" },
-  { value: "read_only", label: "Read Only" },
+  {
+    value: "full",
+    label: "Full Access",
+    description: "Edit files and run commands freely",
+  },
+  {
+    value: "read_only",
+    label: "Read Only",
+    description: "Inspect code and plan without editing",
+  },
 ];
 
 const SEND_ARROW_SVG = renderIcon("icon-send", { size: 14 });
@@ -140,6 +148,7 @@ class ChatPane {
     this.reconnectTimer = null;
     this.ws = null;
     this.pinnedToBottom = true;
+    this.permMenuOpen = false;
 
     this.hostEl = document.createElement("div");
     this.hostEl.className = "chat-pane-root";
@@ -177,8 +186,9 @@ class ChatPane {
     this.attachImageBtn = this.hostEl.querySelector('[data-testid="chat-attach-image-btn"]');
     this.attachmentInputEl = this.hostEl.querySelector('[data-role="attachment-input"]');
     this.composerInput = this.hostEl.querySelector('[data-testid="chat-composer-input"]');
-    this.permissionSelect = this.hostEl.querySelector('[data-testid="chat-permission-select"]');
+    this.permissionBtnEl = this.hostEl.querySelector('[data-testid="chat-permission-select"]');
     this.permissionLabelEl = this.hostEl.querySelector('[data-role="permission-label"]');
+    this.permissionMenuEl = this.hostEl.querySelector('[data-role="permission-menu"]');
     this.modelBtnEl = this.hostEl.querySelector('[data-testid="chat-model-btn"]');
     this.modelLabelEl = this.hostEl.querySelector('[data-role="model-label"]');
     this.modelMenuEl = this.hostEl.querySelector('[data-role="model-menu"]');
@@ -212,6 +222,7 @@ class ChatPane {
       },
       onBeforeOpen: () => {
         this.autocomplete.closeAll();
+        this.closePermissionMenu();
       },
       onSyncControls: () => {
         this.syncComposerControls();
@@ -221,6 +232,9 @@ class ChatPane {
       if (this.modelPicker.isOpen() && !this.hostEl.contains(event.target)) {
         this.modelPicker.close();
       }
+      if (this.permMenuOpen && !this.hostEl.contains(event.target)) {
+        this.closePermissionMenu();
+      }
       if (this.autocomplete.isOpen() && !this.hostEl.contains(event.target)) {
         this.autocomplete.closeAll();
       }
@@ -229,8 +243,17 @@ class ChatPane {
       }
     };
     this.boundDocumentKeyDown = (event) => {
-      if (event.key === "Escape" && this.armedRewindId) {
-        this.clearArmedRewind({ rerender: true });
+      if (event.key === "Escape") {
+        if (this.permMenuOpen) {
+          const shouldRefocus = this.permissionMenuEl?.contains(document.activeElement);
+          this.closePermissionMenu();
+          if (shouldRefocus) {
+            this.permissionBtnEl?.focus();
+          }
+        }
+        if (this.armedRewindId) {
+          this.clearArmedRewind({ rerender: true });
+        }
       }
     };
     document.addEventListener("mousedown", this.boundOutsideClick);
@@ -345,7 +368,24 @@ class ChatPane {
 
   buildShellHtml() {
     const permOptionsHtml = PERMISSION_OPTIONS.map(
-      (opt) => `<option value="${escapeHtml(opt.value)}">${escapeHtml(opt.label)}</option>`
+      (opt) => `
+        <button
+          type="button"
+          role="menuitemradio"
+          class="chat-perm-option"
+          data-action="pick-permission"
+          data-perm-value="${escapeHtml(opt.value)}"
+          aria-checked="false"
+        >
+          <span class="chat-perm-option-main">
+            <span class="chat-perm-option-title">
+              <span class="chat-perm-option-dot" aria-hidden="true"></span>
+              <span>${escapeHtml(opt.label)}</span>
+            </span>
+            <span class="chat-perm-option-desc">${escapeHtml(opt.description)}</span>
+          </span>
+          <span class="chat-perm-option-check" aria-hidden="true">✓</span>
+        </button>`
     ).join("");
 
     return `
@@ -404,16 +444,30 @@ class ChatPane {
                 accept="image/png,image/jpeg,image/webp,image/gif"
                 multiple
               />
-              <label class="chat-perm-wrap" title="Permission mode">
-                ${SHIELD_SVG}
-                <span class="chat-perm-label" data-role="permission-label">Full Access</span>
-                <span class="chat-perm-caret" aria-hidden="true">▾</span>
-                <select
-                  class="chat-perm-select"
-                  data-testid="chat-permission-select"
+              <div class="chat-perm-picker" data-role="permission-picker">
+                <div
+                  class="chat-perm-menu hidden"
+                  role="menu"
                   aria-label="Permission mode"
-                >${permOptionsHtml}</select>
-              </label>
+                  data-role="permission-menu"
+                  data-testid="chat-permission-menu"
+                >${permOptionsHtml}</div>
+                <button
+                  type="button"
+                  class="chat-perm-wrap"
+                  data-action="toggle-permission-menu"
+                  data-testid="chat-permission-select"
+                  data-perm="full"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  aria-label="Permission mode"
+                  title="Permission mode"
+                >
+                  ${SHIELD_SVG}
+                  <span class="chat-perm-label" data-role="permission-label">Full Access</span>
+                  <span class="chat-perm-caret" aria-hidden="true">▾</span>
+                </button>
+              </div>
             </div>
             <div class="chat-toolbar-right">
               <span
@@ -782,13 +836,71 @@ class ChatPane {
     }
   }
 
+  openPermissionMenu() {
+    if (this.disposed || this.isBusy() || !this.permissionMenuEl || !this.permissionBtnEl) {
+      return;
+    }
+    this.modelPicker.close();
+    this.autocomplete.closeAll();
+    this.permMenuOpen = true;
+    this.permissionMenuEl.classList.remove("hidden");
+    this.permissionBtnEl.classList.add("is-open");
+    this.permissionBtnEl.setAttribute("aria-expanded", "true");
+  }
+
+  closePermissionMenu() {
+    if (!this.permMenuOpen) {
+      return;
+    }
+    this.permMenuOpen = false;
+    this.permissionMenuEl?.classList.add("hidden");
+    this.permissionBtnEl?.classList.remove("is-open");
+    this.permissionBtnEl?.setAttribute("aria-expanded", "false");
+  }
+
+  togglePermissionMenu() {
+    if (this.permMenuOpen) {
+      this.closePermissionMenu();
+    } else {
+      this.openPermissionMenu();
+    }
+  }
+
+  async selectPermissionMode(nextMode) {
+    this.closePermissionMenu();
+    if (!PERMISSION_OPTIONS.some((opt) => opt.value === nextMode)) {
+      return;
+    }
+    const prevMode = this.session.permission_mode || "full";
+    if (nextMode === prevMode) {
+      return;
+    }
+    this.session.permission_mode = nextMode;
+    this.syncComposerControls();
+    try {
+      const res = await api.updateSession(this.sessionId, { permission_mode: nextMode });
+      if (this.disposed) {
+        return;
+      }
+      if (res.session && this.callbacks.onSessionUpdated) {
+        this.callbacks.onSessionUpdated(res.session);
+      }
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+      this.session.permission_mode = prevMode;
+      this.syncComposerControls();
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message, "error");
+      }
+    }
+  }
+
   syncComposerControls() {
     const rawMode = this.session.permission_mode || "full";
     const permOpt = PERMISSION_OPTIONS.find((o) => o.value === rawMode) || PERMISSION_OPTIONS[0];
     const mode = permOpt.value;
-    if (this.permissionSelect && this.permissionSelect.value !== mode) {
-      this.permissionSelect.value = mode;
-    }
     if (this.permissionLabelEl && this.permissionLabelEl.textContent !== permOpt.label) {
       this.permissionLabelEl.textContent = permOpt.label;
     }
@@ -798,11 +910,19 @@ class ChatPane {
     const isBusy = this.isBusy();
     const isMutating = this.rewinding || this.forking;
     const isUploading = this.hasUploadingAttachments();
-    if (this.permissionSelect) {
-      const wrap = this.permissionSelect.closest(".chat-perm-wrap");
-      if (wrap) {
-        wrap.dataset.perm = mode;
-        wrap.classList.toggle("is-disabled", isBusy);
+    if (isBusy && this.permMenuOpen) {
+      this.closePermissionMenu();
+    }
+    if (this.permissionBtnEl) {
+      this.permissionBtnEl.dataset.perm = mode;
+      this.permissionBtnEl.disabled = isBusy;
+      this.permissionBtnEl.classList.toggle("is-disabled", isBusy);
+    }
+    if (this.permissionMenuEl) {
+      for (const optEl of this.permissionMenuEl.querySelectorAll('[data-action="pick-permission"]')) {
+        const isActive = optEl.dataset.permValue === mode;
+        optEl.classList.toggle("active", isActive);
+        optEl.setAttribute("aria-checked", isActive ? "true" : "false");
       }
     }
     this.modelPicker.syncButton({
@@ -824,9 +944,6 @@ class ChatPane {
     }
     if (this.slashBtn) {
       this.slashBtn.disabled = isMutating;
-    }
-    if (this.permissionSelect) {
-      this.permissionSelect.disabled = isBusy;
     }
     if (this.steerBtn) {
       this.steerBtn.classList.toggle("hidden", !isRunning);
@@ -974,10 +1091,9 @@ class ChatPane {
       }
     }
     this.autocomplete.closeAll();
+    this.closePermissionMenu();
     this.pinnedToBottom = true;
-    const permission_mode = this.permissionSelect
-      ? this.permissionSelect.value
-      : this.session.permission_mode || "full";
+    const permission_mode = this.session.permission_mode || "full";
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         const payload = isSteer
@@ -1576,6 +1692,9 @@ class ChatPane {
       if (this.modelPicker.isOpen() && !event.target.closest(".chat-model-picker")) {
         this.modelPicker.close();
       }
+      if (this.permMenuOpen && !event.target.closest(".chat-perm-picker")) {
+        this.closePermissionMenu();
+      }
       if (this.autocomplete.isOpen() && !event.target.closest(".chat-composer-dock")) {
         this.autocomplete.closeAll();
       }
@@ -1806,6 +1925,20 @@ class ChatPane {
           return;
         }
 
+        const permToggle = event.target.closest('[data-action="toggle-permission-menu"]');
+        if (permToggle) {
+          event.stopPropagation();
+          this.togglePermissionMenu();
+          return;
+        }
+
+        const pickPermBtn = event.target.closest('[data-action="pick-permission"]');
+        if (pickPermBtn) {
+          event.stopPropagation();
+          await this.selectPermissionMode(pickPermBtn.dataset.permValue || "");
+          return;
+        }
+
         const modelToggle = event.target.closest('[data-action="toggle-model-menu"]');
         if (modelToggle) {
           event.stopPropagation();
@@ -1857,31 +1990,6 @@ class ChatPane {
       } finally {
         if (shouldDisarmRewind && !rewindDisarmed && this.armedRewindId) {
           this.clearArmedRewind({ rerender: true });
-        }
-      }
-    });
-
-    this.permissionSelect.addEventListener("change", async () => {
-      const nextMode = this.permissionSelect.value;
-      const prevMode = this.session.permission_mode || "full";
-      this.session.permission_mode = nextMode;
-      this.syncComposerControls();
-      try {
-        const res = await api.updateSession(this.sessionId, { permission_mode: nextMode });
-        if (this.disposed) {
-          return;
-        }
-        if (res.session && this.callbacks.onSessionUpdated) {
-          this.callbacks.onSessionUpdated(res.session);
-        }
-      } catch (err) {
-        if (this.disposed) {
-          return;
-        }
-        this.session.permission_mode = prevMode;
-        this.syncComposerControls();
-        if (this.callbacks.onToast) {
-          this.callbacks.onToast(err.message, "error");
         }
       }
     });
