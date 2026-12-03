@@ -149,6 +149,23 @@
         <div id="unread-done-list" class="needs-you-list"></div>
       </section>
 
+      <section id="working-strip" class="working-strip hidden" data-testid="working-strip">
+        <button
+          type="button"
+          id="working-strip-toggle"
+          class="working-strip-toggle is-collapsed"
+          data-action="toggle-working-strip"
+          data-testid="working-strip-toggle"
+          aria-expanded="false"
+        >
+          <svg class="sidebar-chevron-svg" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.2L8 9.8l3.5-3.6"></path></svg>
+          <span class="status-glyph status-running" aria-hidden="true"><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12.8 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg></span>
+          <span class="working-strip-label">Working</span>
+          <span id="working-count" class="count-badge badge-neutral" data-testid="working-count">0</span>
+        </button>
+        <div id="working-list" class="working-list hidden" data-testid="working-list"></div>
+      </section>
+
       <div class="sidebar-scroll">
         <div class="section-heading">
           <span>Projects</span>
