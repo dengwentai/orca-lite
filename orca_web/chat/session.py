@@ -40,6 +40,7 @@ from .common import (
     _new_id,
     _validate_env_overrides,
     derive_session_title,
+    rewrite_ctl_command,
 )
 from .discovery import load_native_transcript
 
@@ -489,7 +490,16 @@ class ChatSession:
                     raise ConflictError("A turn is already in progress; steer or stop it first")
                 needs_auto_title = self.record.title_source == "default"
                 was_archived = bool(self.record.archived)
+                effective_ctl_enabled = bool(
+                    setting_updates.get("orca_ctl_enabled", self.record.orca_ctl_enabled)
+                    if setting_updates
+                    else self.record.orca_ctl_enabled
+                )
 
+            adapter_text, title_text, _ = rewrite_ctl_command(
+                text,
+                orca_ctl_enabled=effective_ctl_enabled,
+            )
             resolved_attachments = self._resolve_attachments(attachment_ids)
             if not cleaned and not resolved_attachments:
                 raise ValidationError("Message text or attachments are required")
@@ -516,7 +526,7 @@ class ChatSession:
             try:
                 adapter = self._ensure_adapter_unlocked()
                 adapter.send_user_message(
-                    text,
+                    adapter_text,
                     user_msg_id=user_msg.id,
                     attachments=resolved_attachments,
                 )
@@ -533,7 +543,7 @@ class ChatSession:
                 with self._lock:
                     self.record = refreshed
             if needs_auto_title:
-                self.update_title(derive_session_title(cleaned, resolved_attachments), source="auto")
+                self.update_title(derive_session_title(title_text, resolved_attachments), source="auto")
             return self.store.get_chat_message(user_msg.id) or user_msg
 
     def steer_message(
@@ -551,8 +561,10 @@ class ChatSession:
                 if self.status != SessionStatus.RUNNING:
                     raise ConflictError("Session is not running; send a normal message instead")
                 adapter = self._adapter
+                ctl_enabled = bool(self.record.orca_ctl_enabled)
             if adapter is None:
                 raise ConflictError("Session is not running; send a normal message instead")
+            adapter_text, _, _ = rewrite_ctl_command(text, orca_ctl_enabled=ctl_enabled)
             resolved_attachments = self._resolve_attachments(attachment_ids)
             if not cleaned and not resolved_attachments:
                 raise ValidationError("Message text or attachments are required")
@@ -569,7 +581,7 @@ class ChatSession:
                 status="done",
             )
             try:
-                adapter.steer(text, attachments=resolved_attachments)
+                adapter.steer(adapter_text, attachments=resolved_attachments)
             except Exception:
                 self.store.delete_chat_message(user_msg.id)
                 raise

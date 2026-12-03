@@ -6261,6 +6261,122 @@ for raw in sys.stdin:
         self.assertEqual(st_null, 400)
         self.assertIn("null", null_body["error"].lower())
 
+    def test_ctl_slash_command_rewrite_steer_validation_and_refined_hint(self) -> None:
+        self.assertIn("worktree create|delete", ORCA_CTL_NATIVE_HINT)
+        self.assertIn("built-in subagents", ORCA_CTL_NATIVE_HINT)
+        self.assertNotIn("ONLY when the user explicitly asks to interact with Orca Web", ORCA_CTL_NATIVE_HINT)
+
+        received_log = self.tmp_dir / "ctl_claude_received.jsonl"
+        _write_executable(
+            self.fake_bin / "claude",
+            f"""#!/usr/bin/python3
+import json, sys, time
+log_path = {str(received_log)!r}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "user":
+        content = msg.get("message", {{}}).get("content", "")
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"content": content}}) + "\\n")
+        if "HOLD_TURN" in str(content):
+            time.sleep(0.5)
+        print(json.dumps({{"type": "system", "subtype": "init", "session_id": "cl-ctl-1", "model": "claude-sonnet-5-5"}}), flush=True)
+        print(json.dumps({{"type": "assistant", "message": {{"id": "m1", "model": "claude-sonnet-5-5", "content": [{{"type": "text", "text": "ack"}}], "usage": {{"input_tokens": 10, "output_tokens": 5}}}}}}), flush=True)
+        print(json.dumps({{"type": "result", "subtype": "success", "session_id": "cl-ctl-1", "usage": {{"input_tokens": 10, "output_tokens": 5}}}}), flush=True)
+""",
+        )
+
+        st_on, _, on_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "orca_ctl_enabled": True},
+        )
+        self.assertEqual(st_on, 201)
+        sid_on = on_body["session"]["id"]
+
+        st_off, _, off_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "orca_ctl_enabled": False},
+        )
+        self.assertEqual(st_off, 201)
+        sid_off = off_body["session"]["id"]
+
+        try:
+            st_empty, _, empty_body = self.request(
+                "POST", f"/api/sessions/{sid_on}/messages", body={"text": "/ctl   "}
+            )
+            self.assertEqual(st_empty, 400)
+            self.assertIn("Usage: /ctl", empty_body["error"])
+            _, _, msgs_after_empty = self.request("GET", f"/api/sessions/{sid_on}/messages")
+            self.assertEqual(msgs_after_empty["messages"], [])
+
+            st_dis, _, dis_body = self.request(
+                "POST", f"/api/sessions/{sid_off}/messages", body={"text": "/ctl list repos"}
+            )
+            self.assertEqual(st_dis, 400)
+            self.assertIn("orca-ctl is disabled", dis_body["error"])
+            _, _, msgs_after_dis = self.request("GET", f"/api/sessions/{sid_off}/messages")
+            self.assertEqual(msgs_after_dis["messages"], [])
+
+            st_send, _, sent_body = self.request(
+                "POST",
+                f"/api/sessions/{sid_on}/messages",
+                body={"text": "/ctl HOLD_TURN fix yfa-env bug"},
+            )
+            self.assertEqual(st_send, 202)
+            self.assertEqual(sent_body["message"]["content"], "/ctl HOLD_TURN fix yfa-env bug")
+            self.assertEqual(sent_body["session"]["title"], "HOLD_TURN fix yfa-env bug")
+
+            st_steer, _, steer_body = self.request(
+                "POST",
+                f"/api/sessions/{sid_on}/steer",
+                body={"text": "/ctl also check status"},
+            )
+            self.assertEqual(st_steer, 202)
+            self.assertEqual(steer_body["message"]["content"], "/ctl also check status")
+
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                _, _, cur = self.request("GET", f"/api/sessions/{sid_on}/messages")
+                if cur["session"]["status"] == "idle" and received_log.is_file():
+                    lines = [json.loads(l)["content"] for l in received_log.read_text().splitlines() if l.strip()]
+                    if len(lines) >= 2:
+                        break
+                time.sleep(0.05)
+
+            sent_lines = [json.loads(l)["content"] for l in received_log.read_text().splitlines() if l.strip()]
+            self.assertEqual(
+                sent_lines[0],
+                "[orca-ctl] Use `orca-ctl` to handle this request:\nHOLD_TURN fix yfa-env bug",
+            )
+            self.assertEqual(
+                sent_lines[1],
+                "[orca-ctl] Use `orca-ctl` to handle this request:\nalso check status",
+            )
+            self.assertFalse(sent_lines[0].startswith("/"))
+
+            st_nonctl, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid_off}/messages",
+                body={"text": "/ctlfoo normal text"},
+            )
+            self.assertEqual(st_nonctl, 202)
+            deadline2 = time.monotonic() + 5.0
+            while time.monotonic() < deadline2:
+                lines2 = [json.loads(l)["content"] for l in received_log.read_text().splitlines() if l.strip()]
+                if len(lines2) >= 3:
+                    break
+                time.sleep(0.05)
+            lines2 = [json.loads(l)["content"] for l in received_log.read_text().splitlines() if l.strip()]
+            self.assertEqual(lines2[2], "/ctlfoo normal text")
+        finally:
+            self.request("DELETE", f"/api/sessions/{sid_on}")
+            self.request("DELETE", f"/api/sessions/{sid_off}")
+
 
 if __name__ == "__main__":
     unittest.main()
