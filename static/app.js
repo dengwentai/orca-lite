@@ -51,7 +51,7 @@ const state = {
   searchQuery: "",
   authLocked: false,
   health: {
-    version: "0.4.2",
+    version: "0.4.3",
     tmux_available: false,
     detected_agents: [],
     cli_capabilities: {},
@@ -914,7 +914,7 @@ function unlockAuth() {
 }
 
 function renderHealth() {
-  dom.appVersion.textContent = `v${state.health.version || "0.4.2"}`;
+  dom.appVersion.textContent = `v${state.health.version || "0.4.3"}`;
 
   const agents = state.health.detected_agents || [];
   const availabilityById = new Map(agents.map((a) => [a.id, a]));
