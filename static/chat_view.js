@@ -183,6 +183,7 @@ export class ChatPane {
     this.attachmentInputEl = this.hostEl.querySelector('[data-role="attachment-input"]');
     this.composerInput = this.hostEl.querySelector('[data-testid="chat-composer-input"]');
     this.permissionSelect = this.hostEl.querySelector('[data-testid="chat-permission-select"]');
+    this.permissionLabelEl = this.hostEl.querySelector('[data-role="permission-label"]');
     this.orcaCtlBtn = this.hostEl.querySelector('[data-testid="chat-orca-ctl-toggle"]');
     this.modelBtnEl = this.hostEl.querySelector('[data-testid="chat-model-btn"]');
     this.modelLabelEl = this.hostEl.querySelector('[data-role="model-label"]');
@@ -324,6 +325,8 @@ export class ChatPane {
               />
               <label class="chat-perm-wrap" title="Permission mode">
                 ${SHIELD_SVG}
+                <span class="chat-perm-label" data-role="permission-label">Full Access</span>
+                <span class="chat-perm-caret" aria-hidden="true">▾</span>
                 <select
                   class="chat-perm-select"
                   data-testid="chat-permission-select"
@@ -707,15 +710,13 @@ export class ChatPane {
 
   syncComposerControls() {
     const rawMode = this.session.permission_mode || "full";
-    const mode = PERMISSION_OPTIONS.some((o) => o.value === rawMode) ? rawMode : "full";
+    const permOpt = PERMISSION_OPTIONS.find((o) => o.value === rawMode) || PERMISSION_OPTIONS[3];
+    const mode = permOpt.value;
     if (this.permissionSelect && this.permissionSelect.value !== mode) {
       this.permissionSelect.value = mode;
     }
-    if (this.permissionSelect) {
-      const wrap = this.permissionSelect.closest(".chat-perm-wrap");
-      if (wrap) {
-        wrap.dataset.perm = mode;
-      }
+    if (this.permissionLabelEl && this.permissionLabelEl.textContent !== permOpt.label) {
+      this.permissionLabelEl.textContent = permOpt.label;
     }
     const isRunning = this.session.status === "running";
     const isNeedsInput = this.session.status === "needs_input";
@@ -723,6 +724,13 @@ export class ChatPane {
     const isBusy = this.isBusy();
     const isMutating = this.rewinding || this.forking;
     const isUploading = this.hasUploadingAttachments();
+    if (this.permissionSelect) {
+      const wrap = this.permissionSelect.closest(".chat-perm-wrap");
+      if (wrap) {
+        wrap.dataset.perm = mode;
+        wrap.classList.toggle("is-disabled", isBusy);
+      }
+    }
     if (this.orcaCtlBtn) {
       const ctlEnabled = this.session.orca_ctl_enabled !== false;
       this.orcaCtlBtn.classList.toggle("is-on", ctlEnabled);
