@@ -747,7 +747,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         self,
         content: bytes,
         content_type: str,
-        cache_control: Optional[str] = "no-cache",
+        cache_control: str = "no-cache",
         extra_headers: Optional[List[Tuple[str, str]]] = None,
         status: int = HTTPStatus.OK,
     ) -> None:
@@ -756,8 +756,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
-        if cache_control is not None:
-            self.send_header("Cache-Control", cache_control)
+        self.send_header("Cache-Control", cache_control)
         if self.close_connection:
             self.send_header("Connection", "close")
         if extra_headers:

@@ -7,9 +7,9 @@ export const STATUS_LABEL = {
   exited: "Exited",
 };
 
-export function renderIcon(id, { size = 14, width = size, height = size, cls = "" } = {}) {
+export function renderIcon(id, { size = 14, cls = "" } = {}) {
   const classAttr = cls ? ` class="${cls}"` : "";
-  return `<svg${classAttr} width="${width}" height="${height}" aria-hidden="true"><use href="./icons.svg#${id}"></use></svg>`;
+  return `<svg${classAttr} width="${size}" height="${size}" aria-hidden="true"><use href="./icons.svg#${id}"></use></svg>`;
 }
 
 export function renderAgentIcon(agentType, size = 12) {

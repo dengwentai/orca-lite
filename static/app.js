@@ -5,6 +5,8 @@ import { bindInspectorEvents, renderInspectorBody } from "./diff_review.js";
 import { CodeViewerManager, createFileExplorerState } from "./file_viewer.js";
 import { STATUS_LABEL, renderAgentIcon, renderIcon, renderStatusGlyph } from "./icons.js";
 import { escapeHtml } from "./markdown.js";
+import { createModalsController } from "./modals.js";
+import { createNotificationsController } from "./notifications.js";
 import { TerminalManager } from "./terminal.js";
 import {
   checkWsFailureRecovery,
@@ -16,11 +18,9 @@ import {
 
 const THEME_STORAGE_KEY = "orca_web_theme";
 const INSPECTOR_WIDTH_STORAGE_KEY = "orca.inspectorWidth";
-const UNREAD_STORAGE_KEY = "orca_web_unread_v1";
 const SHOW_ARCHIVED_STORAGE_KEY = "orca_web_show_archived_v1";
 const SIDEBAR_COLLAPSE_STORAGE_KEY = "orca_web_sidebar_collapse_v1";
 const WORKING_STRIP_EXPANDED_STORAGE_KEY = "orca_web_working_strip_expanded_v1";
-const BASE_DOCUMENT_TITLE = "Orca Web — Offline Agentic IDE";
 const INSPECTOR_MIN_WIDTH = 300;
 const INSPECTOR_MAX_WIDTH = 780;
 
@@ -63,7 +63,6 @@ const state = {
   openFilesByWorktree: new Map(),
   visibleIdsByWorktree: new Map(),
   renaming: null,
-  importWorktreeId: null,
   layoutMode: "single",
   visibleGridKey: "",
   inspectorOpen: true,
@@ -94,18 +93,10 @@ const state = {
   fleetRefreshSeq: 0,
   fleetLoaded: false,
   unreadDoneBySession: new Map(),
-  lastReadBySession: new Map(),
   unreadPopoverOpen: false,
-  pendingCloseSessionId: null,
-  closingSession: false,
-  closeSessionReturnFocus: null,
-  pendingConfirmAction: null,
-  confirmActionReturnFocus: null,
   showArchived: false,
   workingStripExpanded: false,
   archivingSessionIds: new Set(),
-  removingWorktreeIds: new Set(),
-  removingRepoIds: new Set(),
   collapsedRepoIds: new Set(),
   collapsedWorktreeIds: new Set(),
 };
@@ -127,44 +118,6 @@ function writeBoolPref(key, value) {
 
 state.showArchived = readBoolPref(SHOW_ARCHIVED_STORAGE_KEY, false);
 state.workingStripExpanded = readBoolPref(WORKING_STRIP_EXPANDED_STORAGE_KEY, false);
-
-function loadUnreadStore() {
-  try {
-    const raw = window.localStorage.getItem(UNREAD_STORAGE_KEY);
-    if (!raw) {
-      return;
-    }
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object") {
-      if (parsed.unread && typeof parsed.unread === "object") {
-        for (const [sid, ts] of Object.entries(parsed.unread)) {
-          if (sid && Number.isFinite(Number(ts))) {
-            state.unreadDoneBySession.set(sid, Number(ts));
-          }
-        }
-      }
-      if (parsed.lastRead && typeof parsed.lastRead === "object") {
-        for (const [sid, ts] of Object.entries(parsed.lastRead)) {
-          if (sid && Number.isFinite(Number(ts))) {
-            state.lastReadBySession.set(sid, Number(ts));
-          }
-        }
-      }
-    }
-  } catch {}
-}
-
-function saveUnreadStore() {
-  try {
-    const payload = {
-      unread: Object.fromEntries(state.unreadDoneBySession.entries()),
-      lastRead: Object.fromEntries(state.lastReadBySession.entries()),
-    };
-    window.localStorage.setItem(UNREAD_STORAGE_KEY, JSON.stringify(payload));
-  } catch {}
-}
-
-loadUnreadStore();
 
 function loadSidebarCollapseStore() {
   try {
@@ -446,6 +399,66 @@ const codeViewerManager = new CodeViewerManager({
     showToast(message, kind);
   },
 });
+
+const notifications = createNotificationsController({
+  state,
+  dom,
+  callbacks: {
+    getVisibleItems,
+    findSessionById,
+    getAllSessions,
+    renderSidebarRepos,
+    renderSessionTabs,
+  },
+});
+
+const {
+  loadUnreadStore,
+  markSessionRead,
+  markVisibleSessionsRead,
+  markAllUnreadRead,
+  handleChatCompletionTransition,
+  syncUnreadWithFleet,
+  closeUnreadPopover,
+  renderNeedsYou,
+} = notifications;
+
+loadUnreadStore();
+
+const modals = createModalsController({
+  state,
+  dom,
+  api,
+  callbacks: {
+    findSessionById,
+    getAllWorktrees,
+    refreshFleet,
+    refreshInspectorData,
+    selectWorktree,
+    launchAgent,
+    defaultModeForAgent,
+    formatRelativeTime,
+    showToast,
+    unlockAuth,
+    bootstrapApp,
+    disposeSession(sessionId) {
+      terminalManager.dispose(sessionId);
+      chatManager.dispose(sessionId);
+    },
+  },
+});
+
+const {
+  openModal,
+  closeAllModals,
+  openImportCliModal,
+  requestCloseSession,
+  handleRemoveRepoAction,
+  handleDeleteWorktreeAction,
+  renderEnvModal,
+  bindModalEvents,
+  reconcilePendingCloseSession,
+} = modals;
 
 function defaultModeForAgent(agentType) {
   return agentType === "claude" || agentType === "codex" ? "chat" : "terminal";
@@ -776,69 +789,6 @@ function focusItem(itemId) {
   }
 }
 
-function openModal(modalId) {
-  const el = document.getElementById(modalId);
-  if (el) {
-    el.classList.remove("hidden");
-  }
-}
-
-function closeModal(modalId, { force = false, restoreFocus = false } = {}) {
-  if (modalId === "close-session-modal" && state.closingSession && !force) {
-    return;
-  }
-  const el = document.getElementById(modalId);
-  if (el) {
-    el.classList.add("hidden");
-  }
-  if (modalId === "close-session-modal") {
-    state.pendingCloseSessionId = null;
-    const ret = state.closeSessionReturnFocus;
-    state.closeSessionReturnFocus = null;
-    if (restoreFocus && ret) {
-      let target = ret.el && ret.el.isConnected ? ret.el : null;
-      if (!target && ret.testId) {
-        target = document.querySelector(`[data-testid="${ret.testId}"]`);
-      }
-      if (target && typeof target.focus === "function") {
-        target.focus();
-      }
-    }
-  }
-  if (modalId === "confirm-action-modal") {
-    const pending = state.pendingConfirmAction;
-    state.pendingConfirmAction = null;
-    const ret = state.confirmActionReturnFocus;
-    state.confirmActionReturnFocus = null;
-    if (pending) {
-      pending.resolve(false);
-    }
-    if (restoreFocus && ret) {
-      let target = ret.el && ret.el.isConnected ? ret.el : null;
-      if (!target && ret.testId) {
-        target = document.querySelector(`[data-testid="${CSS.escape(ret.testId)}"]`);
-      }
-      if (target && typeof target.focus === "function") {
-        target.focus();
-      }
-    }
-  }
-}
-
-function closeAllModals({ force = false } = {}) {
-  for (const id of [
-    "add-repo-modal",
-    "worktree-modal",
-    "custom-cmd-modal",
-    "import-cli-modal",
-    "env-modal",
-    "close-session-modal",
-    "confirm-action-modal",
-  ]) {
-    closeModal(id, { force, restoreFocus: !force });
-  }
-}
-
 function lockAuth(errorMessage = "") {
   const wasLocked = state.authLocked;
   state.authLocked = true;
@@ -941,361 +891,6 @@ function applySettings(nextSettings) {
   }
   renderOrcaCtlToggle();
   chatManager.refreshSlashMenus();
-}
-
-function isSessionVisibleOnScreen(sessionId) {
-  if (!sessionId || document.hidden) {
-    return false;
-  }
-  return getVisibleItems().some((it) => it.kind === "chat" && it.id === sessionId);
-}
-
-function getSessionUpdatedMs(session) {
-  if (!session) {
-    return 0;
-  }
-  return Date.parse(session.updated_at || session.created_at || "") || 0;
-}
-
-function markSessionRead(sessionId, { persist = true, timestamp = Date.now(), session = null } = {}) {
-  if (!sessionId) {
-    return false;
-  }
-  const target = session || findSessionById(sessionId);
-  const hadUnread = state.unreadDoneBySession.delete(sessionId);
-  const prevRead = state.lastReadBySession.get(sessionId) || 0;
-  const nextRead = Math.max(prevRead, timestamp, getSessionUpdatedMs(target));
-  const readChanged = nextRead !== prevRead;
-  if (readChanged) {
-    state.lastReadBySession.set(sessionId, nextRead);
-  }
-  if (persist && (hadUnread || readChanged)) {
-    saveUnreadStore();
-  }
-  return hadUnread;
-}
-
-function markVisibleSessionsRead({ rerender = true } = {}) {
-  if (document.hidden) {
-    return false;
-  }
-  const now = Date.now();
-  let clearedAny = false;
-  let dirty = false;
-  for (const item of getVisibleItems()) {
-    if (item.kind !== "chat") {
-      continue;
-    }
-    const hadUnread = state.unreadDoneBySession.delete(item.id);
-    const prevRead = state.lastReadBySession.get(item.id) || 0;
-    const nextRead = Math.max(prevRead, now, getSessionUpdatedMs(item.session));
-    if (hadUnread) {
-      clearedAny = true;
-      dirty = true;
-    }
-    if (nextRead > prevRead) {
-      state.lastReadBySession.set(item.id, nextRead);
-      dirty = true;
-    }
-  }
-  if (dirty) {
-    saveUnreadStore();
-  }
-  if (clearedAny && rerender) {
-    renderNeedsYou();
-    renderSidebarRepos();
-    renderSessionTabs();
-  }
-  return clearedAny;
-}
-
-function markAllUnreadRead() {
-  const now = Date.now();
-  state.unreadDoneBySession.clear();
-  for (const { session } of getAllSessions()) {
-    if (session.mode === "chat") {
-      const prevRead = state.lastReadBySession.get(session.id) || 0;
-      state.lastReadBySession.set(session.id, Math.max(prevRead, now, getSessionUpdatedMs(session)));
-    }
-  }
-  state.unreadPopoverOpen = false;
-  saveUnreadStore();
-  renderNeedsYou();
-  renderSidebarRepos();
-  renderSessionTabs();
-}
-
-function handleChatCompletionTransition(session, prevStatus, nextStatus) {
-  if (!session || session.mode !== "chat" || session.archived) {
-    return;
-  }
-  if (nextStatus === "running") {
-    if (state.unreadDoneBySession.delete(session.id)) {
-      saveUnreadStore();
-    }
-    return;
-  }
-  const wasActive = prevStatus === "running" || prevStatus === "needs_input";
-  const isFinished = nextStatus === "idle" || nextStatus === "exited";
-  if (!wasActive || !isFinished) {
-    return;
-  }
-  if (isSessionVisibleOnScreen(session.id)) {
-    markSessionRead(session.id, { persist: true });
-    return;
-  }
-  state.unreadDoneBySession.set(session.id, Date.now());
-  saveUnreadStore();
-}
-
-function syncUnreadWithFleet(prevStatusById = null) {
-  const validChatIds = new Set();
-  const now = Date.now();
-  let dirty = false;
-
-  for (const { session } of getAllSessions()) {
-    if (session.mode !== "chat") {
-      continue;
-    }
-    validChatIds.add(session.id);
-    if (session.archived) {
-      if (state.unreadDoneBySession.delete(session.id)) {
-        dirty = true;
-      }
-      const prevRead = state.lastReadBySession.get(session.id) || 0;
-      const updatedMs = Date.parse(session.updated_at || session.created_at || "") || 0;
-      const nextRead = Math.max(prevRead, now, updatedMs);
-      if (nextRead > prevRead) {
-        state.lastReadBySession.set(session.id, nextRead);
-        dirty = true;
-      }
-      continue;
-    }
-    const updatedMs = Date.parse(session.updated_at || session.created_at || "") || 0;
-    if (prevStatusById && prevStatusById.has(session.id)) {
-      handleChatCompletionTransition(session, prevStatusById.get(session.id), session.status);
-    } else if (!state.lastReadBySession.has(session.id)) {
-      state.lastReadBySession.set(session.id, Math.max(now, updatedMs));
-      dirty = true;
-    } else if (
-      session.status === "idle" &&
-      updatedMs > state.lastReadBySession.get(session.id) + 1500 &&
-      !isSessionVisibleOnScreen(session.id)
-    ) {
-      if (!state.unreadDoneBySession.has(session.id)) {
-        state.unreadDoneBySession.set(session.id, updatedMs);
-        dirty = true;
-      }
-    }
-    if (session.status === "running" && state.unreadDoneBySession.delete(session.id)) {
-      dirty = true;
-    }
-  }
-
-  for (const sid of Array.from(state.unreadDoneBySession.keys())) {
-    if (!validChatIds.has(sid)) {
-      state.unreadDoneBySession.delete(sid);
-      dirty = true;
-    }
-  }
-  for (const sid of Array.from(state.lastReadBySession.keys())) {
-    if (!validChatIds.has(sid)) {
-      state.lastReadBySession.delete(sid);
-      dirty = true;
-    }
-  }
-
-  if (dirty) {
-    saveUnreadStore();
-  }
-  markVisibleSessionsRead({ rerender: false });
-}
-
-function getUnreadDoneEntries() {
-  return getAllSessions()
-    .filter(
-      ({ session }) =>
-        session.mode === "chat" &&
-        !session.archived &&
-        state.unreadDoneBySession.has(session.id) &&
-        session.status !== "needs_input"
-    )
-    .sort(
-      (a, b) =>
-        (state.unreadDoneBySession.get(b.session.id) || 0) -
-        (state.unreadDoneBySession.get(a.session.id) || 0)
-    );
-}
-
-function closeUnreadPopover() {
-  if (!state.unreadPopoverOpen) {
-    return;
-  }
-  state.unreadPopoverOpen = false;
-  if (dom.workspaceUnreadPopover) {
-    dom.workspaceUnreadPopover.classList.add("hidden");
-  }
-  if (dom.workspaceUnreadPill) {
-    dom.workspaceUnreadPill.setAttribute("aria-expanded", "false");
-  }
-}
-
-function renderNotificationItemHtml({ repo, worktree, session }, variant) {
-  const isDone = variant === "done";
-  const itemCls = isDone ? "needs-you-item unread-done-item" : "needs-you-item";
-  const pillCls = isDone ? "needs-you-pill unread-done-pill" : "needs-you-pill";
-  const testPrefix = isDone ? "unread-done-item" : "needs-you-item";
-  return `
-    <button
-      type="button"
-      class="${itemCls}"
-      data-action="jump-session"
-      data-worktree-id="${escapeHtml(worktree.id)}"
-      data-session-id="${escapeHtml(session.id)}"
-      data-testid="${testPrefix}-${escapeHtml(session.id)}"
-    >
-      <div class="needs-you-main">
-        <span class="needs-you-title">
-          ${renderAgentIcon(session.agent_type, 11)}
-          <span>${escapeHtml(session.title || session.agent_type)}</span>
-        </span>
-        <span class="needs-you-sub">${escapeHtml(repo.name)} · ${escapeHtml(worktree.branch)}</span>
-      </div>
-      <span class="${pillCls}">Jump</span>
-    </button>
-  `;
-}
-
-function renderWorkingItemHtml({ repo, worktree, session }) {
-  const isActive = worktree.id === state.activeWorktreeId && session.id === state.activeItemId;
-  return `
-    <button
-      type="button"
-      class="working-item${isActive ? " active" : ""}"
-      data-action="jump-session"
-      data-worktree-id="${escapeHtml(worktree.id)}"
-      data-session-id="${escapeHtml(session.id)}"
-      data-testid="working-item-${escapeHtml(session.id)}"
-    >
-      <span class="working-item-top">
-        ${renderAgentIcon(session.agent_type, 11)}
-        <span class="working-item-title">${escapeHtml(session.title || session.agent_type)}</span>
-      </span>
-      <span class="working-item-sub">${escapeHtml(repo.name)} · ${escapeHtml(worktree.branch)}</span>
-    </button>
-  `;
-}
-
-function renderNeedsYou() {
-  const allSessions = getAllSessions();
-  const needing = allSessions.filter(
-    ({ session }) => !session.archived && session.status === "needs_input"
-  );
-  const unreadDone = getUnreadDoneEntries();
-  const working = allSessions
-    .filter(({ session }) => !session.archived && session.status === "running")
-    .sort((a, b) =>
-      String(b.session.updated_at || b.session.created_at || "").localeCompare(
-        String(a.session.updated_at || a.session.created_at || "")
-      )
-    );
-
-  dom.needsYouCount.textContent = String(needing.length);
-  if (needing.length === 0) {
-    dom.needsYouStrip.classList.add("hidden");
-    dom.needsYouList.innerHTML = "";
-  } else {
-    dom.needsYouStrip.classList.remove("hidden");
-    dom.needsYouList.innerHTML = needing.map((entry) => renderNotificationItemHtml(entry, "needs_you")).join("");
-  }
-
-  dom.unreadDoneCount.textContent = String(unreadDone.length);
-  if (unreadDone.length === 0) {
-    dom.unreadDoneStrip.classList.add("hidden");
-    dom.unreadDoneList.innerHTML = "";
-  } else {
-    dom.unreadDoneStrip.classList.remove("hidden");
-    dom.unreadDoneList.innerHTML = unreadDone.map((entry) => renderNotificationItemHtml(entry, "done")).join("");
-  }
-
-  dom.workingCount.textContent = String(working.length);
-  if (working.length === 0) {
-    dom.workingStrip.classList.add("hidden");
-    dom.workingList.classList.add("hidden");
-    dom.workingList.innerHTML = "";
-  } else {
-    const expanded = Boolean(state.workingStripExpanded);
-    dom.workingStrip.classList.remove("hidden");
-    dom.workingStripToggle.classList.toggle("is-collapsed", !expanded);
-    dom.workingStripToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
-    dom.workingList.classList.toggle("hidden", !expanded);
-    dom.workingList.innerHTML = expanded
-      ? working.map((entry) => renderWorkingItemHtml(entry)).join("")
-      : "";
-  }
-
-  const totalAlerts = needing.length + unreadDone.length;
-  document.title = totalAlerts > 0 ? `(${totalAlerts}) ${BASE_DOCUMENT_TITLE}` : BASE_DOCUMENT_TITLE;
-
-  if (totalAlerts === 0) {
-    state.unreadPopoverOpen = false;
-    dom.workspaceUnreadWrap.classList.add("hidden");
-    dom.workspaceUnreadPill.innerHTML = "";
-    dom.workspaceUnreadPill.setAttribute("aria-expanded", "false");
-    dom.workspaceUnreadPopover.classList.add("hidden");
-    dom.workspaceUnreadPopover.innerHTML = "";
-    return;
-  }
-
-  dom.workspaceUnreadWrap.classList.remove("hidden");
-  dom.workspaceUnreadPill.classList.toggle("has-needs-you", needing.length > 0);
-  dom.workspaceUnreadPill.classList.toggle("has-done-only", needing.length === 0 && unreadDone.length > 0);
-
-  const pillParts = [];
-  if (needing.length > 0) {
-    pillParts.push(
-      `<span class="workspace-unread-seg"><span class="status-dot status-needs_input"></span><span>${needing.length} Needs You</span></span>`
-    );
-  }
-  if (unreadDone.length > 0) {
-    pillParts.push(
-      `<span class="workspace-unread-seg"><span class="unread-dot-inline"></span><span>${unreadDone.length} Done</span></span>`
-    );
-  }
-  dom.workspaceUnreadPill.innerHTML = pillParts.join(`<span class="workspace-unread-sep">·</span>`);
-  dom.workspaceUnreadPill.setAttribute("aria-expanded", state.unreadPopoverOpen ? "true" : "false");
-
-  const popSections = [];
-  if (needing.length > 0) {
-    popSections.push(`
-      <div class="workspace-unread-section">
-        <div class="workspace-unread-section-head is-amber">
-          <span class="status-dot status-needs_input"></span>
-          <span>Needs You (${needing.length})</span>
-        </div>
-        ${needing.map((entry) => renderNotificationItemHtml(entry, "needs_you")).join("")}
-      </div>
-    `);
-  }
-  if (unreadDone.length > 0) {
-    popSections.push(`
-      <div class="workspace-unread-section">
-        <div class="workspace-unread-section-head is-green">
-          <span class="unread-dot-inline"></span>
-          <span>Finished (${unreadDone.length})</span>
-          <button
-            type="button"
-            class="strip-clear-btn"
-            data-action="mark-all-read"
-            data-testid="mark-all-read-btn"
-          >Mark all read</button>
-        </div>
-        ${unreadDone.map((entry) => renderNotificationItemHtml(entry, "done")).join("")}
-      </div>
-    `);
-  }
-  dom.workspaceUnreadPopover.innerHTML = popSections.join("");
-  dom.workspaceUnreadPopover.classList.toggle("hidden", !state.unreadPopoverOpen);
 }
 
 function renderArchivedFilterButton() {
@@ -2515,9 +2110,7 @@ async function refreshFleet({ reloadInspector = false } = {}) {
   state.fleetLoaded = true;
   reconcileSelection();
   syncUnreadWithFleet(prevStatusById);
-  if (state.pendingCloseSessionId && !state.closingSession && !findSessionById(state.pendingCloseSessionId)) {
-    closeModal("close-session-modal");
-  }
+  reconcilePendingCloseSession();
   renderAll();
   chatManager.syncAllDispatchCardStatuses();
   chatManager.syncAllLineage();
@@ -2789,66 +2382,6 @@ async function launchAgent(agentType, { mode = "", command = "", title = "" } = 
   }
 }
 
-async function openImportCliModal(worktreeId, branchLabel = "") {
-  if (!worktreeId) {
-    return;
-  }
-  state.importWorktreeId = worktreeId;
-  dom.importCliSubtitle.textContent = branchLabel
-    ? `Existing local Claude Code & Codex conversations for ${branchLabel}`
-    : "Existing local Claude Code & Codex conversations for this worktree.";
-  dom.importCliList.innerHTML = `<div class="inspector-empty">Scanning local ~/.claude and ~/.codex history...</div>`;
-  openModal("import-cli-modal");
-
-  try {
-    const res = await api.listNativeSessions(worktreeId);
-    const sessions = res.sessions || [];
-    if (state.importWorktreeId !== worktreeId) {
-      return;
-    }
-    if (sessions.length === 0) {
-      dom.importCliList.innerHTML = `
-        <div class="inspector-empty">
-          No existing local Claude Code or Codex sessions found for this worktree directory.
-        </div>
-      `;
-      return;
-    }
-    dom.importCliList.innerHTML = sessions
-      .map((item) => {
-        const rel = formatRelativeTime(item.updated_at);
-        const msgCount = item.message_count ? `${item.message_count} msgs` : "";
-        return `
-          <div class="import-cli-row" data-testid="native-session-item">
-            <div class="import-cli-info">
-              <div class="import-cli-title-row">
-                ${renderAgentIcon(item.agent_type, 13)}
-                <strong class="import-cli-title">${escapeHtml(item.title || item.provider_session_id)}</strong>
-              </div>
-              <div class="import-cli-meta">
-                <span class="mono">${escapeHtml(item.agent_type)}</span>
-                ${msgCount ? `<span>${escapeHtml(msgCount)}</span>` : ""}
-                ${rel ? `<span>${escapeHtml(rel)}</span>` : ""}
-              </div>
-            </div>
-            <button
-              type="button"
-              class="btn btn-primary btn-xs"
-              data-action="import-native-session"
-              data-agent-type="${escapeHtml(item.agent_type)}"
-              data-provider-session-id="${escapeHtml(item.provider_session_id)}"
-              data-title="${escapeHtml(item.title || "")}"
-              data-testid="import-native-session-btn"
-            >Import</button>
-          </div>
-        `;
-      })
-      .join("");
-  } catch (err) {
-    dom.importCliList.innerHTML = `<div class="form-error">${escapeHtml(err.message)}</div>`;
-  }
-}
-
 async function toggleArchiveSession(sessionId) {
   if (!sessionId || state.archivingSessionIds.has(sessionId)) {
     return;
@@ -2888,309 +2421,6 @@ async function toggleArchiveSession(sessionId) {
     showToast(err.message, "error");
   } finally {
     state.archivingSessionIds.delete(sessionId);
-  }
-}
-
-function requestCloseSession(sessionId, triggerEl = null) {
-  if (!sessionId || state.closingSession) {
-    return;
-  }
-  const session = findSessionById(sessionId);
-  if (!session) {
-    refreshFleet().catch(() => {});
-    return;
-  }
-  state.pendingCloseSessionId = session.id;
-  const focusOrigin = triggerEl || document.activeElement;
-  state.closeSessionReturnFocus = focusOrigin
-    ? {
-        el: focusOrigin,
-        testId:
-          focusOrigin.dataset && typeof focusOrigin.dataset.testid === "string"
-            ? focusOrigin.dataset.testid
-            : "",
-      }
-    : null;
-  const isChat = session.mode === "chat";
-  const status = session.status || "idle";
-  const isActive = status === "running" || status === "needs_input";
-  const title = session.title || session.agent_type || "Session";
-  const modeLabel = isChat ? "Chat" : "PTY";
-  const statusBadge = isActive
-    ? `<span class="pane-status-text status-text-${escapeHtml(status)}">${escapeHtml(STATUS_LABEL[status] || status)}</span>`
-    : "";
-
-  dom.closeSessionTarget.innerHTML = `
-    ${renderAgentIcon(session.agent_type, 14)}
-    <span class="confirm-session-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-    <span class="pane-mode-pill">${modeLabel}</span>
-    ${statusBadge}
-  `;
-
-  if (isChat) {
-    const activeWarning = isActive
-      ? `<div class="confirm-session-alert">This session is currently active and will be stopped immediately.</div>`
-      : "";
-    dom.closeSessionWarning.innerHTML = `
-      <p>Closing this session will <strong>permanently delete</strong> its chat history and uploaded attachments from Orca Web. This action cannot be undone.</p>
-      ${activeWarning}
-      <p class="confirm-session-note">Files in your Git worktree and any native CLI transcript on disk are not deleted.</p>
-    `;
-  } else {
-    dom.closeSessionWarning.innerHTML = `
-      <p>Closing this session will <strong>terminate</strong> the running terminal process and permanently remove its session record and scrollback from Orca Web.</p>
-      <p class="confirm-session-note">Files in your Git worktree are not affected.</p>
-    `;
-  }
-
-  dom.closeSessionConfirmBtn.disabled = false;
-  dom.closeSessionConfirmBtn.textContent = "Delete session";
-  dom.closeSessionCancelBtn.disabled = false;
-  dom.closeSessionDismissBtn.disabled = false;
-  openModal("close-session-modal");
-  dom.closeSessionCancelBtn.focus();
-}
-
-async function confirmCloseSession() {
-  const sessionId = state.pendingCloseSessionId;
-  if (!sessionId || state.closingSession) {
-    return;
-  }
-  state.closingSession = true;
-  dom.closeSessionConfirmBtn.disabled = true;
-  dom.closeSessionConfirmBtn.textContent = "Deleting...";
-  dom.closeSessionCancelBtn.disabled = true;
-  dom.closeSessionDismissBtn.disabled = true;
-  let shouldClose = false;
-  try {
-    shouldClose = await closeSession(sessionId);
-  } finally {
-    state.closingSession = false;
-    dom.closeSessionConfirmBtn.disabled = false;
-    dom.closeSessionConfirmBtn.textContent = "Delete session";
-    dom.closeSessionCancelBtn.disabled = false;
-    dom.closeSessionDismissBtn.disabled = false;
-    if (shouldClose) {
-      closeModal("close-session-modal", { force: true });
-    } else if (!dom.closeSessionModal.classList.contains("hidden")) {
-      dom.closeSessionCancelBtn.focus();
-    }
-  }
-}
-
-async function closeSession(sessionId) {
-  try {
-    await api.deleteSession(sessionId, true);
-    terminalManager.dispose(sessionId);
-    chatManager.dispose(sessionId);
-    await refreshFleet().catch(() => {});
-    return true;
-  } catch (err) {
-    if (err && err.status === 404) {
-      terminalManager.dispose(sessionId);
-      chatManager.dispose(sessionId);
-      await refreshFleet().catch(() => {});
-      return true;
-    }
-    showToast(err.message, "error");
-    return false;
-  }
-}
-
-function requestConfirmAction({
-  title = "Confirm",
-  message = "",
-  alert = "",
-  detail = "",
-  confirmLabel = "Continue",
-  cancelLabel = "Cancel",
-  danger = false,
-  triggerEl = null,
-} = {}) {
-  if (state.pendingConfirmAction) {
-    const prev = state.pendingConfirmAction;
-    state.pendingConfirmAction = null;
-    prev.resolve(false);
-  }
-  if (state.authLocked) {
-    return Promise.resolve(false);
-  }
-  const sourceEl =
-    triggerEl instanceof HTMLElement
-      ? triggerEl
-      : document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-  state.confirmActionReturnFocus = sourceEl
-    ? {
-        el: sourceEl,
-        testId: sourceEl.dataset && sourceEl.dataset.testid ? sourceEl.dataset.testid : "",
-      }
-    : null;
-  dom.confirmActionTitle.textContent = title;
-  const alertHtml = alert ? `<div class="confirm-session-alert">${escapeHtml(alert)}</div>` : "";
-  const detailHtml = detail ? `<p class="confirm-session-note">${escapeHtml(detail)}</p>` : "";
-  dom.confirmActionBody.innerHTML = `<p>${escapeHtml(message)}</p>${alertHtml}${detailHtml}`;
-  dom.confirmActionCancelBtn.textContent = cancelLabel;
-  dom.confirmActionOkBtn.textContent = confirmLabel;
-  dom.confirmActionOkBtn.classList.toggle("btn-danger", Boolean(danger));
-  dom.confirmActionOkBtn.classList.toggle("btn-primary", !danger);
-  return new Promise((resolve) => {
-    state.pendingConfirmAction = { resolve };
-    openModal("confirm-action-modal");
-    dom.confirmActionCancelBtn.focus();
-  });
-}
-
-function resolveConfirmAction(confirmed) {
-  const pending = state.pendingConfirmAction;
-  state.pendingConfirmAction = null;
-  const ret = state.confirmActionReturnFocus;
-  state.confirmActionReturnFocus = null;
-  const el = dom.confirmActionModal;
-  if (el) {
-    el.classList.add("hidden");
-  }
-  if (pending) {
-    pending.resolve(Boolean(confirmed));
-  }
-  if (ret) {
-    let target = ret.el && ret.el.isConnected ? ret.el : null;
-    if (!target && ret.testId) {
-      target = document.querySelector(`[data-testid="${CSS.escape(ret.testId)}"]`);
-    }
-    if (target && typeof target.focus === "function") {
-      target.focus();
-    }
-  }
-}
-
-async function handleRemoveRepoAction(repoId, fallbackName, triggerEl) {
-  if (!repoId || state.removingRepoIds.has(repoId)) {
-    return;
-  }
-  const repo = state.repos.find((r) => r.id === repoId);
-  const repoName = (repo && repo.name) || fallbackName || "repository";
-  const repoWorktrees = (repo && repo.worktrees) || [];
-  const allSessions = repoWorktrees.flatMap((wt) => wt.sessions || []);
-  const totalSessions = allSessions.length;
-  const activeCount = allSessions.filter((s) => s.status === "running" || s.status === "needs_input").length;
-  const sessionWord = totalSessions === 1 ? "session" : "sessions";
-  const wtWord = repoWorktrees.length === 1 ? "worktree" : "worktrees";
-
-  state.removingRepoIds.add(repoId);
-  try {
-    const confirmed = await requestConfirmAction({
-      title: `Unregister "${repoName}"?`,
-      message:
-        totalSessions > 0
-          ? `Unregistering this repository will stop and permanently delete ${totalSessions} Orca Web ${sessionWord} (including chat history and attachments) across ${repoWorktrees.length} ${wtWord}.`
-          : `Unregister "${repoName}" from Orca Web?`,
-      alert:
-        activeCount > 0
-          ? `${activeCount} active ${activeCount === 1 ? "session" : "sessions"} will be stopped immediately.`
-          : "",
-      detail: "Your local Git repository and worktree files on disk are not deleted.",
-      confirmLabel: "Unregister repository",
-      cancelLabel: "Cancel",
-      danger: true,
-      triggerEl,
-    });
-    if (!confirmed) {
-      return;
-    }
-    await api.removeRepo(repoId);
-    await refreshFleet({ reloadInspector: true });
-    showToast(`Unregistered ${repoName}`, "info");
-  } catch (err) {
-    if (err && err.status === 404) {
-      await refreshFleet({ reloadInspector: true }).catch(() => {});
-      return;
-    }
-    showToast(err.message || "Failed to unregister repository", "error");
-  } finally {
-    state.removingRepoIds.delete(repoId);
-  }
-}
-
-async function handleDeleteWorktreeAction(wtId, fallbackBranch, triggerEl) {
-  if (!wtId || state.removingWorktreeIds.has(wtId)) {
-    return;
-  }
-  const entry = getAllWorktrees().find((e) => e.worktree.id === wtId);
-  const wt = entry ? entry.worktree : null;
-  const branch = (wt && wt.branch) || fallbackBranch || "worktree";
-  const wtSessions = (wt && wt.sessions) || [];
-  const totalSessions = wtSessions.length;
-  const activeCount = wtSessions.filter((s) => s.status === "running" || s.status === "needs_input").length;
-  const dirtyCount = wt ? Number(wt.dirty_count || 0) : 0;
-  const sessionWord = totalSessions === 1 ? "session" : "sessions";
-  const alertParts = [];
-  if (dirtyCount > 0) {
-    alertParts.push(
-      `${dirtyCount} uncommitted ${dirtyCount === 1 ? "file" : "files"} in this worktree will be permanently discarded.`
-    );
-  }
-  if (activeCount > 0) {
-    alertParts.push(
-      `${activeCount} active ${activeCount === 1 ? "session" : "sessions"} will be stopped immediately.`
-    );
-  }
-
-  state.removingWorktreeIds.add(wtId);
-  try {
-    const confirmed = await requestConfirmAction({
-      title: `Remove worktree "${branch}"?`,
-      message:
-        totalSessions > 0
-          ? `Removing this worktree will delete its directory on disk and permanently terminate and delete ${totalSessions} attached ${sessionWord} (including chat history and attachments) from Orca Web.`
-          : "Removing this worktree will delete its directory on disk from Orca Web.",
-      alert: alertParts.join(" "),
-      detail: `The Git branch "${branch}" and native CLI transcripts on disk are not deleted.`,
-      confirmLabel: dirtyCount > 0 ? "Force remove" : "Remove worktree",
-      cancelLabel: "Cancel",
-      danger: true,
-      triggerEl,
-    });
-    if (!confirmed) {
-      return;
-    }
-    try {
-      await api.removeWorktree(wtId, dirtyCount > 0);
-    } catch (err) {
-      const needsForce =
-        dirtyCount <= 0 &&
-        err &&
-        err.status === 400 &&
-        /uncommitted changes|force=true/i.test(err.message || "");
-      if (!needsForce) {
-        throw err;
-      }
-      const forceConfirmed = await requestConfirmAction({
-        title: `Force remove "${branch}"?`,
-        message: `Worktree "${branch}" has uncommitted changes on disk that were not yet synced.`,
-        alert: "Force removing will permanently discard all uncommitted changes in this worktree directory.",
-        detail: `The Git branch "${branch}" and native CLI transcripts on disk are not deleted.`,
-        confirmLabel: "Force remove",
-        cancelLabel: "Cancel",
-        danger: true,
-        triggerEl,
-      });
-      if (!forceConfirmed) {
-        return;
-      }
-      await api.removeWorktree(wtId, true);
-    }
-    await refreshFleet({ reloadInspector: true });
-    showToast(`Removed worktree ${branch}`, "info");
-  } catch (err) {
-    if (err && err.status === 404) {
-      await refreshFleet({ reloadInspector: true }).catch(() => {});
-      return;
-    }
-    showToast(err.message || "Failed to remove worktree", "error");
-  } finally {
-    state.removingWorktreeIds.delete(wtId);
   }
 }
 
@@ -3288,70 +2518,6 @@ function disconnectEventsSocket() {
     } catch {}
     state.eventsWs = null;
   }
-}
-
-function renderEnvModal() {
-  const envEntries = Object.entries(state.health.gateway_env || {});
-  const agents = state.health.detected_agents || [];
-  const caps = state.health.cli_capabilities || {};
-
-  const envRows =
-    envEntries.length > 0
-      ? envEntries
-          .map(([key, value]) => {
-            const isSet = Boolean(value);
-            return `
-              <tr>
-                <td>${escapeHtml(key)}</td>
-                <td class="${isSet ? "env-val-set" : "env-val-empty"}">${isSet ? escapeHtml(value) : "(not set)"}</td>
-              </tr>
-            `;
-          })
-          .join("")
-      : `<tr><td colspan="2" class="muted">No gateway environment variables reported.</td></tr>`;
-
-  const agentRows = agents
-    .map((a) => {
-      const cap = caps[a.id];
-      const capLabel = cap
-        ? [cap.version, cap.stream_json ? "stream-json" : "", cap.app_server ? "app-server" : ""]
-            .filter(Boolean)
-            .join(" · ")
-        : "";
-      return `
-      <tr>
-        <td>${escapeHtml(a.label || a.id)}</td>
-        <td>${escapeHtml(capLabel || a.command || "")}</td>
-        <td class="${a.available ? "env-val-set" : "env-val-empty"}">${a.available ? escapeHtml(a.path || "available") : "not found"}</td>
-      </tr>
-    `;
-    })
-    .join("");
-
-  dom.envModalContent.innerHTML = `
-    <p class="field-hint">
-      Native Chat adapters and companion PTYs inherit your shell environment directly (including corporate LLM gateways and proxies). Secret tokens are redacted below.
-    </p>
-    <table class="env-table" data-testid="env-table">
-      <thead>
-        <tr>
-          <th>Environment Variable</th>
-          <th>Inherited Value</th>
-        </tr>
-      </thead>
-      <tbody>${envRows}</tbody>
-    </table>
-    <table class="env-table">
-      <thead>
-        <tr>
-          <th>Agent CLI</th>
-          <th>Protocol / Command</th>
-          <th>Resolved Path</th>
-        </tr>
-      </thead>
-      <tbody>${agentRows}</tbody>
-    </table>
-  `;
 }
 
 async function bootstrapApp() {
@@ -3682,130 +2848,6 @@ function bindSidebarEvents() {
 
     if (action === "select-worktree") {
       await selectWorktree(actionEl.dataset.worktreeId);
-    }
-  });
-}
-
-function bindModalEvents() {
-  dom.authForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const token = dom.authTokenInput.value.trim();
-    if (!token) {
-      return;
-    }
-    try {
-      await api.login(token);
-      unlockAuth();
-      await bootstrapApp();
-    } catch (err) {
-      dom.authError.textContent = err.message || "Invalid session token";
-      dom.authError.classList.remove("hidden");
-    }
-  });
-
-  dom.addRepoForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const repoPath = dom.repoPathInput.value.trim();
-    if (!repoPath) {
-      return;
-    }
-    try {
-      const res = await api.addRepo(repoPath);
-      closeModal("add-repo-modal");
-      await refreshFleet();
-      const firstWt = res.repo && res.repo.worktrees && res.repo.worktrees[0];
-      if (firstWt) {
-        await selectWorktree(firstWt.id);
-      } else {
-        await refreshInspectorData();
-      }
-      showToast(`Registered ${res.repo ? res.repo.name : repoPath}`, "success");
-    } catch (err) {
-      showToast(err.message, "error");
-    }
-  });
-
-  dom.worktreeForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const repoId = dom.wtRepoIdInput.value;
-    const branch = dom.wtBranchInput.value.trim();
-    const baseRef = dom.wtBaseInput.value.trim() || "HEAD";
-    const selectedAgent = dom.wtAgentSelect.value;
-    if (!repoId || !branch) {
-      return;
-    }
-    try {
-      const res = await api.createWorktree(repoId, { branch, base_ref: baseRef });
-      closeModal("worktree-modal");
-      await refreshFleet();
-      if (res.worktree && res.worktree.id) {
-        await selectWorktree(res.worktree.id);
-        if (selectedAgent) {
-          await launchAgent(selectedAgent, { mode: defaultModeForAgent(selectedAgent) });
-        }
-      }
-      showToast(`Created worktree ${branch}`, "success");
-    } catch (err) {
-      showToast(err.message, "error");
-    }
-  });
-
-  dom.customCmdForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const command = dom.customCmdInput.value.trim();
-    const title = dom.customTitleInput.value.trim();
-    if (!command) {
-      return;
-    }
-    closeModal("custom-cmd-modal");
-    await launchAgent("custom", {
-      mode: "terminal",
-      command,
-      title: title || command.split(/\s+/)[0],
-    });
-  });
-
-  dom.importCliList.addEventListener("click", async (event) => {
-    const btn = event.target.closest('[data-action="import-native-session"]');
-    if (!btn || !state.importWorktreeId) {
-      return;
-    }
-    btn.disabled = true;
-    try {
-      const res = await api.importNativeSession(state.importWorktreeId, {
-        agent_type: btn.dataset.agentType,
-        provider_session_id: btn.dataset.providerSessionId,
-        title: btn.dataset.title || undefined,
-      });
-      closeModal("import-cli-modal");
-      const wtId = state.importWorktreeId;
-      await refreshFleet();
-      if (res.session && res.session.id) {
-        await selectWorktree(wtId, res.session.id);
-        showToast(`Imported "${res.session.title || res.session.agent_type}"`, "success");
-      }
-    } catch (err) {
-      btn.disabled = false;
-      showToast(err.message, "error");
-    }
-  });
-
-  dom.closeSessionConfirmBtn.addEventListener("click", () => {
-    confirmCloseSession();
-  });
-
-  dom.confirmActionOkBtn.addEventListener("click", () => {
-    resolveConfirmAction(true);
-  });
-
-  document.addEventListener("click", (event) => {
-    const closeBtn = event.target.closest("[data-close-modal]");
-    if (closeBtn) {
-      closeModal(closeBtn.dataset.closeModal, { restoreFocus: true });
-      return;
-    }
-    if (event.target.classList.contains("overlay") && event.target.id !== "auth-overlay") {
-      closeModal(event.target.id, { restoreFocus: true });
     }
   });
 }
