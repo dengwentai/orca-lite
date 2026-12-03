@@ -27,8 +27,23 @@ from ..models import (
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
 SessionUpdatedCallback = Callable[[Dict[str, Any]], None]
+ControlEnvProvider = Callable[[str, str], Dict[str, str]]
 
-_STRIPPED_ENV_KEYS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE")
+ORCA_CTL_ENV_KEYS = (
+    "ORCA_WEB_URL",
+    "ORCA_WEB_SESSION_ID",
+    "ORCA_WEB_WORKTREE_ID",
+    "ORCA_WEB_TOKEN",
+)
+ORCA_CTL_NATIVE_HINT = (
+    "You are running inside Orca Web with the `orca-ctl` CLI on PATH (already connected to this Orca Web server). "
+    "ONLY when the user explicitly asks to interact with Orca Web—such as inspecting registered repos/worktrees, "
+    "creating/deleting worktrees, or dispatching/managing separate Claude/Codex sessions across projects—run "
+    "`orca-ctl --help` and use `orca-ctl` instead of launching `claude`/`codex` directly in shell. "
+    "Never run mutating `orca-ctl` actions unprompted."
+)
+
+_STRIPPED_ENV_KEYS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", *ORCA_CTL_ENV_KEYS)
 _LEADING_MENTION_RE = re.compile(r"^(?:@\S+\s+)+")
 _CHAT_AGENT_TYPES = {AgentType.CLAUDE.value, AgentType.CODEX.value}
 _VALID_EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")

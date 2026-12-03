@@ -21,6 +21,8 @@ from ..models import (
     utc_now_iso,
 )
 from .common import (
+    ORCA_CTL_ENV_KEYS,
+    ORCA_CTL_NATIVE_HINT,
     _AppServerRpcError,
     _AppServerUnavailableError,
     _BaseChatAdapter,
@@ -112,6 +114,27 @@ class CodexAppServerAdapter(_BaseChatAdapter):
     def _permission_policy(self) -> Tuple[str, str]:
         return _codex_permission_policy(self._session.record.permission_mode)
 
+    def _build_thread_params(self) -> Dict[str, Any]:
+        rec = self._session.record
+        approval_policy, sandbox = self._permission_policy()
+        base_params: Dict[str, Any] = {
+            "cwd": rec.cwd,
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox,
+        }
+        if rec.model:
+            base_params["model"] = rec.model
+        if rec.orca_ctl_enabled and self._env_overrides.get("ORCA_WEB_URL"):
+            base_params["developerInstructions"] = ORCA_CTL_NATIVE_HINT
+            shell_config: Dict[str, Any] = {}
+            for key in (*ORCA_CTL_ENV_KEYS, "PATH"):
+                val = self._env_overrides.get(key)
+                if val:
+                    shell_config[f"shell_environment_policy.set.{key}"] = val
+            if shell_config:
+                base_params["config"] = shell_config
+        return base_params
+
     def _write_json(self, obj: Dict[str, Any]) -> None:
         _write_json_line(
             self._write_lock,
@@ -175,10 +198,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             self._write_json({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
             rec = self._session.record
-            approval_policy, sandbox = self._permission_policy()
-            base_params: Dict[str, Any] = {"cwd": rec.cwd, "approvalPolicy": approval_policy, "sandbox": sandbox}
-            if rec.model:
-                base_params["model"] = rec.model
+            base_params = self._build_thread_params()
 
             thread_res: Optional[Dict[str, Any]] = None
             if rec.provider_session_id:
@@ -1361,6 +1381,12 @@ class CodexExecAdapter(_BaseChatAdapter):
             perm_flags.extend(["--sandbox", "read-only"])
         if rec.reasoning_effort:
             perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
+        if rec.orca_ctl_enabled and self._env_overrides.get("ORCA_WEB_URL"):
+            perm_flags.extend(["-c", f"developer_instructions={json.dumps(ORCA_CTL_NATIVE_HINT)}"])
+            for key in (*ORCA_CTL_ENV_KEYS, "PATH"):
+                val = self._env_overrides.get(key)
+                if val:
+                    perm_flags.extend(["-c", f"shell_environment_policy.set.{key}={json.dumps(val)}"])
         image_flags: List[str] = []
         for att in attachments or []:
             image_flags.extend(["--image", att.disk_path])
@@ -1566,7 +1592,7 @@ class CodexExecAdapter(_BaseChatAdapter):
 def fork_codex_thread(
     cwd: str,
     source_thread_id: str,
-    permission_mode: str = PermissionMode.DEFAULT.value,
+    permission_mode: str = PermissionMode.FULL.value,
     model: str = "",
     last_turn_id: Optional[str] = None,
     env_overrides: Optional[Dict[str, str]] = None,

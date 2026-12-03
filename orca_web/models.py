@@ -183,7 +183,7 @@ class SessionRecord:
     provider_session_id: str = ""
     model: str = ""
     reasoning_effort: str = ""
-    permission_mode: str = PermissionMode.DEFAULT.value
+    permission_mode: str = PermissionMode.FULL.value
     title_source: str = "default"
     updated_at: str = ""
     resolved_model: str = ""
@@ -191,6 +191,8 @@ class SessionRecord:
     pending_fork_session_id: str = ""
     pending_fork_resume_at: str = ""
     archived: bool = False
+    orca_ctl_enabled: bool = True
+    parent_session_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)

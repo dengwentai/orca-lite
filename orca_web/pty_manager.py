@@ -33,6 +33,12 @@ from .models import (
 from .websocket import WebSocketConnection
 
 SCROLLBACK_LIMIT = 131072
+_ORCA_CTL_ENV_KEYS = (
+    "ORCA_WEB_URL",
+    "ORCA_WEB_TOKEN",
+    "ORCA_WEB_SESSION_ID",
+    "ORCA_WEB_WORKTREE_ID",
+)
 DEFAULT_IDLE_THRESHOLD = 2.5
 _RECENT_TAIL_LIMIT = 1024
 BRACKETED_PASTE_START = "\x1b[200~"
@@ -53,6 +59,7 @@ _PROMPT_CUE_RE = re.compile(
 )
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
+ControlEnvProvider = Callable[[str, str], Dict[str, str]]
 
 
 def detect_agents() -> List[DetectedAgent]:
@@ -519,11 +526,13 @@ class PtyManager:
         use_tmux: Optional[bool] = None,
         idle_threshold: float = DEFAULT_IDLE_THRESHOLD,
         on_status_change: Optional[StatusCallback] = None,
+        control_env_provider: Optional[ControlEnvProvider] = None,
     ) -> None:
         self.tmux_available = shutil.which("tmux") is not None
         self.use_tmux = self.tmux_available if use_tmux is None else (use_tmux and self.tmux_available)
         self._idle_threshold = idle_threshold
         self._on_status_change = on_status_change
+        self._control_env_provider = control_env_provider
         self._lock = threading.Lock()
         self._sessions: Dict[str, PtySession] = {}
         self._stop_event = threading.Event()
@@ -552,6 +561,7 @@ class PtyManager:
         cols: int = 120,
         rows: int = 36,
         env_overrides: Optional[Dict[str, str]] = None,
+        orca_ctl_enabled: bool = True,
     ) -> PtySession:
         if not os.path.isdir(cwd):
             raise ValidationError(f"Worktree directory does not exist: {cwd}")
@@ -566,9 +576,25 @@ class PtyManager:
             exec_argv = argv
 
         child_env = os.environ.copy()
+        for ctl_key in _ORCA_CTL_ENV_KEYS:
+            child_env.pop(ctl_key, None)
         child_env.setdefault("TERM", "xterm-256color")
         child_env.setdefault("COLORTERM", "truecolor")
-        child_env.update(clean_env)
+        for key, val in clean_env.items():
+            if key not in _ORCA_CTL_ENV_KEYS:
+                child_env[key] = val
+        if orca_ctl_enabled and self._control_env_provider is not None:
+            control_env = self._control_env_provider(session_id, worktree_id)
+            if control_env:
+                ctrl_path = control_env.get("PATH")
+                for key, val in control_env.items():
+                    if key != "PATH":
+                        child_env[key] = val
+                if ctrl_path:
+                    bin_dir = ctrl_path.split(os.pathsep, 1)[0]
+                    cur_path = child_env.get("PATH", "")
+                    parts = [p for p in cur_path.split(os.pathsep) if p and p != bin_dir]
+                    child_env["PATH"] = f"{bin_dir}{os.pathsep}{os.pathsep.join(parts)}" if parts else bin_dir
         if tmux_name is not None:
             child_env.pop("TMUX", None)
             child_env.pop("TMUX_PANE", None)
@@ -591,6 +617,7 @@ class PtyManager:
             env_overrides_json=json.dumps(redact_env_overrides(clean_env)),
             created_at=now,
             updated_at=now,
+            orca_ctl_enabled=orca_ctl_enabled,
         )
         live = PtySession(record, master_fd, proc, self._on_status_change)
         with self._lock:

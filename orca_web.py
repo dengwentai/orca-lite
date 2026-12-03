@@ -52,6 +52,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     server = OrcaHTTPServer((args.host, args.port), app)
     bound_host, bound_port = server.server_address[:2]
+    app.set_server_url(bound_host, bound_port)
 
     def _request_shutdown(_signum: int, _frame: object) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()

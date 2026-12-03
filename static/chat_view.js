@@ -5,6 +5,7 @@ import {
   FORK_ICON_SVG,
   SPINNER_SVG,
   buildQuestionAnswers,
+  getDispatchStatusMeta,
   renderGroupedIntermediateItemsHtml,
   renderMessageItemHtml,
   renderPendingCardHtml,
@@ -41,6 +42,7 @@ const PERMISSION_OPTIONS = [
 const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
 const STOP_SQUARE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"></rect></svg>`;
 const SHIELD_SVG = `<svg class="perm-shield-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8z"></path><path d="M8 5.5v3M8 10.6h.01"></path></svg>`;
+const ORCA_CTL_ICON_SVG = `<svg class="chat-ctl-svg" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l-3.5 3.5M7.5 11.5h6"></path></svg>`;
 const IMAGE_ICON_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.6"></rect><circle cx="5.5" cy="6.2" r="1"></circle><path d="M2.5 11.4l3.1-3.1 2.2 2.2 2.3-2.3 3.4 3.2"></path></svg>`;
 
 const MAX_ATTACHMENTS_PER_MESSAGE = 6;
@@ -135,6 +137,7 @@ export class ChatPane {
     this.theme = getDocumentTheme();
     this.rewinding = false;
     this.forking = false;
+    this.togglingOrcaCtl = false;
     this.armedRewindId = "";
     this.armedRewindTimer = null;
     this.disposed = false;
@@ -180,6 +183,7 @@ export class ChatPane {
     this.attachmentInputEl = this.hostEl.querySelector('[data-role="attachment-input"]');
     this.composerInput = this.hostEl.querySelector('[data-testid="chat-composer-input"]');
     this.permissionSelect = this.hostEl.querySelector('[data-testid="chat-permission-select"]');
+    this.orcaCtlBtn = this.hostEl.querySelector('[data-testid="chat-orca-ctl-toggle"]');
     this.modelBtnEl = this.hostEl.querySelector('[data-testid="chat-model-btn"]');
     this.modelLabelEl = this.hostEl.querySelector('[data-role="model-label"]');
     this.modelMenuEl = this.hostEl.querySelector('[data-role="model-menu"]');
@@ -246,10 +250,22 @@ export class ChatPane {
     this.connect();
   }
 
+  getOrcaCtlTitle(enabled) {
+    const base = enabled
+      ? "orca-ctl enabled: agent can inspect repos, create worktrees, and dispatch other sessions (click to toggle)"
+      : "orca-ctl disabled (click to enable)";
+    if (this.messages.length > 0) {
+      return `${base}. Toggling on an active session restarts the CLI and invalidates prompt prefix cache`;
+    }
+    return base;
+  }
+
   buildShellHtml() {
     const permOptionsHtml = PERMISSION_OPTIONS.map(
       (opt) => `<option value="${escapeHtml(opt.value)}">${escapeHtml(opt.label)}</option>`
     ).join("");
+    const ctlEnabled = this.session.orca_ctl_enabled !== false;
+    const ctlTitle = this.getOrcaCtlTitle(ctlEnabled);
 
     return `
       <div class="chat-body">
@@ -314,6 +330,14 @@ export class ChatPane {
                   aria-label="Permission mode"
                 >${permOptionsHtml}</select>
               </label>
+              <button
+                type="button"
+                class="chat-ctl-toggle${ctlEnabled ? " is-on" : ""}"
+                data-action="toggle-orca-ctl"
+                data-testid="chat-orca-ctl-toggle"
+                aria-pressed="${ctlEnabled ? "true" : "false"}"
+                title="${escapeHtml(ctlTitle)}"
+              >${ORCA_CTL_ICON_SVG}<span>orca-ctl</span></button>
             </div>
             <div class="chat-toolbar-right">
               <span
@@ -430,6 +454,7 @@ export class ChatPane {
       onHiddenMessage: (msg, childrenMap, depth) =>
         this.setNestedHiddenIds(msg, childrenMap, true, depth),
       userCtx: this.getUserCardContext(),
+      getSessionById: this.callbacks.getSessionById || null,
     };
   }
 
@@ -681,9 +706,10 @@ export class ChatPane {
   }
 
   syncComposerControls() {
-    const mode = this.session.permission_mode || "default";
+    const rawMode = this.session.permission_mode || "full";
+    const mode = PERMISSION_OPTIONS.some((o) => o.value === rawMode) ? rawMode : "full";
     if (this.permissionSelect && this.permissionSelect.value !== mode) {
-      this.permissionSelect.value = PERMISSION_OPTIONS.some((o) => o.value === mode) ? mode : "default";
+      this.permissionSelect.value = mode;
     }
     if (this.permissionSelect) {
       const wrap = this.permissionSelect.closest(".chat-perm-wrap");
@@ -697,6 +723,13 @@ export class ChatPane {
     const isBusy = this.isBusy();
     const isMutating = this.rewinding || this.forking;
     const isUploading = this.hasUploadingAttachments();
+    if (this.orcaCtlBtn) {
+      const ctlEnabled = this.session.orca_ctl_enabled !== false;
+      this.orcaCtlBtn.classList.toggle("is-on", ctlEnabled);
+      this.orcaCtlBtn.setAttribute("aria-pressed", ctlEnabled ? "true" : "false");
+      this.orcaCtlBtn.disabled = isBusy || this.togglingOrcaCtl;
+      this.orcaCtlBtn.title = this.getOrcaCtlTitle(ctlEnabled);
+    }
     this.modelPicker.syncButton({
       isTurnActive,
       isBusy,
@@ -849,7 +882,9 @@ export class ChatPane {
     }
     this.autocomplete.closeAll();
     this.pinnedToBottom = true;
-    const permission_mode = this.permissionSelect ? this.permissionSelect.value : this.session.permission_mode;
+    const permission_mode = this.permissionSelect
+      ? this.permissionSelect.value
+      : this.session.permission_mode || "full";
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         const payload = isSteer
@@ -991,6 +1026,57 @@ export class ChatPane {
       if (!this.disposed) {
         this.syncComposerControls();
         this.renderTimeline({ preserveScroll: true });
+      }
+    }
+  }
+
+  async toggleOrcaCtl() {
+    if (this.isBusy() || this.togglingOrcaCtl) {
+      return;
+    }
+    const prevVal = this.session.orca_ctl_enabled !== false;
+    const nextVal = !prevVal;
+    if (this.messages.length > 0) {
+      const confirmed = window.confirm(
+        "Toggling orca-ctl on a started session restarts the CLI process and invalidates the prompt prefix cache. Continue?"
+      );
+      if (!confirmed) {
+        return;
+      }
+    }
+    this.togglingOrcaCtl = true;
+    this.session.orca_ctl_enabled = nextVal;
+    this.syncComposerControls();
+    try {
+      const res = await api.updateSession(this.session.id, { orca_ctl_enabled: nextVal });
+      if (this.disposed) {
+        return;
+      }
+      if (res && res.session) {
+        this.session = { ...this.session, ...res.session };
+        if (this.callbacks.onSessionUpdated) {
+          this.callbacks.onSessionUpdated(this.session);
+        }
+      }
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(nextVal ? "orca-ctl enabled" : "orca-ctl disabled", "info");
+      }
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+      const latest = this.callbacks.getSessionById
+        ? this.callbacks.getSessionById(this.session.id)
+        : null;
+      this.session.orca_ctl_enabled =
+        latest && latest.orca_ctl_enabled !== undefined ? latest.orca_ctl_enabled : prevVal;
+      if (this.callbacks.onToast) {
+        this.callbacks.onToast(err.message || "Failed to update orca-ctl", "error");
+      }
+    } finally {
+      this.togglingOrcaCtl = false;
+      if (!this.disposed) {
+        this.syncComposerControls();
       }
     }
   }
@@ -1503,6 +1589,16 @@ export class ChatPane {
           return;
         }
 
+        const openDispatchBtn = event.target.closest('[data-action="open-dispatched-session"]');
+        if (openDispatchBtn) {
+          event.stopPropagation();
+          const childSessionId = openDispatchBtn.dataset.sessionId;
+          if (childSessionId && this.callbacks.onOpenSession) {
+            this.callbacks.onOpenSession(childSessionId);
+          }
+          return;
+        }
+
         const fileBtn = event.target.closest('[data-action="open-file"]');
         if (fileBtn) {
           event.stopPropagation();
@@ -1648,6 +1744,12 @@ export class ChatPane {
           return;
         }
 
+        const orcaCtlBtn = event.target.closest('[data-action="toggle-orca-ctl"]');
+        if (orcaCtlBtn) {
+          await this.toggleOrcaCtl();
+          return;
+        }
+
         const modelToggle = event.target.closest('[data-action="toggle-model-menu"]');
         if (modelToggle) {
           event.stopPropagation();
@@ -1705,7 +1807,7 @@ export class ChatPane {
 
     this.permissionSelect.addEventListener("change", async () => {
       const nextMode = this.permissionSelect.value;
-      const prevMode = this.session.permission_mode || "default";
+      const prevMode = this.session.permission_mode || "full";
       this.session.permission_mode = nextMode;
       this.syncComposerControls();
       try {
@@ -1918,7 +2020,11 @@ export class ChatPane {
     }
 
     if ((event.type === "message_added" || event.type === "message_updated") && event.message) {
+      const prevLen = this.messages.length;
       this.upsertMessage(event.message);
+      if (prevLen === 0 && this.messages.length > 0) {
+        this.syncComposerControls();
+      }
       this.renderTimeline();
       return;
     }
@@ -2008,6 +2114,60 @@ export class ChatPane {
     const labelEl = this.timelineEl.querySelector('.chat-working-row [data-role="working-label"]');
     if (labelEl) {
       labelEl.textContent = this.activity || "Working...";
+    }
+  }
+
+  syncDispatchCardStatus(childSessionId, status) {
+    if (!this.timelineEl || !childSessionId) {
+      return;
+    }
+    const cards = this.timelineEl.querySelectorAll(
+      `.chat-dispatch-card[data-child-session-id="${CSS.escape(childSessionId)}"]`
+    );
+    if (cards.length === 0) {
+      return;
+    }
+    const meta = status ? getDispatchStatusMeta(status) : null;
+    for (const card of cards) {
+      const rightEl = card.querySelector(".chat-dispatch-right");
+      if (!rightEl) {
+        continue;
+      }
+      let pillEl = rightEl.querySelector(".chat-dispatch-status");
+      if (!meta) {
+        if (pillEl) {
+          pillEl.remove();
+        }
+        continue;
+      }
+      if (!pillEl) {
+        pillEl = document.createElement("span");
+        pillEl.dataset.role = "dispatch-status";
+        pillEl.dataset.testid = "dispatch-status-pill";
+        const openBtn = rightEl.querySelector(".chat-dispatch-open-btn");
+        if (openBtn) {
+          rightEl.insertBefore(pillEl, openBtn);
+        } else {
+          rightEl.appendChild(pillEl);
+        }
+      }
+      pillEl.className = `chat-dispatch-status status-${meta.status}`;
+      pillEl.textContent = meta.label;
+    }
+  }
+
+  syncAllDispatchCardStatuses() {
+    if (!this.timelineEl || typeof this.callbacks.getSessionById !== "function") {
+      return;
+    }
+    const cards = this.timelineEl.querySelectorAll(".chat-dispatch-card[data-child-session-id]");
+    for (const card of cards) {
+      const childId = card.dataset.childSessionId;
+      if (!childId) {
+        continue;
+      }
+      const childSession = this.callbacks.getSessionById(childId);
+      this.syncDispatchCardStatus(childId, childSession ? childSession.status : null);
     }
   }
 
@@ -2285,6 +2445,9 @@ export class ChatPane {
           `);
         }
 
+        for (const dispatchMsg of seg.dispatches || []) {
+          turnParts.push(renderMessageItemHtml(dispatchMsg, resultByToolUseId, cardState));
+        }
         for (const finalMsg of seg.finalMessages) {
           turnParts.push(
             renderMessageItemHtml(finalMsg, resultByToolUseId, cardState, { subagentChildrenByParentId })
@@ -2442,6 +2605,18 @@ export class ChatManager {
     const pane = this.panes.get(session.id);
     if (pane) {
       pane.updateSession(session);
+    }
+  }
+
+  syncDispatchCardStatus(childSessionId, status) {
+    for (const pane of this.panes.values()) {
+      pane.syncDispatchCardStatus(childSessionId, status);
+    }
+  }
+
+  syncAllDispatchCardStatuses() {
+    for (const pane of this.panes.values()) {
+      pane.syncAllDispatchCardStatuses();
     }
   }
 

@@ -14,6 +14,41 @@ export const SPINNER_SVG = `<svg class="chat-spinner-svg" viewBox="0 0 16 16" wi
 export const FORK_ICON_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6"></circle><circle cx="11.5" cy="3.5" r="1.6"></circle><circle cx="8" cy="12.5" r="1.6"></circle><path d="M4.5 5.1V7a2 2 0 0 0 2 2H8v1.9M11.5 5.1V7a2 2 0 0 1-2 2H8"></path></svg>`;
 const CHECK_CIRCLE_SVG = `<svg class="chat-todo-check-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"></circle><path d="M5.5 8.1l1.7 1.7 3.4-3.6"></path></svg>`;
 const PENDING_CIRCLE_SVG = `<svg class="chat-todo-pending-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5.5"></circle></svg>`;
+const DISPATCH_ICON_SVG = `<svg class="tool-svg dispatch-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8h9M8.3 4.5L11.8 8l-3.5 3.5"></path><path d="M13.5 3.5v9"></path></svg>`;
+
+const DISPATCH_STATUS_LABELS = {
+  running: "Running",
+  needs_input: "Needs input",
+  idle: "Ready",
+  exited: "Exited",
+};
+
+export function getDispatchStatusMeta(status) {
+  const raw = String(status || "").trim().toLowerCase();
+  if (!raw) {
+    return null;
+  }
+  const safeStatus = raw.replace(/[^a-z0-9_-]/g, "") || "idle";
+  return {
+    status: safeStatus,
+    label: DISPATCH_STATUS_LABELS[raw] || raw,
+  };
+}
+
+function formatDispatchAgentLabel(agentType) {
+  const raw = String(agentType || "").trim();
+  if (!raw) {
+    return "";
+  }
+  const lower = raw.toLowerCase();
+  if (lower === "claude") {
+    return "Claude";
+  }
+  if (lower === "codex") {
+    return "Codex";
+  }
+  return raw;
+}
 
 function formatDurationSeconds(ms) {
   const totalSec = Math.max(0, Math.round(Number(ms || 0) / 1000));
@@ -776,6 +811,54 @@ export function renderMessageItemHtml(
           ${CHEVRON_SVG}
         </button>
         <div class="chat-plan-body md-prose${isOpen ? "" : " hidden"}" data-role="plan-body">${renderMarkdown(msg.content || "")}</div>
+      </div>
+    `;
+  }
+
+  if (msg.kind === "dispatch") {
+    const meta = msg.metadata || {};
+    const childSessionId = String(meta.child_session_id || "").trim();
+    const repoName = String(meta.repo_name || "").trim();
+    const worktreeName = String(meta.worktree_name || "").trim();
+    const branch = String(meta.branch || "").trim();
+    const agentLabel = formatDispatchAgentLabel(meta.agent_type);
+    const title = String(meta.title || msg.content || "").trim();
+    const targetSuffix = worktreeName || branch;
+    const targetPath =
+      repoName && targetSuffix ? `${repoName} / ${targetSuffix}` : repoName || targetSuffix;
+    const childSession =
+      childSessionId && state && typeof state.getSessionById === "function"
+        ? state.getSessionById(childSessionId)
+        : null;
+    const statusMeta = childSession ? getDispatchStatusMeta(childSession.status) : null;
+    const statusHtml = statusMeta
+      ? `<span class="chat-dispatch-status status-${escapeHtml(statusMeta.status)}" data-role="dispatch-status" data-testid="dispatch-status-pill">${escapeHtml(statusMeta.label)}</span>`
+      : "";
+    return `
+      <div
+        class="chat-dispatch-card"
+        data-msg-id="${escapeHtml(msg.id)}"
+        data-child-session-id="${escapeHtml(childSessionId)}"
+        data-testid="chat-dispatch-card"
+      >
+        <div class="chat-dispatch-main">
+          ${DISPATCH_ICON_SVG}
+          <span class="chat-dispatch-label">Dispatched</span>
+          ${agentLabel ? `<span class="chat-dispatch-badge">${escapeHtml(agentLabel)}</span>` : ""}
+          ${targetPath ? `<span class="chat-dispatch-target" title="${escapeHtml(targetPath)}">${escapeHtml(targetPath)}</span>` : ""}
+          ${title ? `<span class="chat-dispatch-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>` : ""}
+        </div>
+        <div class="chat-dispatch-right">
+          ${statusHtml}
+          <button
+            type="button"
+            class="btn btn-xs chat-dispatch-open-btn"
+            data-action="open-dispatched-session"
+            data-session-id="${escapeHtml(childSessionId)}"
+            data-testid="dispatch-open-btn"
+            ${childSessionId ? "" : "disabled"}
+          >Open</button>
+        </div>
       </div>
     `;
   }

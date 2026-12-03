@@ -28,6 +28,8 @@ from ..websocket import WebSocketConnection
 from .claude_adapter import ClaudeStreamAdapter
 from .codex_adapter import CodexAppServerAdapter, CodexExecAdapter, fork_codex_thread
 from .common import (
+    ControlEnvProvider,
+    ORCA_CTL_ENV_KEYS,
     _AppServerUnavailableError,
     _BaseChatAdapter,
     _CHAT_AGENT_TYPES,
@@ -57,12 +59,14 @@ class ChatSession:
         on_status_change: Optional[StatusCallback] = None,
         on_session_updated: Optional[SessionUpdatedCallback] = None,
         env_overrides: Optional[Dict[str, str]] = None,
+        control_env_provider: Optional[ControlEnvProvider] = None,
     ) -> None:
         self.record = record
         self.store = store
         self.status = SessionStatus.IDLE
         self.exit_code: Optional[int] = None
         self._env_overrides = dict(env_overrides or {})
+        self._control_env_provider = control_env_provider
         self._on_status_change = on_status_change
         self._on_session_updated = on_session_updated
         self._lock = threading.Lock()
@@ -246,6 +250,32 @@ class ChatSession:
         if fields:
             self.update_record_fields(**fields)
 
+    def adapter_env_overrides(self) -> Dict[str, str]:
+        with self._lock:
+            rec = self.record
+            merged = dict(self._env_overrides)
+        for key in ORCA_CTL_ENV_KEYS:
+            merged.pop(key, None)
+        if not rec.orca_ctl_enabled or self._control_env_provider is None:
+            return merged
+        control_env = self._control_env_provider(rec.id, rec.worktree_id)
+        if not control_env:
+            return merged
+        has_user_path = "PATH" in merged
+        user_path = merged.get("PATH") or ""
+        ctrl_path = control_env.get("PATH")
+        for key, val in control_env.items():
+            if key != "PATH":
+                merged[key] = val
+        if ctrl_path:
+            bin_dir = ctrl_path.split(os.pathsep, 1)[0]
+            if has_user_path:
+                parts = [p for p in user_path.split(os.pathsep) if p and p != bin_dir]
+                merged["PATH"] = f"{bin_dir}{os.pathsep}{os.pathsep.join(parts)}" if parts else bin_dir
+            else:
+                merged["PATH"] = ctrl_path
+        return merged
+
     def _apply_settings_unlocked(self, fields: Dict[str, Any]) -> None:
         if not fields:
             return
@@ -260,6 +290,10 @@ class ChatSession:
                 ("permission_mode" in fields and fields["permission_mode"] != rec.permission_mode)
                 or ("model" in fields and fields["model"] != rec.model)
                 or ("reasoning_effort" in fields and fields["reasoning_effort"] != rec.reasoning_effort)
+                or (
+                    "orca_ctl_enabled" in fields
+                    and bool(fields["orca_ctl_enabled"]) != bool(rec.orca_ctl_enabled)
+                )
             )
             is_idle = self.status == SessionStatus.IDLE
         self.update_record_fields(**fields)
@@ -367,14 +401,15 @@ class ChatSession:
                     self._adapter = None
             existing.stop()
 
+        adapter_env = self.adapter_env_overrides()
         spawned: Optional[_BaseChatAdapter] = None
         if agent_type == AgentType.CLAUDE.value:
-            candidate = ClaudeStreamAdapter(self, env_overrides=self._env_overrides)
+            candidate = ClaudeStreamAdapter(self, env_overrides=adapter_env)
             candidate.start()
             spawned = candidate
         elif agent_type == AgentType.CODEX.value:
             if not use_fallback:
-                primary = CodexAppServerAdapter(self, env_overrides=self._env_overrides)
+                primary = CodexAppServerAdapter(self, env_overrides=adapter_env)
                 try:
                     primary.start()
                     spawned = primary
@@ -382,7 +417,7 @@ class ChatSession:
                     with self._lock:
                         self._use_codex_exec_fallback = True
             if spawned is None:
-                fallback = CodexExecAdapter(self, env_overrides=self._env_overrides)
+                fallback = CodexExecAdapter(self, env_overrides=adapter_env)
                 fallback.start()
                 spawned = fallback
         else:
@@ -571,7 +606,7 @@ class ChatSession:
                     reverted = False
             elif provider_sid:
                 self._stop_adapter_unlocked()
-                candidate = CodexAppServerAdapter(self, env_overrides=self._env_overrides)
+                candidate = CodexAppServerAdapter(self, env_overrides=self.adapter_env_overrides())
                 try:
                     candidate.start(allow_new_fallback=False)
                     reverted = candidate.rewind(target_turn_id)
@@ -787,10 +822,12 @@ class ChatManager:
         store: Store,
         on_status_change: Optional[StatusCallback] = None,
         on_session_updated: Optional[SessionUpdatedCallback] = None,
+        control_env_provider: Optional[ControlEnvProvider] = None,
     ) -> None:
         self._store = store
         self._on_status_change = on_status_change
         self._on_session_updated = on_session_updated
+        self._control_env_provider = control_env_provider
         self._lock = threading.Lock()
         self._sessions: Dict[str, ChatSession] = {}
 
@@ -800,13 +837,15 @@ class ChatManager:
         cwd: str,
         agent_type: str,
         title: Optional[str] = None,
-        permission_mode: str = PermissionMode.DEFAULT.value,
+        permission_mode: str = PermissionMode.FULL.value,
         model: str = "",
         reasoning_effort: str = "",
         provider_session_id: str = "",
         env_overrides: Optional[Dict[str, str]] = None,
         check_binary: bool = True,
         title_source: Optional[str] = None,
+        orca_ctl_enabled: bool = True,
+        parent_session_id: str = "",
     ) -> ChatSession:
         if not os.path.isdir(cwd):
             raise ValidationError(f"Worktree directory does not exist: {cwd}")
@@ -846,6 +885,8 @@ class ChatManager:
             permission_mode=permission_mode,
             title_source=resolved_title_source,
             updated_at=now,
+            orca_ctl_enabled=bool(orca_ctl_enabled),
+            parent_session_id=parent_session_id.strip(),
         )
         session = ChatSession(
             record=record,
@@ -853,6 +894,7 @@ class ChatManager:
             on_status_change=self._on_status_change,
             on_session_updated=self._on_session_updated,
             env_overrides=clean_env,
+            control_env_provider=self._control_env_provider,
         )
         with self._lock:
             self._sessions[record.id] = session
@@ -876,6 +918,7 @@ class ChatManager:
             store=self._store,
             on_status_change=self._on_status_change,
             on_session_updated=self._on_session_updated,
+            control_env_provider=self._control_env_provider,
         )
         with self._lock:
             raced = self._sessions.get(session_id)
@@ -1070,6 +1113,7 @@ class ChatManager:
                 fork_parent_session_id=parent_rec.id,
                 pending_fork_session_id=pending_fork_sid,
                 pending_fork_resume_at=pending_fork_resume_at,
+                orca_ctl_enabled=parent_rec.orca_ctl_enabled,
             )
 
             created_in_db = False
@@ -1111,6 +1155,7 @@ class ChatManager:
                     on_status_change=self._on_status_change,
                     on_session_updated=self._on_session_updated,
                     env_overrides=parent_env,
+                    control_env_provider=self._control_env_provider,
                 )
                 with self._lock:
                     self._sessions[new_rec.id] = forked_session

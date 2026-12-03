@@ -160,7 +160,10 @@ export const api = {
     });
   },
 
-  updateSession(sessionId, { title, permission_mode, model, reasoning_effort, archived } = {}) {
+  updateSession(
+    sessionId,
+    { title, permission_mode, model, reasoning_effort, archived, orca_ctl_enabled } = {}
+  ) {
     const body = {};
     if (title !== undefined) {
       body.title = title;
@@ -176,6 +179,9 @@ export const api = {
     }
     if (archived !== undefined) {
       body.archived = Boolean(archived);
+    }
+    if (orca_ctl_enabled !== undefined) {
+      body.orca_ctl_enabled = Boolean(orca_ctl_enabled);
     }
     return request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: "PATCH",

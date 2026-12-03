@@ -53,14 +53,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     provider_session_id TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     reasoning_effort TEXT NOT NULL DEFAULT '',
-    permission_mode TEXT NOT NULL DEFAULT 'default',
+    permission_mode TEXT NOT NULL DEFAULT 'full',
     title_source TEXT NOT NULL DEFAULT 'default',
     updated_at TEXT NOT NULL DEFAULT '',
     resolved_model TEXT NOT NULL DEFAULT '',
     fork_parent_session_id TEXT NOT NULL DEFAULT '',
     pending_fork_session_id TEXT NOT NULL DEFAULT '',
     pending_fork_resume_at TEXT NOT NULL DEFAULT '',
-    archived INTEGER NOT NULL DEFAULT 0
+    archived INTEGER NOT NULL DEFAULT 0,
+    orca_ctl_enabled INTEGER NOT NULL DEFAULT 1,
+    parent_session_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -97,7 +99,7 @@ _SESSION_V2_COLUMNS = (
     ("provider_session_id", "TEXT NOT NULL DEFAULT ''"),
     ("model", "TEXT NOT NULL DEFAULT ''"),
     ("reasoning_effort", "TEXT NOT NULL DEFAULT ''"),
-    ("permission_mode", "TEXT NOT NULL DEFAULT 'default'"),
+    ("permission_mode", "TEXT NOT NULL DEFAULT 'full'"),
     ("title_source", "TEXT NOT NULL DEFAULT 'default'"),
     ("updated_at", "TEXT NOT NULL DEFAULT ''"),
     ("resolved_model", "TEXT NOT NULL DEFAULT ''"),
@@ -105,6 +107,8 @@ _SESSION_V2_COLUMNS = (
     ("pending_fork_session_id", "TEXT NOT NULL DEFAULT ''"),
     ("pending_fork_resume_at", "TEXT NOT NULL DEFAULT ''"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("orca_ctl_enabled", "INTEGER NOT NULL DEFAULT 1"),
+    ("parent_session_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _UPDATABLE_SESSION_FIELDS = frozenset(
@@ -124,6 +128,7 @@ _UPDATABLE_SESSION_FIELDS = frozenset(
         "pending_fork_session_id",
         "pending_fork_resume_at",
         "archived",
+        "orca_ctl_enabled",
     }
 )
 
@@ -166,7 +171,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         provider_session_id=row["provider_session_id"] or "",
         model=row["model"] or "",
         reasoning_effort=row["reasoning_effort"] or "",
-        permission_mode=row["permission_mode"] or PermissionMode.DEFAULT.value,
+        permission_mode=row["permission_mode"] or PermissionMode.FULL.value,
         title_source=row["title_source"] or "default",
         updated_at=row["updated_at"] or created_at,
         resolved_model=row["resolved_model"] or "",
@@ -174,6 +179,8 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         pending_fork_session_id=row["pending_fork_session_id"] or "",
         pending_fork_resume_at=row["pending_fork_resume_at"] or "",
         archived=bool(row["archived"]),
+        orca_ctl_enabled=bool(row["orca_ctl_enabled"]),
+        parent_session_id=row["parent_session_id"] or "",
     )
 
 
@@ -427,8 +434,9 @@ class Store:
                     "id, worktree_id, title, agent_type, command, cwd, tmux_session, "
                     "env_overrides_json, created_at, mode, provider_session_id, model, "
                     "reasoning_effort, permission_mode, title_source, updated_at, resolved_model, "
-                    "fork_parent_session_id, pending_fork_session_id, pending_fork_resume_at, archived"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "fork_parent_session_id, pending_fork_session_id, pending_fork_resume_at, "
+                    "archived, orca_ctl_enabled, parent_session_id"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -451,6 +459,8 @@ class Store:
                         record.pending_fork_session_id,
                         record.pending_fork_resume_at,
                         1 if record.archived else 0,
+                        1 if record.orca_ctl_enabled else 0,
+                        record.parent_session_id,
                     ),
                 )
             return record
@@ -460,7 +470,7 @@ class Store:
         for key, value in fields.items():
             if key not in _UPDATABLE_SESSION_FIELDS:
                 raise ValueError(f"Unsupported session field: {key}")
-            if key == "archived":
+            if key in ("archived", "orca_ctl_enabled"):
                 updates[key] = 1 if value else 0
             else:
                 updates[key] = value
