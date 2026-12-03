@@ -280,7 +280,25 @@
           ></div>
         </div>
 
-        <div id="session-tabs" class="session-tabs" data-testid="session-tabs"></div>
+        <div class="session-tabs-wrap">
+          <button
+            type="button"
+            id="session-tabs-scroll-left"
+            class="icon-btn icon-btn-xs session-tabs-scroll-btn hidden"
+            data-testid="session-tabs-scroll-left"
+            title="Scroll tabs left"
+            aria-label="Scroll tabs left"
+          >&lsaquo;</button>
+          <div id="session-tabs" class="session-tabs" data-testid="session-tabs"></div>
+          <button
+            type="button"
+            id="session-tabs-scroll-right"
+            class="icon-btn icon-btn-xs session-tabs-scroll-btn hidden"
+            data-testid="session-tabs-scroll-right"
+            title="Scroll tabs right"
+            aria-label="Scroll tabs right"
+          >&rsaquo;</button>
+        </div>
 
         <div class="tabbar-right">
           <div class="breadcrumb-group" id="worktree-breadcrumb" data-testid="worktree-breadcrumb">

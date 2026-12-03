@@ -65,6 +65,7 @@ const state = {
   activeWorktreeId: null,
   activeSessionId: null,
   activeItemId: null,
+  lastScrolledTabItemId: null,
   openFilesByWorktree: new Map(),
   visibleIdsByWorktree: new Map(),
   renaming: null,
@@ -338,6 +339,8 @@ const dom = {
   launchCustomBtn: document.getElementById("launch-custom-btn"),
   inspectorToggleBtn: document.getElementById("inspector-toggle-btn"),
   sessionTabs: document.getElementById("session-tabs"),
+  sessionTabsScrollLeft: document.getElementById("session-tabs-scroll-left"),
+  sessionTabsScrollRight: document.getElementById("session-tabs-scroll-right"),
   quickSendToggle: document.getElementById("quick-send-toggle"),
   terminalEmpty: document.getElementById("terminal-empty"),
   emptyStateTitle: document.getElementById("empty-state-title"),
@@ -1584,6 +1587,15 @@ function renderSidebarRepos() {
                                     data-testid="rename-session-btn"
                                     title="Rename session"
                                   >${PENCIL_SVG}</button>
+                                  <button
+                                    type="button"
+                                    class="icon-btn icon-btn-xs session-close-btn"
+                                    data-action="close-session"
+                                    data-session-id="${escapeHtml(s.id)}"
+                                    data-testid="sidebar-close-session-${escapeHtml(s.id)}"
+                                    title="Close and delete session"
+                                    aria-label="Close and delete session"
+                                  >&times;</button>
                                 </span>
                               </div>
                               <div class="nested-session-sub">${metaBadge}</div>
@@ -1690,15 +1702,31 @@ function renderBreadcrumb() {
   `;
 }
 
+function syncSessionTabsScrollButtons() {
+  const el = dom.sessionTabs;
+  const leftBtn = dom.sessionTabsScrollLeft;
+  const rightBtn = dom.sessionTabsScrollRight;
+  const overflows = el.scrollWidth > el.clientWidth + 1;
+  leftBtn.classList.toggle("hidden", !overflows);
+  rightBtn.classList.toggle("hidden", !overflows);
+  if (overflows) {
+    leftBtn.disabled = el.scrollLeft <= 1;
+    rightBtn.disabled = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
+  }
+}
+
 function renderSessionTabs() {
   const ctx = getActiveContext();
   const items = getActiveWorktreeItems();
   const visibleIds = new Set(getVisibleItems().map((it) => it.id));
+  const prevScrollLeft = dom.sessionTabs.scrollLeft;
 
   if (items.length === 0) {
     dom.sessionTabs.innerHTML = ctx
       ? `<span class="tabs-empty-hint">No open sessions or files</span>`
       : `<span class="tabs-empty-hint">Select or add a repository</span>`;
+    state.lastScrolledTabItemId = null;
+    syncSessionTabsScrollButtons();
     return;
   }
 
@@ -1778,11 +1806,16 @@ function renderSessionTabs() {
     .join("");
 
   dom.sessionTabs.innerHTML = `${tabsHtml}<button type="button" class="tab-add-btn" data-action="quick-new-session" title="New Claude Chat">+</button>`;
+  dom.sessionTabs.scrollLeft = prevScrollLeft;
   focusInlineRenameInput();
-  const activeTabEl = dom.sessionTabs.querySelector(".session-tab.active");
-  if (activeTabEl && typeof activeTabEl.scrollIntoView === "function") {
-    activeTabEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (state.activeItemId !== state.lastScrolledTabItemId) {
+    state.lastScrolledTabItemId = state.activeItemId;
+    const activeTabEl = dom.sessionTabs.querySelector(".session-tab.active");
+    if (activeTabEl && typeof activeTabEl.scrollIntoView === "function") {
+      activeTabEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
+  syncSessionTabsScrollButtons();
 }
 
 function focusInlineRenameInput() {
@@ -3673,6 +3706,12 @@ function bindSidebarEvents() {
       return;
     }
 
+    if (action === "close-session") {
+      event.stopPropagation();
+      requestCloseSession(actionEl.dataset.sessionId, actionEl);
+      return;
+    }
+
     if (action === "remove-repo") {
       event.stopPropagation();
       await handleRemoveRepoAction(actionEl.dataset.repoId, actionEl.dataset.repoName || "", actionEl);
@@ -3927,6 +3966,31 @@ function bindWorkspaceEvents() {
       state.quickSendPending = false;
     }
   });
+
+  dom.sessionTabs.addEventListener(
+    "wheel",
+    (event) => {
+      if (dom.sessionTabs.scrollWidth <= dom.sessionTabs.clientWidth + 1) {
+        return;
+      }
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        event.preventDefault();
+        dom.sessionTabs.scrollLeft += event.deltaY;
+      }
+    },
+    { passive: false }
+  );
+
+  dom.sessionTabs.addEventListener("scroll", syncSessionTabsScrollButtons, { passive: true });
+  dom.sessionTabsScrollLeft.addEventListener("click", () => {
+    dom.sessionTabs.scrollBy({ left: -200, behavior: "smooth" });
+  });
+  dom.sessionTabsScrollRight.addEventListener("click", () => {
+    dom.sessionTabs.scrollBy({ left: 200, behavior: "smooth" });
+  });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(syncSessionTabsScrollButtons).observe(dom.sessionTabs);
+  }
 
   dom.sessionTabs.addEventListener("click", (event) => {
     if (event.target.matches('[data-testid="rename-session-input"]')) {
