@@ -103,7 +103,7 @@ function formatTokenCount(n) {
   return Math.round(num).toLocaleString("en-US");
 }
 
-export class ChatPane {
+class ChatPane {
   constructor(session, callbacks = {}) {
     this.sessionId = session.id;
     this.session = { ...session };

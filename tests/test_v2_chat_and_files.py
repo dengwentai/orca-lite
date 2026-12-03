@@ -1537,12 +1537,12 @@ sys.exit(1)
                     },
                 }
             )
-            codex_adapter = CodexAppServerAdapter(session)
-            _, fc_summary, fc_meta = codex_adapter._summarize_codex_item(
+            _, fc_summary, fc_meta = _summarize_codex_item_data(
                 {
                     "type": "fileChange",
                     "changes": [{"path": abs_real, "kind": "update"}],
-                }
+                },
+                cwd=session.record.cwd,
             )
             self.assertEqual(fc_meta.get("file_path"), "src/validators.py")
             self.assertIn("src/validators.py", fc_summary)
@@ -1586,7 +1586,8 @@ sys.exit(1)
             self.assertTrue(new_adapter.stopped)
             self.assertEqual(session.status, SessionStatus.EXITED)
             with self.assertRaises(ConflictError):
-                session._ensure_adapter()
+                with session._adapter_lifecycle_lock:
+                    session._ensure_adapter_unlocked()
         finally:
             self.app.chat_manager.terminate_session(session.record.id)
             self.app.store.delete_session(session.record.id)
@@ -2195,7 +2196,8 @@ for raw in sys.stdin:
 
             live = self.app.chat_manager.get(sid)
             assert live is not None
-            live.pause_adapter()
+            with live._adapter_lifecycle_lock:
+                live._stop_adapter_unlocked()
             live.update_record_fields(broadcast=False, provider_session_id="thr_resume_fail")
             anchored_user = self.app.store.append_chat_message(
                 session_id=sid,

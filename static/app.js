@@ -110,37 +110,23 @@ const state = {
   collapsedWorktreeIds: new Set(),
 };
 
-function loadShowArchivedPref() {
+function readBoolPref(key, fallback = false) {
   try {
-    return window.localStorage.getItem(SHOW_ARCHIVED_STORAGE_KEY) === "1";
+    const raw = window.localStorage.getItem(key);
+    return raw === null ? fallback : raw === "1";
   } catch {
-    return false;
+    return fallback;
   }
 }
 
-function saveShowArchivedPref(visible) {
+function writeBoolPref(key, value) {
   try {
-    window.localStorage.setItem(SHOW_ARCHIVED_STORAGE_KEY, visible ? "1" : "0");
+    window.localStorage.setItem(key, value ? "1" : "0");
   } catch {}
 }
 
-state.showArchived = loadShowArchivedPref();
-
-function loadWorkingStripExpandedPref() {
-  try {
-    return window.localStorage.getItem(WORKING_STRIP_EXPANDED_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function saveWorkingStripExpandedPref(expanded) {
-  try {
-    window.localStorage.setItem(WORKING_STRIP_EXPANDED_STORAGE_KEY, expanded ? "1" : "0");
-  } catch {}
-}
-
-state.workingStripExpanded = loadWorkingStripExpandedPref();
+state.showArchived = readBoolPref(SHOW_ARCHIVED_STORAGE_KEY, false);
+state.workingStripExpanded = readBoolPref(WORKING_STRIP_EXPANDED_STORAGE_KEY, false);
 
 function loadUnreadStore() {
   try {
@@ -1338,7 +1324,7 @@ function renderArchivedFilterButton() {
 
 function toggleShowArchived() {
   state.showArchived = !state.showArchived;
-  saveShowArchivedPref(state.showArchived);
+  writeBoolPref(SHOW_ARCHIVED_STORAGE_KEY, state.showArchived);
   reconcileSelection();
   markVisibleSessionsRead({ rerender: false });
   renderAll();
@@ -2754,7 +2740,7 @@ async function openDispatchedSession(sessionId) {
   }
   if (entry.session.archived && !state.showArchived) {
     state.showArchived = true;
-    saveShowArchivedPref(true);
+    writeBoolPref(SHOW_ARCHIVED_STORAGE_KEY, true);
   }
   await selectWorktree(entry.worktree.id, entry.session.id);
 }
@@ -3540,7 +3526,7 @@ function bindSidebarEvents() {
     const toggleBtn = event.target.closest('[data-action="toggle-working-strip"]');
     if (toggleBtn) {
       state.workingStripExpanded = !state.workingStripExpanded;
-      saveWorkingStripExpandedPref(state.workingStripExpanded);
+      writeBoolPref(WORKING_STRIP_EXPANDED_STORAGE_KEY, state.workingStripExpanded);
       renderNeedsYou();
       return;
     }

@@ -1,9 +1,8 @@
 class ApiError extends Error {
-  constructor(status, message, payload = null) {
+  constructor(status, message) {
     super(message);
     this.name = "ApiError";
     this.status = status;
-    this.payload = payload;
   }
 }
 
@@ -57,7 +56,7 @@ async function request(path, options = {}) {
     const message =
       (data && (data.error || data.message || data.detail)) ||
       `Request failed (${response.status})`;
-    throw new ApiError(response.status, message, data);
+    throw new ApiError(response.status, message);
   }
 
   return data || {};

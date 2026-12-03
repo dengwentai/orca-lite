@@ -7,6 +7,9 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ..models import (
+    CHAT_AGENT_TYPES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    ORCA_CTL_ENV_KEYS,
     AgentType,
     Attachment,
     ChatMessage,
@@ -19,10 +22,13 @@ from ..models import (
     SessionStatus,
     ValidationError,
     Worktree,
+    new_id,
     normalize_permission_mode,
     redact_env_overrides,
     resolve_binary,
     utc_now_iso,
+    validate_env_overrides,
+    validate_reasoning_effort,
 )
 from ..store import Store
 from ..websocket import WebSocketConnection
@@ -30,15 +36,10 @@ from .claude_adapter import ClaudeStreamAdapter
 from .codex_adapter import CodexAppServerAdapter, CodexExecAdapter, fork_codex_thread
 from .common import (
     ControlEnvProvider,
-    ORCA_CTL_ENV_KEYS,
     _AppServerUnavailableError,
     _BaseChatAdapter,
-    _CHAT_AGENT_TYPES,
-    _VALID_EFFORT_RE,
     SessionUpdatedCallback,
     StatusCallback,
-    _new_id,
-    _validate_env_overrides,
     derive_session_title,
     rewrite_ctl_command,
 )
@@ -48,7 +49,6 @@ _CODEX_MID_REWIND_ERROR = (
     "Cannot rewind Codex mid-conversation without a valid turn anchor "
     "(or rewind to the first message to restart)"
 )
-_MAX_ATTACHMENTS_PER_MESSAGE = 6
 _MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 
@@ -438,17 +438,13 @@ class ChatSession:
             raise ConflictError("Chat session has been terminated")
         return spawned
 
-    def _ensure_adapter(self) -> _BaseChatAdapter:
-        with self._adapter_lifecycle_lock:
-            return self._ensure_adapter_unlocked()
-
     def _resolve_attachments(self, attachment_ids: Optional[List[str]]) -> List[Attachment]:
         if not attachment_ids:
             return []
         if not isinstance(attachment_ids, list):
             raise ValidationError("attachment_ids must be a list")
-        if len(attachment_ids) > _MAX_ATTACHMENTS_PER_MESSAGE:
-            raise ValidationError(f"At most {_MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message")
+        if len(attachment_ids) > MAX_ATTACHMENTS_PER_MESSAGE:
+            raise ValidationError(f"At most {MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message")
         resolved: List[Attachment] = []
         seen: Set[str] = set()
         total_bytes = 0
@@ -792,13 +788,6 @@ class ChatSession:
                 elif not has_pending:
                     self.set_status(SessionStatus.RUNNING)
 
-    def pause_adapter(self) -> None:
-        with self._adapter_lifecycle_lock:
-            self._stop_adapter_unlocked()
-            self.clear_pending_approvals()
-            if self.status != SessionStatus.EXITED:
-                self.set_status(SessionStatus.IDLE)
-
     def on_adapter_exit(
         self,
         adapter: _BaseChatAdapter,
@@ -862,16 +851,14 @@ class ChatManager:
     ) -> ChatSession:
         if not os.path.isdir(cwd):
             raise ValidationError(f"Worktree directory does not exist: {cwd}")
-        if agent_type not in _CHAT_AGENT_TYPES:
+        if agent_type not in CHAT_AGENT_TYPES:
             raise ValidationError(f"Chat mode only supports claude or codex, got: {agent_type}")
         permission_mode = normalize_permission_mode(permission_mode)
-        clean_effort = reasoning_effort.strip()
-        if clean_effort and not _VALID_EFFORT_RE.match(clean_effort):
-            raise ValidationError("Invalid reasoning_effort")
+        clean_effort = validate_reasoning_effort(reasoning_effort)
         if check_binary and resolve_binary(agent_type) is None:
             raise ValidationError(f"Executable not found on PATH: {agent_type}")
 
-        clean_env = _validate_env_overrides(env_overrides)
+        clean_env = validate_env_overrides(env_overrides)
         now = utc_now_iso()
         explicit_title = (title or "").strip()
         default_label = "Claude Chat" if agent_type == AgentType.CLAUDE.value else "Codex Chat"
@@ -881,7 +868,7 @@ class ChatManager:
             else ("user" if explicit_title else "default")
         )
         record = SessionRecord(
-            id=_new_id(),
+            id=new_id(),
             worktree_id=worktree_id,
             title=explicit_title or default_label,
             agent_type=agent_type,
@@ -1111,7 +1098,7 @@ class ChatManager:
 
             now = utc_now_iso()
             new_rec = SessionRecord(
-                id=_new_id(),
+                id=new_id(),
                 worktree_id=parent_rec.worktree_id,
                 title=fork_title,
                 agent_type=parent_rec.agent_type,

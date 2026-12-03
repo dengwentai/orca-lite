@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from .. import __version__
 from ..models import (
+    ORCA_CTL_ENV_KEYS,
     Attachment,
     ConflictError,
     NotFoundError,
@@ -17,11 +18,11 @@ from ..models import (
     PermissionMode,
     SessionStatus,
     ValidationError,
+    new_id,
     resolve_binary,
     utc_now_iso,
 )
 from .common import (
-    ORCA_CTL_ENV_KEYS,
     _AppServerRpcError,
     _AppServerUnavailableError,
     _BaseChatAdapter,
@@ -39,7 +40,6 @@ from .common import (
     _iter_json_stream,
     _kill_process_group,
     _match_question_answers,
-    _new_id,
     _normalize_questions,
     _normalize_todos,
     _patch_subagent_card_meta,
@@ -581,7 +581,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             with self._state_lock:
                 call_id = self._subagent_thread_to_call_id.get(agent_tid) if agent_tid else None
                 if not call_id:
-                    call_id = str(item.get("id") or f"subagent-{agent_tid or _new_id()}")
+                    call_id = str(item.get("id") or f"subagent-{agent_tid or new_id()}")
                     if agent_tid:
                         self._subagent_thread_to_call_id[agent_tid] = call_id
                 msg_id = self._subagent_call_msg_ids.get(call_id)
@@ -792,21 +792,6 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             return ""
         return _compact_single_line(content, limit=72) if content else ""
 
-    def _summarize_codex_item(
-        self,
-        item: Dict[str, Any],
-        item_id: str = "",
-        allow_empty_text: bool = False,
-        is_completed: bool = False,
-    ) -> Tuple[str, str, Dict[str, Any]]:
-        return _summarize_codex_item_data(
-            item,
-            cwd=self._session.record.cwd,
-            item_id=item_id,
-            allow_empty_text=allow_empty_text,
-            is_completed=is_completed,
-        )
-
     def _handle_child_notification(self, method: str, notif_tid: str) -> Optional[str]:
         if method == "thread/closed":
             self._finalize_child_items(notif_tid)
@@ -858,7 +843,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             act_text = self._activity_for_codex_item_started(item)
             if act_text:
                 self._session.set_activity(act_text)
-        raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
+        raw_item_id = str(item.get("id") or params.get("itemId") or new_id())
         scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
         kind, content, meta = _summarize_codex_item_data(
             item, cwd=self._session.record.cwd, item_id=scoped_id, allow_empty_text=False
@@ -980,7 +965,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             if not is_child_thread:
                 self._handle_subagent_activity(item)
             return
-        raw_item_id = str(item.get("id") or params.get("itemId") or _new_id())
+        raw_item_id = str(item.get("id") or params.get("itemId") or new_id())
         scoped_id = f"{notif_tid}:{raw_item_id}" if is_child_thread else raw_item_id
         with self._state_lock:
             has_existing = scoped_id in self._item_msgs
@@ -1434,7 +1419,7 @@ class CodexExecAdapter(_BaseChatAdapter):
             return False
         if etype in ("item.started", "item.updated", "item.completed"):
             item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
-            item_id = str(item.get("id") or _new_id())
+            item_id = str(item.get("id") or new_id())
             raw_type = str(item.get("type") or "")
             if raw_type in ("user_message", "userMessage"):
                 return False

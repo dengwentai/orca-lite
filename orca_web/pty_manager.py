@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .models import (
+    CHAT_AGENT_TYPES,
     ORCA_CTL_ENV_KEYS as _ORCA_CTL_ENV_KEYS,
     AgentType,
     DetectedAgent,
@@ -80,12 +81,11 @@ def detect_agents() -> List[DetectedAgent]:
     return agents
 
 
-_CHAT_ONLY_AGENT_TYPES = frozenset({AgentType.CLAUDE.value, AgentType.CODEX.value})
 _TERMINAL_AGENT_TYPES = frozenset({AgentType.SHELL.value, AgentType.CUSTOM.value})
 
 
 def resolve_command(agent_type: str, command_override: Optional[str] = None) -> List[str]:
-    if agent_type in _CHAT_ONLY_AGENT_TYPES:
+    if agent_type in CHAT_AGENT_TYPES:
         raise ValidationError("Use Chat mode for claude/codex")
     if agent_type not in _TERMINAL_AGENT_TYPES:
         raise ValidationError(f"Unsupported terminal agent_type: {agent_type}")

@@ -11,11 +11,18 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
-from ..models import AgentType, NotFoundError, ValidationError, resolve_binary, utc_now_iso
+from ..models import (
+    CHAT_AGENT_TYPES,
+    AgentType,
+    NotFoundError,
+    ValidationError,
+    new_id,
+    resolve_binary,
+    utc_now_iso,
+)
 from ..store import Store
 from .common import (
     _AppServerUnavailableError,
-    _CHAT_AGENT_TYPES,
     _attach_truncated_output,
     _build_agent_env,
     _build_claude_tool_use_meta,
@@ -23,7 +30,6 @@ from .common import (
     _close_proc_pipes,
     _extract_text_blocks,
     _kill_process_group,
-    _new_id,
     _normalize_codex_rollout_item,
     _patch_subagent_card_meta,
     _read_matching_json,
@@ -449,7 +455,7 @@ def discover_slash_commands(
     cwd: Optional[str] = None,
     force_refresh: bool = False,
 ) -> List[Dict[str, Any]]:
-    if agent_type not in _CHAT_AGENT_TYPES:
+    if agent_type not in CHAT_AGENT_TYPES:
         return []
     bin_path = resolve_binary(agent_type) or ""
     norm_cwd = str(Path(cwd).resolve()) if cwd and Path(cwd).is_dir() else ""
@@ -992,7 +998,7 @@ def _parse_codex_transcript_entry(
                         if act_lower in ("interacted", "resumed"):
                             card["status"] = "running"
                         return
-                    call_id = str(item.get("id") or f"subagent-{agent_tid or _new_id()}")
+                    call_id = str(item.get("id") or f"subagent-{agent_tid or new_id()}")
                     title, meta = _build_subagent_activity_card_meta(
                         call_id,
                         worktree_path,
@@ -1028,7 +1034,7 @@ def _parse_codex_transcript_entry(
                     if act_lower in ("completed", "failed", "interrupted", "stopped", "cancelled"):
                         card["status"] = "error" if act_lower == "failed" else "done"
                 return
-            item_id = str(item.get("id") or _new_id())
+            item_id = str(item.get("id") or new_id())
             kind, content, meta = _summarize_codex_item_data(
                 item,
                 cwd=worktree_path,
@@ -1118,7 +1124,7 @@ def load_native_transcript(
     provider_session_id: str,
     worktree_path: str,
 ) -> Tuple[str, List[Dict[str, Any]]]:
-    if agent_type not in _CHAT_AGENT_TYPES:
+    if agent_type not in CHAT_AGENT_TYPES:
         raise ValidationError("agent_type must be 'claude' or 'codex'")
     if (
         not isinstance(provider_session_id, str)

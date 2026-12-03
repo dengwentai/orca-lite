@@ -15,7 +15,7 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
-from typing import Any, BinaryIO, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from . import __version__, file_service, git_service
@@ -27,12 +27,13 @@ from .chat import (
     probe_cli_capabilities,
 )
 from .models import (
+    CHAT_AGENT_TYPES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
     AgentType,
     Attachment,
     ConflictError,
     NotFoundError,
     OrcaError,
-    PermissionMode,
     Repo,
     SessionMode,
     SessionRecord,
@@ -43,6 +44,7 @@ from .models import (
     normalize_permission_mode,
     resolve_binary,
     utc_now_iso,
+    validate_reasoning_effort,
 )
 from .pty_manager import DEFAULT_IDLE_THRESHOLD, PtyManager, detect_agents, format_pty_input
 from .store import Store
@@ -51,7 +53,6 @@ from .websocket import EventHub, WebSocketConnection, WebSocketError, accept_web
 _MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
 _MAX_ATTACHMENT_BODY_BYTES = 15 * 1024 * 1024
 _MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
-_MAX_ATTACHMENTS_PER_MESSAGE = 6
 _ALLOWED_IMAGE_TYPES: Dict[str, str] = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -61,7 +62,6 @@ _ALLOWED_IMAGE_TYPES: Dict[str, str] = {
 _MUTATING_METHODS = frozenset({"POST", "DELETE", "PUT", "PATCH"})
 _TOKEN_LOG_RE = re.compile(r"([?&]token=)[^&\s\"']+", re.IGNORECASE)
 _VALID_SESSION_MODES = {m.value for m in SessionMode}
-_CHAT_DEFAULT_AGENTS = frozenset({AgentType.CLAUDE.value, AgentType.CODEX.value})
 
 _EXPOSED_GATEWAY_VARS = (
     "ANTHROPIC_BASE_URL",
@@ -179,8 +179,8 @@ def _validate_attachment_ids(raw: Any) -> Optional[List[str]]:
         return None
     if not isinstance(raw, list):
         raise ValidationError("attachment_ids must be a list")
-    if len(raw) > _MAX_ATTACHMENTS_PER_MESSAGE:
-        raise ValidationError(f"At most {_MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message")
+    if len(raw) > MAX_ATTACHMENTS_PER_MESSAGE:
+        raise ValidationError(f"At most {MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message")
     result: List[str] = []
     for item in raw:
         if not isinstance(item, str) or not item.strip():
@@ -707,20 +707,14 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         payload: Dict[str, Any],
         extra_headers: Optional[List[Tuple[str, str]]] = None,
     ) -> None:
-        if self._has_unread_request_body():
-            self.close_connection = True
         body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if self.close_connection:
-            self.send_header("Connection", "close")
-        if extra_headers:
-            for key, value in extra_headers:
-                self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_bytes(
+            body,
+            "application/json; charset=utf-8",
+            "no-store",
+            extra_headers,
+            status=status,
+        )
 
     def _read_json_body(self, max_bytes: int = _MAX_JSON_BODY_BYTES) -> Dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
@@ -753,15 +747,17 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         self,
         content: bytes,
         content_type: str,
-        cache_control: str,
+        cache_control: Optional[str] = "no-cache",
         extra_headers: Optional[List[Tuple[str, str]]] = None,
+        status: int = HTTPStatus.OK,
     ) -> None:
         if self._has_unread_request_body():
             self.close_connection = True
-        self.send_response(HTTPStatus.OK)
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", cache_control)
+        if cache_control is not None:
+            self.send_header("Cache-Control", cache_control)
         if self.close_connection:
             self.send_header("Connection", "close")
         if extra_headers:
@@ -1262,7 +1258,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(raw_mode, str) or raw_mode not in _VALID_SESSION_MODES:
                 raise ValidationError("mode must be 'chat' or 'terminal'")
 
-        if agent_type in _CHAT_DEFAULT_AGENTS:
+        if agent_type in CHAT_AGENT_TYPES:
             if raw_mode == SessionMode.TERMINAL.value:
                 raise ValidationError("Use Chat mode for claude/codex")
             mode = SessionMode.CHAT.value
@@ -1350,10 +1346,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             effort_val = body["reasoning_effort"]
             if not isinstance(effort_val, str):
                 raise ValidationError("reasoning_effort must be a string")
-            clean_effort = effort_val.strip()
-            if clean_effort and not re.match(r"^[a-zA-Z0-9_-]{1,32}$", clean_effort):
-                raise ValidationError("Invalid reasoning_effort")
-            fields["reasoning_effort"] = clean_effort
+            fields["reasoning_effort"] = validate_reasoning_effort(effort_val)
         if "archived" in body and body["archived"] is not None:
             archived_val = body["archived"]
             if not isinstance(archived_val, bool):
@@ -1688,10 +1681,10 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
 
         raw_agent = body.get("agent_type")
         if raw_agent is not None:
-            if not isinstance(raw_agent, str) or raw_agent not in _CHAT_DEFAULT_AGENTS:
+            if not isinstance(raw_agent, str) or raw_agent not in CHAT_AGENT_TYPES:
                 raise ValidationError("agent_type must be 'claude' or 'codex'")
             agent_type = raw_agent
-        elif parent_rec is not None and parent_rec.agent_type in _CHAT_DEFAULT_AGENTS:
+        elif parent_rec is not None and parent_rec.agent_type in CHAT_AGENT_TYPES:
             agent_type = parent_rec.agent_type
         else:
             agent_type = AgentType.CODEX.value
@@ -1710,8 +1703,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 model = parent_rec.model
             if raw_effort is None:
                 clean_effort = parent_rec.reasoning_effort
-        if clean_effort and not re.match(r"^[a-zA-Z0-9_-]{1,32}$", clean_effort):
-            raise ValidationError("Invalid reasoning_effort")
+        clean_effort = validate_reasoning_effort(clean_effort)
         title = body.get("title")
         if title is not None and (not isinstance(title, str) or "\x00" in title):
             raise ValidationError("title must be a string without null bytes")

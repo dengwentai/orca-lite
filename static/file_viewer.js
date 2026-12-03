@@ -201,7 +201,7 @@ export function renderFileExplorer(container, { activeWorktree, explorerState, a
   }
 }
 
-export class CodeViewerPane {
+class CodeViewerPane {
   constructor({ id, worktreeId, path }, callbacks = {}) {
     this.id = id;
     this.worktreeId = worktreeId;
