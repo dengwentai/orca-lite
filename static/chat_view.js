@@ -138,6 +138,7 @@ export class ChatPane {
     this.rewinding = false;
     this.forking = false;
     this.togglingOrcaCtl = false;
+    this.confirmingOrcaCtl = false;
     this.armedRewindId = "";
     this.armedRewindTimer = null;
     this.disposed = false;
@@ -1039,16 +1040,31 @@ export class ChatPane {
   }
 
   async toggleOrcaCtl() {
-    if (this.isBusy() || this.togglingOrcaCtl) {
+    if (this.isBusy() || this.togglingOrcaCtl || this.confirmingOrcaCtl) {
       return;
     }
     const prevVal = this.session.orca_ctl_enabled !== false;
     const nextVal = !prevVal;
     if (this.messages.length > 0) {
-      const confirmed = window.confirm(
-        "Toggling orca-ctl on a started session restarts the CLI process and invalidates the prompt prefix cache. Continue?"
-      );
-      if (!confirmed) {
+      if (!this.callbacks.onConfirmAction) {
+        return;
+      }
+      this.confirmingOrcaCtl = true;
+      let confirmed = false;
+      try {
+        confirmed = await this.callbacks.onConfirmAction({
+          title: nextVal ? "Enable orca-ctl?" : "Disable orca-ctl?",
+          message:
+            "Toggling orca-ctl on a started session restarts the CLI process and invalidates the prompt prefix cache.",
+          detail: "Conversation history is preserved, and the change takes effect on the next turn.",
+          confirmLabel: nextVal ? "Enable & Restart" : "Disable & Restart",
+          cancelLabel: "Cancel",
+          triggerEl: this.orcaCtlBtn,
+        });
+      } finally {
+        this.confirmingOrcaCtl = false;
+      }
+      if (!confirmed || this.disposed || this.isBusy() || this.togglingOrcaCtl) {
         return;
       }
     }

@@ -252,20 +252,6 @@ def _resolve_dispatch_worktree(worktrees: List[Worktree], repo: Repo, wt_ref: st
     raise ValidationError(f"Worktree not found in '{repo.name}': '{wt_ref}'. Available worktrees: {avail}")
 
 
-def _check_dispatch_depth(app: OrcaApp, parent_rec: SessionRecord) -> None:
-    depth = 0
-    cur: Optional[SessionRecord] = parent_rec
-    visited: Set[str] = set()
-    while cur is not None and cur.parent_session_id:
-        if cur.id in visited:
-            raise ValidationError("Dispatch parent cycle detected")
-        visited.add(cur.id)
-        depth += 1
-        if depth >= 2:
-            raise ValidationError("Max dispatch recursion depth (2) reached")
-        cur = app.store.get_session(cur.parent_session_id)
-
-
 def _parse_chat_input(
     payload: Dict[str, Any],
     *,
@@ -1019,6 +1005,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             repo = app.store.upsert_repo(info["name"], info["path"], info["default_branch"])
             live_wts = git_service.list_worktrees(repo.path)
             app.store.sync_worktrees(repo.id, live_wts)
+            app.broadcast_sessions_changed()
             self._send_json(HTTPStatus.CREATED, {"repo": app.hydrate_repo(repo.id)})
             return True
 
@@ -1055,6 +1042,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             wt_dict = wt.to_dict()
             wt_dict["dirty_count"] = 0
             wt_dict["sessions"] = []
+            app.broadcast_sessions_changed()
             self._send_json(HTTPStatus.CREATED, {"worktree": wt_dict})
             return True
         return False
@@ -1622,6 +1610,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         raw_base = body.get("base_branch") if body.get("base_branch") is not None else body.get("base_ref")
         if raw_base is not None and not isinstance(raw_base, str):
             raise ValidationError("base_branch must be a string")
+        if not new_wt_ref and (
+            (isinstance(raw_branch, str) and raw_branch.strip())
+            or (isinstance(raw_base, str) and raw_base.strip())
+        ):
+            raise ValidationError(
+                "branch and base_branch can only be used with new_worktree (use worktree to target an existing branch)"
+            )
 
         raw_parent_sid = body.get("parent_session_id")
         if raw_parent_sid is not None and not isinstance(raw_parent_sid, str):
@@ -1630,9 +1625,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         parent_rec: Optional[SessionRecord] = None
         if parent_sid:
             parent_rec = app.store.get_session(parent_sid)
-            if parent_rec is not None:
-                _check_dispatch_depth(app, parent_rec)
-            else:
+            if parent_rec is None:
                 parent_sid = ""
 
         raw_perm = body.get("permission_mode")

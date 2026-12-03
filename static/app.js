@@ -87,13 +87,17 @@ const state = {
   eventsReconnectTimer: null,
   eventsAttempt: 0,
   eventsFailedOpens: 0,
+  eventsHasOpenedOnce: false,
   fleetRefreshTimer: null,
+  fleetRefreshSeq: 0,
   unreadDoneBySession: new Map(),
   lastReadBySession: new Map(),
   unreadPopoverOpen: false,
   pendingCloseSessionId: null,
   closingSession: false,
   closeSessionReturnFocus: null,
+  pendingConfirmAction: null,
+  confirmActionReturnFocus: null,
   showArchived: false,
   archivingSessionIds: new Set(),
 };
@@ -224,6 +228,12 @@ const dom = {
   closeSessionCancelBtn: document.getElementById("close-session-cancel-btn"),
   closeSessionConfirmBtn: document.getElementById("close-session-confirm-btn"),
   closeSessionDismissBtn: document.getElementById("close-session-dismiss-btn"),
+  confirmActionModal: document.getElementById("confirm-action-modal"),
+  confirmActionTitle: document.getElementById("confirm-action-title"),
+  confirmActionBody: document.getElementById("confirm-action-body"),
+  confirmActionCancelBtn: document.getElementById("confirm-action-cancel-btn"),
+  confirmActionOkBtn: document.getElementById("confirm-action-ok-btn"),
+  confirmActionDismissBtn: document.getElementById("confirm-action-dismiss-btn"),
   toastContainer: document.getElementById("toast-container"),
 };
 
@@ -255,6 +265,9 @@ const chatManager = new ChatManager({
   },
   onOpenSession(sessionId) {
     openDispatchedSession(sessionId);
+  },
+  onConfirmAction(options) {
+    return requestConfirmAction(options);
   },
   async onSessionForked(forkedSession) {
     if (!forkedSession || !forkedSession.id) {
@@ -686,6 +699,18 @@ function closeModal(modalId, { force = false, restoreFocus = false } = {}) {
       }
     }
   }
+  if (modalId === "confirm-action-modal") {
+    const pending = state.pendingConfirmAction;
+    state.pendingConfirmAction = null;
+    const ret = state.confirmActionReturnFocus;
+    state.confirmActionReturnFocus = null;
+    if (pending) {
+      pending.resolve(false);
+    }
+    if (restoreFocus && ret && ret.isConnected && typeof ret.focus === "function") {
+      ret.focus();
+    }
+  }
 }
 
 function closeAllModals({ force = false } = {}) {
@@ -696,6 +721,7 @@ function closeAllModals({ force = false } = {}) {
     "import-cli-modal",
     "env-modal",
     "close-session-modal",
+    "confirm-action-modal",
   ]) {
     closeModal(id, { force, restoreFocus: !force });
   }
@@ -733,6 +759,7 @@ function unlockAuth() {
   state.authLocked = false;
   state.eventsAttempt = 0;
   state.eventsFailedOpens = 0;
+  state.eventsHasOpenedOnce = false;
   dom.authOverlay.classList.add("hidden");
   dom.authError.classList.add("hidden");
   dom.authTokenInput.value = "";
@@ -2202,7 +2229,12 @@ function reconcileSelection() {
 }
 
 async function refreshFleet({ reloadInspector = false } = {}) {
+  const seq = ++state.fleetRefreshSeq;
   const data = await api.listRepos();
+  if (seq !== state.fleetRefreshSeq) {
+    return;
+  }
+  const prevActiveWorktreeId = state.activeWorktreeId;
   const prevStatusById = new Map(getAllSessions().map(({ session }) => [session.id, session.status]));
   state.repos = data.repos || [];
   reconcileSelection();
@@ -2212,7 +2244,8 @@ async function refreshFleet({ reloadInspector = false } = {}) {
   }
   renderAll();
   chatManager.syncAllDispatchCardStatuses();
-  if (reloadInspector) {
+  const activeWorktreeChanged = prevActiveWorktreeId !== state.activeWorktreeId;
+  if (reloadInspector || activeWorktreeChanged) {
     await refreshInspectorData();
     if (state.inspector.tab === "files") {
       await loadFileExplorerDir("", { force: true });
@@ -2673,6 +2706,54 @@ async function closeSession(sessionId) {
   }
 }
 
+function requestConfirmAction({
+  title = "Confirm",
+  message = "",
+  detail = "",
+  confirmLabel = "Continue",
+  cancelLabel = "Cancel",
+  triggerEl = null,
+} = {}) {
+  if (state.pendingConfirmAction) {
+    const prev = state.pendingConfirmAction;
+    state.pendingConfirmAction = null;
+    prev.resolve(false);
+  }
+  state.confirmActionReturnFocus =
+    triggerEl && triggerEl.isConnected
+      ? triggerEl
+      : document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  dom.confirmActionTitle.textContent = title;
+  const detailHtml = detail ? `<p class="confirm-session-note">${escapeHtml(detail)}</p>` : "";
+  dom.confirmActionBody.innerHTML = `<p>${escapeHtml(message)}</p>${detailHtml}`;
+  dom.confirmActionCancelBtn.textContent = cancelLabel;
+  dom.confirmActionOkBtn.textContent = confirmLabel;
+  return new Promise((resolve) => {
+    state.pendingConfirmAction = { resolve };
+    openModal("confirm-action-modal");
+    dom.confirmActionCancelBtn.focus();
+  });
+}
+
+function resolveConfirmAction(confirmed) {
+  const pending = state.pendingConfirmAction;
+  state.pendingConfirmAction = null;
+  const ret = state.confirmActionReturnFocus;
+  state.confirmActionReturnFocus = null;
+  const el = dom.confirmActionModal;
+  if (el) {
+    el.classList.add("hidden");
+  }
+  if (pending) {
+    pending.resolve(Boolean(confirmed));
+  }
+  if (ret && ret.isConnected && typeof ret.focus === "function") {
+    ret.focus();
+  }
+}
+
 function connectEventsSocket() {
   if (state.authLocked) {
     return;
@@ -2694,9 +2775,14 @@ function connectEventsSocket() {
       ws.close();
       return;
     }
+    const wasReconnect = state.eventsHasOpenedOnce;
     didOpen = true;
+    state.eventsHasOpenedOnce = true;
     state.eventsAttempt = 0;
     state.eventsFailedOpens = 0;
+    if (wasReconnect) {
+      scheduleFleetRefresh();
+    }
   };
 
   ws.onmessage = (event) => {
@@ -3212,6 +3298,10 @@ function bindModalEvents() {
     confirmCloseSession();
   });
 
+  dom.confirmActionOkBtn.addEventListener("click", () => {
+    resolveConfirmAction(true);
+  });
+
   document.addEventListener("click", (event) => {
     const closeBtn = event.target.closest("[data-close-modal]");
     if (closeBtn) {
@@ -3582,6 +3672,30 @@ function bindKeyboardEvents() {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (!dom.confirmActionModal.classList.contains("hidden") && event.key === "Tab") {
+      const focusables = [
+        dom.confirmActionDismissBtn,
+        dom.confirmActionCancelBtn,
+        dom.confirmActionOkBtn,
+      ].filter((el) => el && !el.disabled);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement;
+      if (event.shiftKey) {
+        if (current === first || !focusables.includes(current)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (current === last || !focusables.includes(current)) {
+        event.preventDefault();
+        first.focus();
+      }
+      return;
+    }
     if (!dom.closeSessionModal.classList.contains("hidden") && event.key === "Tab") {
       const focusables = [
         dom.closeSessionDismissBtn,

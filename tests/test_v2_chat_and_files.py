@@ -5987,8 +5987,11 @@ for raw in sys.stdin:
 
         child1_id = ""
         child2_id = ""
+        child3_id = ""
         wt_created_id = ""
         wt_extra_id = ""
+        events_ws = RawWSClient(self.host, self.port, f"/ws/events?token={self.auth_token}")
+        self.assertEqual(events_ws.status_code, 101)
         try:
             disp1 = run_ctl(
                 [
@@ -6047,19 +6050,29 @@ for raw in sys.stdin:
             child2_id = json.loads(disp2.stdout)["session"]["id"]
 
             disp3 = run_ctl(
-                ["dispatch", "--repo", "service-api", "--prompt", "Depth 3 blocked"],
+                ["dispatch", "--repo", "service-api", "--prompt", "Depth 3 decentralized task"],
                 session_id=child2_id,
             )
-            self.assertNotEqual(disp3.returncode, 0)
-            d3_err = json.loads(disp3.stderr)
-            self.assertEqual(d3_err["status_code"], 400)
-            self.assertIn("Max dispatch recursion depth (2) reached", d3_err["error"])
+            self.assertEqual(disp3.returncode, 0, disp3.stderr)
+            d3_out = json.loads(disp3.stdout)
+            child3_id = d3_out["session"]["id"]
+            self.assertEqual(d3_out["session"]["parent_session_id"], child2_id)
+
+            disp_bad_branch = run_ctl(
+                ["dispatch", "--repo", "service-api", "--branch", "orphan-branch", "--prompt", "Should fail"],
+                session_id=parent_sid,
+            )
+            self.assertNotEqual(disp_bad_branch.returncode, 0)
+            bad_branch_err = json.loads(disp_bad_branch.stderr)
+            self.assertEqual(bad_branch_err["status_code"], 400)
+            self.assertIn("new_worktree", bad_branch_err["error"])
 
             sess_proc = run_ctl(["sessions", "--repo", "service-api"])
             self.assertEqual(sess_proc.returncode, 0, sess_proc.stderr)
             listed_ids = [s["id"] for s in json.loads(sess_proc.stdout)["sessions"]]
             self.assertIn(child1_id, listed_ids)
             self.assertIn(child2_id, listed_ids)
+            self.assertIn(child3_id, listed_ids)
             self.assertNotIn(parent_sid, listed_ids)
 
             send_proc = run_ctl(["send", child1_id, "--prompt", "Follow-up via ctl"])
@@ -6083,11 +6096,27 @@ for raw in sys.stdin:
                 any("Follow-up via ctl" in m["content"] for m in stat_data["recent_messages"])
             )
 
+            while True:
+                try:
+                    ev = events_ws.recv_json(timeout=0.05)
+                except Exception:
+                    break
+                if ev is None:
+                    break
             wt_create_proc = run_ctl(
                 ["worktree", "create", "--repo", "service-api", "--name", "extra-wt", "--branch", "feat/extra-wt"]
             )
             self.assertEqual(wt_create_proc.returncode, 0, wt_create_proc.stderr)
             wt_extra_id = json.loads(wt_create_proc.stdout)["worktree"]["id"]
+            wt_evs = self.drain_until(
+                events_ws,
+                lambda msg, _: msg.get("type") == "sessions_changed",
+                timeout=2.0,
+            )
+            self.assertTrue(
+                any(ev.get("type") == "sessions_changed" for ev in wt_evs),
+                "POST /api/repos/<id>/worktrees must broadcast sessions_changed",
+            )
 
             wt_del_proc = run_ctl(["worktree", "delete", wt_extra_id, "--force"])
             self.assertEqual(wt_del_proc.returncode, 0, wt_del_proc.stderr)
@@ -6099,6 +6128,9 @@ for raw in sys.stdin:
             wt_created_id = ""
             child1_id = ""
         finally:
+            events_ws.close()
+            if child3_id:
+                self.request("DELETE", f"/api/sessions/{child3_id}")
             if child2_id:
                 self.request("DELETE", f"/api/sessions/{child2_id}")
             if child1_id:
