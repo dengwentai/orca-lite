@@ -19,6 +19,7 @@ from ..models import (
     SessionStatus,
     ValidationError,
     Worktree,
+    normalize_permission_mode,
     redact_env_overrides,
     resolve_binary,
     utc_now_iso,
@@ -34,7 +35,6 @@ from .common import (
     _BaseChatAdapter,
     _CHAT_AGENT_TYPES,
     _VALID_EFFORT_RE,
-    _VALID_PERMISSION_MODES,
     SessionUpdatedCallback,
     StatusCallback,
     _new_id,
@@ -863,8 +863,7 @@ class ChatManager:
             raise ValidationError(f"Worktree directory does not exist: {cwd}")
         if agent_type not in _CHAT_AGENT_TYPES:
             raise ValidationError(f"Chat mode only supports claude or codex, got: {agent_type}")
-        if permission_mode not in _VALID_PERMISSION_MODES:
-            raise ValidationError(f"Invalid permission_mode: {permission_mode}")
+        permission_mode = normalize_permission_mode(permission_mode)
         clean_effort = reasoning_effort.strip()
         if clean_effort and not _VALID_EFFORT_RE.match(clean_effort):
             raise ValidationError("Invalid reasoning_effort")
@@ -961,9 +960,7 @@ class ChatManager:
         session = self.get_or_load(session_id)
         updates: Dict[str, Any] = {}
         if permission_mode is not None:
-            if permission_mode not in _VALID_PERMISSION_MODES:
-                raise ValidationError(f"Invalid permission_mode: {permission_mode}")
-            updates["permission_mode"] = permission_mode
+            updates["permission_mode"] = normalize_permission_mode(permission_mode)
         if model is not None:
             updates["model"] = model.strip()
         msg = session.send_user_message(

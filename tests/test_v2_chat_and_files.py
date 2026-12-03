@@ -577,14 +577,14 @@ class TestV2ClaudeChat(V2BackendTestBase):
         status, _, created = self.request(
             "POST",
             "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "claude", "permission_mode": "default"},
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "permission_mode": "read_only"},
         )
         self.assertEqual(status, 201)
         sess = created["session"]
         sid = sess["id"]
         self.assertEqual(sess["mode"], "chat")
         self.assertEqual(sess["title_source"], "default")
-        self.assertEqual(sess["permission_mode"], "default")
+        self.assertEqual(sess["permission_mode"], "read_only")
 
         other_port = self.port + 1 if self.port < 65000 else self.port - 1
         ws_bad = RawWSClient(
@@ -748,7 +748,7 @@ class TestV2CodexAppServerAndFallback(V2BackendTestBase):
         status, _, created = self.request(
             "POST",
             "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "codex", "permission_mode": "default"},
+            body={"worktree_id": self.wt_id, "agent_type": "codex", "permission_mode": "read_only"},
         )
         self.assertEqual(status, 201)
         sid = created["session"]["id"]
@@ -1316,7 +1316,7 @@ for raw in sys.stdin:
             body={
                 "worktree_id": self.wt_id,
                 "agent_type": "codex",
-                "permission_mode": PermissionMode.PLAN.value,
+                "permission_mode": PermissionMode.READ_ONLY.value,
                 "provider_session_id": "thr_resumed_42",
             },
         )
@@ -1434,7 +1434,7 @@ sys.exit(1)
             body={
                 "worktree_id": self.wt_id,
                 "agent_type": "codex",
-                "permission_mode": PermissionMode.PLAN.value,
+                "permission_mode": PermissionMode.READ_ONLY.value,
             },
         )
         self.assertEqual(status, 201)
@@ -3714,7 +3714,7 @@ for raw in sys.stdin:
         st, _, created = self.request(
             "POST",
             "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "claude", "permission_mode": "plan"},
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "permission_mode": "read_only"},
         )
         self.assertEqual(st, 201)
         sid = created["session"]["id"]
@@ -3812,7 +3812,7 @@ for raw in sys.stdin:
             self.assertEqual(ctx_evs[0]["context_usage"]["percent"], 3.0)
 
             _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
-            self.assertEqual(state["session"]["permission_mode"], "default")
+            self.assertEqual(state["session"]["permission_mode"], "full")
             self.assertEqual(state["context_usage"]["used_tokens"], 6000)
             self.assertEqual(len(state["todos"]), 2)
             self.assertEqual(state["todos"][0]["status"], "in_progress")
@@ -3865,7 +3865,7 @@ for raw in sys.stdin:
             mode_req = next(
                 r for r in replies if r.get("type") == "control_request" and r["request"]["subtype"] == "set_permission_mode"
             )
-            self.assertEqual(mode_req["request"]["mode"], "default")
+            self.assertEqual(mode_req["request"]["mode"], "bypassPermissions")
 
             st, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Second turn"})
             self.assertEqual(st, 202)
@@ -4408,7 +4408,7 @@ for raw in sys.stdin:
             st_patch, _, _ = self.request(
                 "PATCH",
                 f"/api/sessions/{sid}",
-                body={"permission_mode": "default"},
+                body={"permission_mode": "read_only"},
             )
             self.assertEqual(st_patch, 200)
 
@@ -5929,7 +5929,7 @@ for raw in sys.stdin:
             body={
                 "worktree_id": self.wt_id,
                 "agent_type": "codex",
-                "permission_mode": "acceptEdits",
+                "permission_mode": "read_only",
                 "title": "Coordinator",
             },
         )
@@ -6016,7 +6016,7 @@ for raw in sys.stdin:
             self.assertEqual(wt_created["name"], "fix-bug")
             self.assertEqual(wt_created["branch"], "fix-bug")
             self.assertTrue(Path(wt_created["path"]).is_dir())
-            self.assertEqual(child1["permission_mode"], "acceptEdits")
+            self.assertEqual(child1["permission_mode"], "full")
             self.assertEqual(child1["parent_session_id"], parent_sid)
             self.assertTrue(child1["orca_ctl_enabled"])
 
@@ -6376,6 +6376,168 @@ for raw in sys.stdin:
         finally:
             self.request("DELETE", f"/api/sessions/{sid_on}")
             self.request("DELETE", f"/api/sessions/{sid_off}")
+
+    def test_two_tier_permission_migration_validation_and_dispatch_defaults(self) -> None:
+        legacy_db = self.tmp_dir / "legacy_perms.db"
+        conn = sqlite3.connect(str(legacy_db))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE repos (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL UNIQUE,
+                    default_branch TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE worktrees (
+                    id TEXT PRIMARY KEY,
+                    repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL UNIQUE,
+                    branch TEXT NOT NULL,
+                    is_main INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    agent_type TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    tmux_session TEXT,
+                    env_overrides_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'chat',
+                    permission_mode TEXT
+                );
+                INSERT INTO repos VALUES ('r1', 'demo', '/tmp/demo', 'main', '2026-01-01T00:00:00Z');
+                INSERT INTO worktrees VALUES ('w1', 'r1', 'main', '/tmp/demo', 'main', 1, '2026-01-01T00:00:00Z');
+                INSERT INTO sessions VALUES ('s_plan', 'w1', 'Plan', 'claude', 'claude', '/tmp/demo', NULL, '{}', '2026-01-01T00:00:00Z', 'chat', 'plan');
+                INSERT INTO sessions VALUES ('s_def', 'w1', 'Def', 'claude', 'claude', '/tmp/demo', NULL, '{}', '2026-01-01T00:00:00Z', 'chat', 'default');
+                INSERT INTO sessions VALUES ('s_acc', 'w1', 'Acc', 'codex', 'codex', '/tmp/demo', NULL, '{}', '2026-01-01T00:00:00Z', 'chat', 'acceptEdits');
+                INSERT INTO sessions VALUES ('s_ro', 'w1', 'RO', 'codex', 'codex', '/tmp/demo', NULL, '{}', '2026-01-01T00:00:00Z', 'chat', 'read_only');
+                INSERT INTO sessions VALUES ('s_null', 'w1', 'Null', 'codex', 'codex', '/tmp/demo', NULL, '{}', '2026-01-01T00:00:00Z', 'chat', NULL);
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        expected_modes = {
+            "s_plan": "read_only",
+            "s_def": "full",
+            "s_acc": "full",
+            "s_ro": "read_only",
+            "s_null": "full",
+        }
+        for _ in range(2):
+            migrated_store = Store(str(legacy_db))
+            try:
+                for sid_key, expected in expected_modes.items():
+                    rec = migrated_store.get_session(sid_key)
+                    self.assertIsNotNone(rec)
+                    assert rec is not None
+                    self.assertEqual(rec.permission_mode, expected)
+            finally:
+                migrated_store.close()
+
+        _write_executable(
+            self.fake_bin / "claude",
+            """#!/usr/bin/python3
+import json, sys
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.302 (Claude Code)", flush=True)
+    sys.exit(0)
+if sys.argv[1:] == ["--help"]:
+    print("--input-format stream-json --output-format stream-json --permission-prompt-tool", flush=True)
+    sys.exit(0)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    obj = json.loads(line)
+    if obj.get("type") == "user":
+        sys.stdout.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}}) + "\\n")
+        sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "cl_perm_1"}) + "\\n")
+        sys.stdout.flush()
+""",
+        )
+
+        for bad_mode in ("default", "acceptEdits", "bypassPermissions", 123):
+            st_bad, _, _ = self.request(
+                "POST",
+                "/api/sessions",
+                body={"worktree_id": self.wt_id, "agent_type": "claude", "permission_mode": bad_mode},
+            )
+            self.assertEqual(st_bad, 400, f"Expected 400 for invalid permission_mode={bad_mode!r}")
+
+        st_alias, _, alias_body = self.request(
+            "POST",
+            "/api/sessions",
+            body={"worktree_id": self.wt_id, "agent_type": "claude", "permission_mode": "plan"},
+        )
+        self.assertEqual(st_alias, 201)
+        alias_sid = alias_body["session"]["id"]
+        self.assertEqual(alias_body["session"]["permission_mode"], "read_only")
+
+        child_default_id = ""
+        child_ro_id = ""
+        try:
+            st_bad_patch, _, _ = self.request(
+                "PATCH",
+                f"/api/sessions/{alias_sid}",
+                body={"permission_mode": "acceptEdits"},
+            )
+            self.assertEqual(st_bad_patch, 400)
+
+            st_d1, _, d1 = self.request(
+                "POST",
+                "/api/dispatch",
+                body={
+                    "repo": self.repo_id,
+                    "agent_type": "claude",
+                    "parent_session_id": alias_sid,
+                    "prompt": "Default full child from read_only parent",
+                },
+            )
+            self.assertEqual(st_d1, 201)
+            child_default_id = d1["session"]["id"]
+            self.assertEqual(d1["session"]["permission_mode"], "full")
+
+            st_d2, _, d2 = self.request(
+                "POST",
+                "/api/dispatch",
+                body={
+                    "repo": self.repo_id,
+                    "agent_type": "claude",
+                    "parent_session_id": alias_sid,
+                    "permission_mode": "read_only",
+                    "prompt": "Explicit read_only child",
+                },
+            )
+            self.assertEqual(st_d2, 201)
+            child_ro_id = d2["session"]["id"]
+            self.assertEqual(d2["session"]["permission_mode"], "read_only")
+
+            st_d_bad, _, _ = self.request(
+                "POST",
+                "/api/dispatch",
+                body={
+                    "repo": self.repo_id,
+                    "agent_type": "claude",
+                    "permission_mode": "default",
+                    "prompt": "Invalid mode dispatch",
+                },
+            )
+            self.assertEqual(st_d_bad, 400)
+        finally:
+            if child_ro_id:
+                self.request("DELETE", f"/api/sessions/{child_ro_id}")
+            if child_default_id:
+                self.request("DELETE", f"/api/sessions/{child_default_id}")
+            self.request("DELETE", f"/api/sessions/{alias_sid}")
 
 
 if __name__ == "__main__":

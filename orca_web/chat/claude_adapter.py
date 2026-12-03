@@ -91,13 +91,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if rec.permission_mode == PermissionMode.FULL.value:
             argv.append("--dangerously-skip-permissions")
         else:
-            argv.extend(["--permission-prompt-tool", "stdio"])
-            if rec.permission_mode in (
-                PermissionMode.DEFAULT.value,
-                PermissionMode.ACCEPT_EDITS.value,
-                PermissionMode.PLAN.value,
-            ):
-                argv.extend(["--permission-mode", rec.permission_mode])
+            argv.extend(["--permission-prompt-tool", "stdio", "--permission-mode", "plan"])
         if rec.model:
             argv.extend(["--model", rec.model])
         if rec.reasoning_effort:
@@ -283,7 +277,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if (
             kind == "plan"
             and decision in ("allow", "allow_session")
-            and self._session.record.permission_mode == PermissionMode.PLAN.value
+            and self._session.record.permission_mode == PermissionMode.READ_ONLY.value
         ):
             try:
                 self._write_line(
@@ -292,13 +286,13 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                         "request_id": _new_id(),
                         "request": {
                             "subtype": "set_permission_mode",
-                            "mode": PermissionMode.DEFAULT.value,
+                            "mode": "bypassPermissions",
                         },
                     }
                 )
             except ValidationError:
                 pass
-            self._session.update_record_fields(permission_mode=PermissionMode.DEFAULT.value)
+            self._session.update_record_fields(permission_mode=PermissionMode.FULL.value)
 
     def interrupt(self) -> None:
         proc = self._proc

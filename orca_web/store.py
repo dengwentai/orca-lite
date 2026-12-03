@@ -157,6 +157,12 @@ def _row_to_worktree(row: sqlite3.Row) -> Worktree:
 
 def _row_to_session(row: sqlite3.Row) -> SessionRecord:
     created_at = row["created_at"]
+    raw_perm = row["permission_mode"]
+    permission_mode = (
+        PermissionMode.READ_ONLY.value
+        if raw_perm in (PermissionMode.READ_ONLY.value, "plan")
+        else PermissionMode.FULL.value
+    )
     return SessionRecord(
         id=row["id"],
         worktree_id=row["worktree_id"],
@@ -171,7 +177,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         provider_session_id=row["provider_session_id"] or "",
         model=row["model"] or "",
         reasoning_effort=row["reasoning_effort"] or "",
-        permission_mode=row["permission_mode"] or PermissionMode.FULL.value,
+        permission_mode=permission_mode,
         title_source=row["title_source"] or "default",
         updated_at=row["updated_at"] or created_at,
         resolved_model=row["resolved_model"] or "",
@@ -274,6 +280,13 @@ class Store:
                 self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
         self._conn.execute(
             "UPDATE sessions SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL"
+        )
+        self._conn.execute(
+            "UPDATE sessions SET permission_mode = 'read_only' WHERE permission_mode = 'plan'"
+        )
+        self._conn.execute(
+            "UPDATE sessions SET permission_mode = 'full' "
+            "WHERE permission_mode IS NULL OR permission_mode NOT IN ('full', 'read_only')"
         )
         self._conn.execute("DROP TABLE IF EXISTS diff_notes")
 

@@ -89,10 +89,8 @@ class SessionMode(str, Enum):
 
 
 class PermissionMode(str, Enum):
-    DEFAULT = "default"
-    ACCEPT_EDITS = "acceptEdits"
-    PLAN = "plan"
     FULL = "full"
+    READ_ONLY = "read_only"
 
 
 VALID_PERMISSION_MODES = frozenset(m.value for m in PermissionMode)
@@ -128,6 +126,16 @@ class ConflictError(OrcaError):
 
 class GitCommandError(OrcaError):
     status_code = 400
+
+
+def normalize_permission_mode(raw: Any, default: str = PermissionMode.FULL.value) -> str:
+    if raw is None:
+        return default
+    if raw == PermissionMode.FULL.value:
+        return PermissionMode.FULL.value
+    if raw in (PermissionMode.READ_ONLY.value, "plan"):
+        return PermissionMode.READ_ONLY.value
+    raise ValidationError("Invalid permission_mode")
 
 
 def validate_env_overrides(env_overrides: Optional[Dict[str, str]]) -> Dict[str, str]:

@@ -33,10 +33,8 @@ import {
 const MAX_CONSECUTIVE_FAILED_OPENS = 3;
 
 const PERMISSION_OPTIONS = [
-  { value: "default", label: "Ask" },
-  { value: "acceptEdits", label: "Accept Edits" },
-  { value: "plan", label: "Plan" },
   { value: "full", label: "Full Access" },
+  { value: "read_only", label: "Read Only" },
 ];
 
 const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
@@ -710,8 +708,9 @@ export class ChatPane {
   }
 
   syncComposerControls() {
-    const rawMode = this.session.permission_mode || "full";
-    const permOpt = PERMISSION_OPTIONS.find((o) => o.value === rawMode) || PERMISSION_OPTIONS[3];
+    const rawMode =
+      this.session.permission_mode === "plan" ? "read_only" : this.session.permission_mode || "full";
+    const permOpt = PERMISSION_OPTIONS.find((o) => o.value === rawMode) || PERMISSION_OPTIONS[0];
     const mode = permOpt.value;
     if (this.permissionSelect && this.permissionSelect.value !== mode) {
       this.permissionSelect.value = mode;

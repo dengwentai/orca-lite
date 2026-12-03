@@ -27,7 +27,6 @@ from .chat import (
     probe_cli_capabilities,
 )
 from .models import (
-    VALID_PERMISSION_MODES as _VALID_PERMISSION_MODES,
     AgentType,
     Attachment,
     ConflictError,
@@ -41,6 +40,7 @@ from .models import (
     ValidationError,
     Worktree,
     new_id,
+    normalize_permission_mode,
     resolve_binary,
     utc_now_iso,
 )
@@ -857,12 +857,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                         if parsed_in is None:
                             continue
                         text, attachment_ids = parsed_in
-                        perm = msg.get("permission_mode")
+                        raw_perm = msg.get("permission_mode")
+                        perm = normalize_permission_mode(raw_perm) if raw_perm is not None else None
                         model = msg.get("model")
                         app.chat_manager.send_message(
                             session_id,
                             text,
-                            permission_mode=perm if isinstance(perm, str) else None,
+                            permission_mode=perm,
                             model=model if isinstance(model, str) else None,
                             attachment_ids=attachment_ids,
                         )
@@ -1221,13 +1222,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         else:
             raise ValidationError(f"Unsupported agent_type: {agent_type}")
 
-        permission_mode = (
-            PermissionMode.FULL.value
-            if body.get("permission_mode") is None
-            else body.get("permission_mode")
-        )
-        if not isinstance(permission_mode, str) or permission_mode not in _VALID_PERMISSION_MODES:
-            raise ValidationError("Invalid permission_mode")
+        permission_mode = normalize_permission_mode(body.get("permission_mode"))
         model = "" if body.get("model") is None else body.get("model")
         if not isinstance(model, str) or "\x00" in model:
             raise ValidationError("model must be a string without null bytes")
@@ -1303,10 +1298,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             fields["title"] = new_title.strip()
             fields["title_source"] = "user"
         if "permission_mode" in body and body["permission_mode"] is not None:
-            perm = body["permission_mode"]
-            if not isinstance(perm, str) or perm not in _VALID_PERMISSION_MODES:
-                raise ValidationError("Invalid permission_mode")
-            fields["permission_mode"] = perm
+            fields["permission_mode"] = normalize_permission_mode(body["permission_mode"])
         if "model" in body and body["model"] is not None:
             model_val = body["model"]
             if not isinstance(model_val, str) or "\x00" in model_val:
@@ -1477,9 +1469,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 parsed_in = _parse_chat_input(body, require_non_empty=True)
                 assert parsed_in is not None
                 text, attachment_ids = parsed_in
-                perm = body.get("permission_mode")
-                if perm is not None and not isinstance(perm, str):
-                    raise ValidationError("permission_mode must be a string")
+                raw_perm = body.get("permission_mode")
+                perm = normalize_permission_mode(raw_perm) if raw_perm is not None else None
                 model_val = body.get("model")
                 if model_val is not None and not isinstance(model_val, str):
                     raise ValidationError("model must be a string")
@@ -1628,15 +1619,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             if parent_rec is None:
                 parent_sid = ""
 
-        raw_perm = body.get("permission_mode")
-        if raw_perm is not None:
-            if not isinstance(raw_perm, str) or raw_perm not in _VALID_PERMISSION_MODES:
-                raise ValidationError("Invalid permission_mode")
-            permission_mode = raw_perm
-        elif parent_rec is not None:
-            permission_mode = parent_rec.permission_mode
-        else:
-            permission_mode = PermissionMode.FULL.value
+        permission_mode = normalize_permission_mode(body.get("permission_mode"))
 
         raw_agent = body.get("agent_type")
         if raw_agent is not None:

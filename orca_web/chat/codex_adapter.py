@@ -66,11 +66,9 @@ _DECISION_MAP = {
 
 
 def _codex_permission_policy(mode: str) -> Tuple[str, str]:
-    if mode == PermissionMode.FULL.value:
-        return "never", "danger-full-access"
-    if mode == PermissionMode.PLAN.value:
+    if mode == PermissionMode.READ_ONLY.value:
         return "on-request", "read-only"
-    return "on-request", "workspace-write"
+    return "never", "danger-full-access"
 
 
 class CodexAppServerAdapter(_BaseChatAdapter):
@@ -1375,10 +1373,10 @@ class CodexExecAdapter(_BaseChatAdapter):
             raise ValidationError("Executable not found on PATH: codex")
         rec = self._session.record
         perm_flags: List[str] = []
-        if rec.permission_mode == PermissionMode.FULL.value:
-            perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
-        elif rec.permission_mode == PermissionMode.PLAN.value:
+        if rec.permission_mode == PermissionMode.READ_ONLY.value:
             perm_flags.extend(["--sandbox", "read-only"])
+        else:
+            perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
         if rec.reasoning_effort:
             perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
         if rec.orca_ctl_enabled and self._env_overrides.get("ORCA_WEB_URL"):

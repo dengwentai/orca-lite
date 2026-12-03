@@ -321,9 +321,9 @@ def _register_dispatch_command(subparsers: Any) -> None:
     p.add_argument("--effort", default=None, help="Reasoning effort override")
     p.add_argument(
         "--permission",
-        choices=("default", "acceptEdits", "plan", "full"),
+        choices=("full", "read_only"),
         default=None,
-        help="Permission mode (default: inherit or full)",
+        help="Permission mode (default: full)",
     )
     p.add_argument("--title", default=None, help="Explicit session title")
     p.add_argument("--prompt", default=None, help="Initial prompt text")
