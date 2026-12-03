@@ -103,6 +103,8 @@ const state = {
   confirmActionReturnFocus: null,
   showArchived: false,
   archivingSessionIds: new Set(),
+  removingWorktreeIds: new Set(),
+  removingRepoIds: new Set(),
   collapsedRepoIds: new Set(),
   collapsedWorktreeIds: new Set(),
 };
@@ -824,8 +826,14 @@ function closeModal(modalId, { force = false, restoreFocus = false } = {}) {
     if (pending) {
       pending.resolve(false);
     }
-    if (restoreFocus && ret && ret.isConnected && typeof ret.focus === "function") {
-      ret.focus();
+    if (restoreFocus && ret) {
+      let target = ret.el && ret.el.isConnected ? ret.el : null;
+      if (!target && ret.testId) {
+        target = document.querySelector(`[data-testid="${CSS.escape(ret.testId)}"]`);
+      }
+      if (target && typeof target.focus === "function") {
+        target.focus();
+      }
     }
   }
 }
@@ -2909,9 +2917,11 @@ async function closeSession(sessionId) {
 function requestConfirmAction({
   title = "Confirm",
   message = "",
+  alert = "",
   detail = "",
   confirmLabel = "Continue",
   cancelLabel = "Cancel",
+  danger = false,
   triggerEl = null,
 } = {}) {
   if (state.pendingConfirmAction) {
@@ -2919,17 +2929,29 @@ function requestConfirmAction({
     state.pendingConfirmAction = null;
     prev.resolve(false);
   }
-  state.confirmActionReturnFocus =
-    triggerEl && triggerEl.isConnected
+  if (state.authLocked) {
+    return Promise.resolve(false);
+  }
+  const sourceEl =
+    triggerEl instanceof HTMLElement
       ? triggerEl
       : document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
+  state.confirmActionReturnFocus = sourceEl
+    ? {
+        el: sourceEl,
+        testId: sourceEl.dataset && sourceEl.dataset.testid ? sourceEl.dataset.testid : "",
+      }
+    : null;
   dom.confirmActionTitle.textContent = title;
+  const alertHtml = alert ? `<div class="confirm-session-alert">${escapeHtml(alert)}</div>` : "";
   const detailHtml = detail ? `<p class="confirm-session-note">${escapeHtml(detail)}</p>` : "";
-  dom.confirmActionBody.innerHTML = `<p>${escapeHtml(message)}</p>${detailHtml}`;
+  dom.confirmActionBody.innerHTML = `<p>${escapeHtml(message)}</p>${alertHtml}${detailHtml}`;
   dom.confirmActionCancelBtn.textContent = cancelLabel;
   dom.confirmActionOkBtn.textContent = confirmLabel;
+  dom.confirmActionOkBtn.classList.toggle("btn-danger", Boolean(danger));
+  dom.confirmActionOkBtn.classList.toggle("btn-primary", !danger);
   return new Promise((resolve) => {
     state.pendingConfirmAction = { resolve };
     openModal("confirm-action-modal");
@@ -2949,8 +2971,143 @@ function resolveConfirmAction(confirmed) {
   if (pending) {
     pending.resolve(Boolean(confirmed));
   }
-  if (ret && ret.isConnected && typeof ret.focus === "function") {
-    ret.focus();
+  if (ret) {
+    let target = ret.el && ret.el.isConnected ? ret.el : null;
+    if (!target && ret.testId) {
+      target = document.querySelector(`[data-testid="${CSS.escape(ret.testId)}"]`);
+    }
+    if (target && typeof target.focus === "function") {
+      target.focus();
+    }
+  }
+}
+
+async function handleRemoveRepoAction(repoId, fallbackName, triggerEl) {
+  if (!repoId || state.removingRepoIds.has(repoId)) {
+    return;
+  }
+  const repo = state.repos.find((r) => r.id === repoId);
+  const repoName = (repo && repo.name) || fallbackName || "repository";
+  const repoWorktrees = (repo && repo.worktrees) || [];
+  const allSessions = repoWorktrees.flatMap((wt) => wt.sessions || []);
+  const totalSessions = allSessions.length;
+  const activeCount = allSessions.filter((s) => s.status === "running" || s.status === "needs_input").length;
+  const sessionWord = totalSessions === 1 ? "session" : "sessions";
+  const wtWord = repoWorktrees.length === 1 ? "worktree" : "worktrees";
+
+  state.removingRepoIds.add(repoId);
+  try {
+    const confirmed = await requestConfirmAction({
+      title: `Unregister "${repoName}"?`,
+      message:
+        totalSessions > 0
+          ? `Unregistering this repository will stop and permanently delete ${totalSessions} Orca Web ${sessionWord} (including chat history and attachments) across ${repoWorktrees.length} ${wtWord}.`
+          : `Unregister "${repoName}" from Orca Web?`,
+      alert:
+        activeCount > 0
+          ? `${activeCount} active ${activeCount === 1 ? "session" : "sessions"} will be stopped immediately.`
+          : "",
+      detail: "Your local Git repository and worktree files on disk are not deleted.",
+      confirmLabel: "Unregister repository",
+      cancelLabel: "Cancel",
+      danger: true,
+      triggerEl,
+    });
+    if (!confirmed) {
+      return;
+    }
+    await api.removeRepo(repoId);
+    await refreshFleet({ reloadInspector: true });
+    showToast(`Unregistered ${repoName}`, "info");
+  } catch (err) {
+    if (err && err.status === 404) {
+      await refreshFleet({ reloadInspector: true }).catch(() => {});
+      return;
+    }
+    showToast(err.message || "Failed to unregister repository", "error");
+  } finally {
+    state.removingRepoIds.delete(repoId);
+  }
+}
+
+async function handleDeleteWorktreeAction(wtId, fallbackBranch, triggerEl) {
+  if (!wtId || state.removingWorktreeIds.has(wtId)) {
+    return;
+  }
+  const entry = getAllWorktrees().find((e) => e.worktree.id === wtId);
+  const wt = entry ? entry.worktree : null;
+  const branch = (wt && wt.branch) || fallbackBranch || "worktree";
+  const wtSessions = (wt && wt.sessions) || [];
+  const totalSessions = wtSessions.length;
+  const activeCount = wtSessions.filter((s) => s.status === "running" || s.status === "needs_input").length;
+  const dirtyCount = wt ? Number(wt.dirty_count || 0) : 0;
+  const sessionWord = totalSessions === 1 ? "session" : "sessions";
+  const alertParts = [];
+  if (dirtyCount > 0) {
+    alertParts.push(
+      `${dirtyCount} uncommitted ${dirtyCount === 1 ? "file" : "files"} in this worktree will be permanently discarded.`
+    );
+  }
+  if (activeCount > 0) {
+    alertParts.push(
+      `${activeCount} active ${activeCount === 1 ? "session" : "sessions"} will be stopped immediately.`
+    );
+  }
+
+  state.removingWorktreeIds.add(wtId);
+  try {
+    const confirmed = await requestConfirmAction({
+      title: `Remove worktree "${branch}"?`,
+      message:
+        totalSessions > 0
+          ? `Removing this worktree will delete its directory on disk and permanently terminate and delete ${totalSessions} attached ${sessionWord} (including chat history and attachments) from Orca Web.`
+          : "Removing this worktree will delete its directory on disk from Orca Web.",
+      alert: alertParts.join(" "),
+      detail: `The Git branch "${branch}" and native CLI transcripts on disk are not deleted.`,
+      confirmLabel: dirtyCount > 0 ? "Force remove" : "Remove worktree",
+      cancelLabel: "Cancel",
+      danger: true,
+      triggerEl,
+    });
+    if (!confirmed) {
+      return;
+    }
+    try {
+      await api.removeWorktree(wtId, dirtyCount > 0);
+    } catch (err) {
+      const needsForce =
+        dirtyCount <= 0 &&
+        err &&
+        err.status === 400 &&
+        /uncommitted changes|force=true/i.test(err.message || "");
+      if (!needsForce) {
+        throw err;
+      }
+      const forceConfirmed = await requestConfirmAction({
+        title: `Force remove "${branch}"?`,
+        message: `Worktree "${branch}" has uncommitted changes on disk that were not yet synced.`,
+        alert: "Force removing will permanently discard all uncommitted changes in this worktree directory.",
+        detail: `The Git branch "${branch}" and native CLI transcripts on disk are not deleted.`,
+        confirmLabel: "Force remove",
+        cancelLabel: "Cancel",
+        danger: true,
+        triggerEl,
+      });
+      if (!forceConfirmed) {
+        return;
+      }
+      await api.removeWorktree(wtId, true);
+    }
+    await refreshFleet({ reloadInspector: true });
+    showToast(`Removed worktree ${branch}`, "info");
+  } catch (err) {
+    if (err && err.status === 404) {
+      await refreshFleet({ reloadInspector: true }).catch(() => {});
+      return;
+    }
+    showToast(err.message || "Failed to remove worktree", "error");
+  } finally {
+    state.removingWorktreeIds.delete(wtId);
   }
 }
 
@@ -3370,27 +3527,13 @@ function bindSidebarEvents() {
 
     if (action === "remove-repo") {
       event.stopPropagation();
-      try {
-        await api.removeRepo(actionEl.dataset.repoId);
-        await refreshFleet({ reloadInspector: true });
-        showToast(`Unregistered ${actionEl.dataset.repoName}`, "info");
-      } catch (err) {
-        showToast(err.message, "error");
-      }
+      await handleRemoveRepoAction(actionEl.dataset.repoId, actionEl.dataset.repoName || "", actionEl);
       return;
     }
 
     if (action === "delete-worktree") {
       event.stopPropagation();
-      const wtId = actionEl.dataset.worktreeId;
-      const branch = actionEl.dataset.branch;
-      try {
-        await api.removeWorktree(wtId, false);
-        await refreshFleet({ reloadInspector: true });
-        showToast(`Removed worktree ${branch}`, "info");
-      } catch (err) {
-        showToast(err.message, "error");
-      }
+      await handleDeleteWorktreeAction(actionEl.dataset.worktreeId, actionEl.dataset.branch || "", actionEl);
       return;
     }
 
