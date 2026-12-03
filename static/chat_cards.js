@@ -1,20 +1,17 @@
 import { isSteeredUserMessage, isSubagentToolMessage } from "./chat_turns.js";
+import { CHEVRON_SVG, FILE_ICON_SVG, SPINNER_SVG, renderIcon } from "./icons.js";
 import { escapeHtml, renderMarkdown, renderUserPrompt } from "./markdown.js";
 import { compactModelLabel } from "./ui_utils.js";
 
-const SUBAGENT_ICON_SVG = `<svg class="tool-svg subagent-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><path d="M4.5 6.2v2.2c0 1.9 1.5 3.4 3.4 3.4h1.6M6.5 4.2h3"></path></svg>`;
-export const CHEVRON_SVG = `<svg class="chat-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
-export const FILE_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
-const EDIT_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
-const BASH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
-const SEARCH_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"></circle><path d="M10.2 10.2L13.5 13.5"></path></svg>`;
-const PLAN_ICON_SVG = `<svg class="tool-svg plan-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2.2" width="10" height="11.6" rx="1.6"></rect><path d="M5.6 5.6h4.8M5.6 8.2h4.8M5.6 10.8h3"></path></svg>`;
-const MCP_ICON_SVG = `<svg class="tool-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2.4a3.5 3.5 0 0 1-7 0V5.5zM8 11.4V14"></path></svg>`;
-export const SPINNER_SVG = `<svg class="chat-spinner-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg>`;
-export const FORK_ICON_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6"></circle><circle cx="11.5" cy="3.5" r="1.6"></circle><circle cx="8" cy="12.5" r="1.6"></circle><path d="M4.5 5.1V7a2 2 0 0 0 2 2H8v1.9M11.5 5.1V7a2 2 0 0 1-2 2H8"></path></svg>`;
-const CHECK_CIRCLE_SVG = `<svg class="chat-todo-check-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"></circle><path d="M5.5 8.1l1.7 1.7 3.4-3.6"></path></svg>`;
-const PENDING_CIRCLE_SVG = `<svg class="chat-todo-pending-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5.5"></circle></svg>`;
-const DISPATCH_ICON_SVG = `<svg class="tool-svg dispatch-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8h9M8.3 4.5L11.8 8l-3.5 3.5"></path><path d="M13.5 3.5v9"></path></svg>`;
+const SUBAGENT_ICON_SVG = renderIcon("icon-subagent", { size: 13, cls: "tool-svg subagent-svg" });
+const EDIT_ICON_SVG = renderIcon("icon-pencil", { size: 12, cls: "tool-svg" });
+const BASH_ICON_SVG = renderIcon("icon-shell", { size: 12, cls: "tool-svg" });
+const SEARCH_ICON_SVG = renderIcon("icon-search", { size: 12, cls: "tool-svg" });
+const PLAN_ICON_SVG = renderIcon("icon-plan", { size: 13, cls: "tool-svg plan-svg" });
+const MCP_ICON_SVG = renderIcon("icon-mcp", { size: 12, cls: "tool-svg" });
+const CHECK_CIRCLE_SVG = renderIcon("icon-check-circle", { size: 13, cls: "chat-todo-check-svg" });
+const PENDING_CIRCLE_SVG = renderIcon("icon-pending-circle", { size: 13, cls: "chat-todo-pending-svg" });
+const DISPATCH_ICON_SVG = renderIcon("icon-dispatch", { size: 13, cls: "tool-svg dispatch-svg" });
 
 const DISPATCH_STATUS_LABELS = {
   running: "Running",

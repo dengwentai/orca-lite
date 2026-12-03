@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { FILE_ICON_SVG } from "./chat_cards.js";
+import { FILE_ICON_SVG } from "./icons.js";
 import { escapeHtml } from "./markdown.js";
 
 const ORCA_CTL_SLASH_COMMAND = {

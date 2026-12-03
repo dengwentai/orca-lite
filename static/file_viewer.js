@@ -1,10 +1,11 @@
 import { api } from "./api.js";
+import { renderIcon } from "./icons.js";
 import { escapeHtml, highlightCodeLines, normalizeLanguage } from "./markdown.js";
 import { copyTextToClipboard } from "./ui_utils.js";
 
-const FOLDER_CLOSED_SVG = `<svg class="tree-icon tree-folder-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.4 1.5h5.2A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2z"></path></svg>`;
-const FILE_SVG = `<svg class="tree-icon tree-file-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
-const CHEVRON_SVG = `<svg class="tree-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
+const FOLDER_CLOSED_SVG = renderIcon("icon-folder", { size: 13, cls: "tree-icon tree-folder-icon" });
+const FILE_SVG = renderIcon("icon-file", { size: 13, cls: "tree-icon tree-file-icon" });
+const CHEVRON_SVG = renderIcon("icon-chevron-right", { size: 11, cls: "tree-chevron" });
 
 function formatBytes(size) {
   const bytes = Number(size || 0);

@@ -3,6 +3,7 @@ import { closeActiveImageLightbox } from "./chat_media.js";
 import { ChatManager } from "./chat_view.js";
 import { bindInspectorEvents, renderInspectorBody } from "./diff_review.js";
 import { CodeViewerManager, createFileExplorerState } from "./file_viewer.js";
+import { STATUS_LABEL, renderAgentIcon, renderIcon, renderStatusGlyph } from "./icons.js";
 import { escapeHtml } from "./markdown.js";
 import { TerminalManager } from "./terminal.js";
 import {
@@ -29,21 +30,14 @@ const LAYOUT_CAPACITY = {
   grid4: 4,
 };
 
-const STATUS_LABEL = {
-  running: "Working",
-  needs_input: "Needs You",
-  idle: "Ready",
-  exited: "Exited",
-};
-
 const MAX_EVENTS_FAILED_OPENS = 3;
 
-const PENCIL_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.5l2.3 2.3L6 12.3l-3 .7.7-3 7.5-7.5z"></path></svg>`;
-const ARCHIVE_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"></rect><path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5"></path><path d="M6.5 8.5h3"></path></svg>`;
-const UNARCHIVE_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"></rect><path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5"></path><path d="M8 11.4V7.6M6.3 9.2L8 7.5l1.7 1.7"></path></svg>`;
-const IMPORT_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5M5 7l3 3 3-3M2.8 11.5v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3"></path></svg>`;
-const SIDEBAR_CHEVRON_SVG = `<svg class="sidebar-chevron-svg" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.2L8 9.8l3.5-3.6"></path></svg>`;
-const FILE_TAB_SVG = `<svg class="agent-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
+const PENCIL_SVG = renderIcon("icon-pencil", { size: 11 });
+const ARCHIVE_SVG = renderIcon("icon-archive", { size: 11 });
+const UNARCHIVE_SVG = renderIcon("icon-unarchive", { size: 11 });
+const IMPORT_SVG = renderIcon("icon-import", { size: 11 });
+const SIDEBAR_CHEVRON_SVG = renderIcon("icon-chevron-down", { size: 11, cls: "sidebar-chevron-svg" });
+const FILE_TAB_SVG = renderIcon("icon-file", { size: 12, cls: "agent-svg" });
 
 const state = {
   theme: getDocumentTheme(),
@@ -516,29 +510,6 @@ function getArchiveButtonMeta(session) {
     title,
     icon: isArchived ? UNARCHIVE_SVG : ARCHIVE_SVG,
   };
-}
-
-function renderAgentIcon(agentType, size = 12) {
-  const kind = String(agentType || "").toLowerCase();
-  if (kind === "claude") {
-    return `<svg class="agent-svg agent-claude" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2"></path></svg>`;
-  }
-  if (kind === "codex") {
-    return `<svg class="agent-svg agent-codex" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"></circle><path d="M8 2.5a3 3 0 0 1 2.6 4.5L5.4 9a3 3 0 0 0 2.6 4.5"></path></svg>`;
-  }
-  if (kind === "shell") {
-    return `<svg class="agent-svg agent-shell" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"></path></svg>`;
-  }
-  return `<svg class="agent-svg agent-custom" viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2"></rect><path d="M5.5 6.5L7.5 8l-2 1.5M9 9.5h2"></path></svg>`;
-}
-
-function renderStatusGlyph(status, { withDataAttr = false } = {}) {
-  const normalized = status || "idle";
-  const attr = withDataAttr ? " data-pane-dot" : "";
-  if (normalized === "running") {
-    return `<span class="status-glyph status-running" title="Working"${attr}><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12.8 5.2A5.5 5.5 0 1 0 13.5 8"></path></svg></span>`;
-  }
-  return `<span class="status-dot status-${escapeHtml(normalized)}" title="${escapeHtml(STATUS_LABEL[normalized] || normalized)}"${attr}></span>`;
 }
 
 function resolveWorktreeStatus(sessions) {
@@ -1647,9 +1618,7 @@ function renderSidebarRepos() {
               ${hasSearch ? "disabled" : ""}
             >
               ${SIDEBAR_CHEVRON_SVG}
-              <svg class="repo-folder-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.4 1.5h5.2A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2z"></path>
-              </svg>
+              ${renderIcon("icon-folder", { size: 13, cls: "repo-folder-icon" })}
               <span class="repo-name">${escapeHtml(repo.name)}</span>
               ${repoCollapsedSummaryHtml}
             </button>
@@ -1691,12 +1660,7 @@ function renderBreadcrumb() {
   }
   dom.worktreeBreadcrumb.innerHTML = `
     <span class="crumb-pill" title="${escapeHtml(`${ctx.repo.name} · ${ctx.worktree.branch} (${ctx.worktree.path})`)}">
-      <svg class="branch-icon" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-        <circle cx="4.5" cy="3.5" r="1.6"></circle>
-        <circle cx="4.5" cy="12.5" r="1.6"></circle>
-        <circle cx="11.5" cy="6" r="1.6"></circle>
-        <path d="M4.5 5.1v5.8M4.5 6c0 2 7 .5 7 1.6"></path>
-      </svg>
+      ${renderIcon("icon-git-branch", { size: 11, cls: "branch-icon" })}
       <span class="crumb-branch">${escapeHtml(ctx.worktree.branch)}</span>
     </span>
   `;

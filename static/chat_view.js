@@ -1,9 +1,6 @@
 import { api, buildWsUrl } from "./api.js";
 import { ChatAutocompleteController } from "./chat_autocomplete.js";
 import {
-  CHEVRON_SVG,
-  FORK_ICON_SVG,
-  SPINNER_SVG,
   buildQuestionAnswers,
   getDispatchStatusMeta,
   renderGroupedIntermediateItemsHtml,
@@ -22,6 +19,7 @@ import {
 import { ChatModelPickerController } from "./chat_model_picker.js";
 import { TurnRailController } from "./chat_rail.js";
 import { groupMessagesIntoTurns, isSteeredUserMessage, summarizeFoldItems } from "./chat_turns.js";
+import { CHEVRON_SVG, FORK_ICON_SVG, SPINNER_SVG, renderIcon } from "./icons.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
   checkWsFailureRecovery,
@@ -37,10 +35,10 @@ const PERMISSION_OPTIONS = [
   { value: "read_only", label: "Read Only" },
 ];
 
-const SEND_ARROW_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"></path></svg>`;
-const STOP_SQUARE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"></rect></svg>`;
-const SHIELD_SVG = `<svg class="perm-shield-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8z"></path><path d="M8 5.5v3M8 10.6h.01"></path></svg>`;
-const IMAGE_ICON_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.6"></rect><circle cx="5.5" cy="6.2" r="1"></circle><path d="M2.5 11.4l3.1-3.1 2.2 2.2 2.3-2.3 3.4 3.2"></path></svg>`;
+const SEND_ARROW_SVG = renderIcon("icon-send", { size: 14 });
+const STOP_SQUARE_SVG = renderIcon("icon-stop", { size: 12 });
+const SHIELD_SVG = renderIcon("icon-shield", { size: 12, cls: "perm-shield-svg" });
+const IMAGE_ICON_SVG = renderIcon("icon-image", { size: 14 });
 
 const MAX_ATTACHMENTS_PER_MESSAGE = 6;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;

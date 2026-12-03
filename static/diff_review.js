@@ -1,5 +1,6 @@
-import { escapeHtml } from "./markdown.js";
 import { renderFileExplorer } from "./file_viewer.js";
+import { renderIcon } from "./icons.js";
+import { escapeHtml } from "./markdown.js";
 
 function linePrefix(type) {
   if (type === "add") {
@@ -11,8 +12,8 @@ function linePrefix(type) {
   return " ";
 }
 
-const OPEN_FILE_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
-const CHEVRON_SVG = `<svg class="diff-collapse-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg>`;
+const OPEN_FILE_SVG = renderIcon("icon-file", { size: 12 });
+const CHEVRON_SVG = renderIcon("icon-chevron-right", { size: 12, cls: "diff-collapse-chevron" });
 
 function renderFileList(gitStatus, selectedFilePath) {
   const files = (gitStatus && gitStatus.files) || [];
