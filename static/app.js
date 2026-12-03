@@ -18,6 +18,7 @@ const INSPECTOR_WIDTH_STORAGE_KEY = "orca.inspectorWidth";
 const UNREAD_STORAGE_KEY = "orca_web_unread_v1";
 const SHOW_ARCHIVED_STORAGE_KEY = "orca_web_show_archived_v1";
 const SIDEBAR_COLLAPSE_STORAGE_KEY = "orca_web_sidebar_collapse_v1";
+const WORKING_STRIP_EXPANDED_STORAGE_KEY = "orca_web_working_strip_expanded_v1";
 const BASE_DOCUMENT_TITLE = "Orca Web — Offline Agentic IDE";
 const INSPECTOR_MIN_WIDTH = 300;
 const INSPECTOR_MAX_WIDTH = 780;
@@ -102,6 +103,7 @@ const state = {
   pendingConfirmAction: null,
   confirmActionReturnFocus: null,
   showArchived: false,
+  workingStripExpanded: false,
   archivingSessionIds: new Set(),
   removingWorktreeIds: new Set(),
   removingRepoIds: new Set(),
@@ -124,6 +126,22 @@ function saveShowArchivedPref(visible) {
 }
 
 state.showArchived = loadShowArchivedPref();
+
+function loadWorkingStripExpandedPref() {
+  try {
+    return window.localStorage.getItem(WORKING_STRIP_EXPANDED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveWorkingStripExpandedPref(expanded) {
+  try {
+    window.localStorage.setItem(WORKING_STRIP_EXPANDED_STORAGE_KEY, expanded ? "1" : "0");
+  } catch {}
+}
+
+state.workingStripExpanded = loadWorkingStripExpandedPref();
 
 function loadUnreadStore() {
   try {
@@ -299,6 +317,10 @@ const dom = {
   unreadDoneStrip: document.getElementById("unread-done-strip"),
   unreadDoneCount: document.getElementById("unread-done-count"),
   unreadDoneList: document.getElementById("unread-done-list"),
+  workingStrip: document.getElementById("working-strip"),
+  workingStripToggle: document.getElementById("working-strip-toggle"),
+  workingCount: document.getElementById("working-count"),
+  workingList: document.getElementById("working-list"),
   workspaceUnreadWrap: document.getElementById("workspace-unread-wrap"),
   workspaceUnreadPill: document.getElementById("workspace-unread-pill"),
   workspaceUnreadPopover: document.getElementById("workspace-unread-popover"),
@@ -1153,11 +1175,39 @@ function renderNotificationItemHtml({ repo, worktree, session }, variant) {
   `;
 }
 
+function renderWorkingItemHtml({ repo, worktree, session }) {
+  const isActive = worktree.id === state.activeWorktreeId && session.id === state.activeItemId;
+  return `
+    <button
+      type="button"
+      class="working-item${isActive ? " active" : ""}"
+      data-action="jump-session"
+      data-worktree-id="${escapeHtml(worktree.id)}"
+      data-session-id="${escapeHtml(session.id)}"
+      data-testid="working-item-${escapeHtml(session.id)}"
+    >
+      <span class="working-item-top">
+        ${renderAgentIcon(session.agent_type, 11)}
+        <span class="working-item-title">${escapeHtml(session.title || session.agent_type)}</span>
+      </span>
+      <span class="working-item-sub">${escapeHtml(repo.name)} · ${escapeHtml(worktree.branch)}</span>
+    </button>
+  `;
+}
+
 function renderNeedsYou() {
-  const needing = getAllSessions().filter(
+  const allSessions = getAllSessions();
+  const needing = allSessions.filter(
     ({ session }) => !session.archived && session.status === "needs_input"
   );
   const unreadDone = getUnreadDoneEntries();
+  const working = allSessions
+    .filter(({ session }) => !session.archived && session.status === "running")
+    .sort((a, b) =>
+      String(b.session.updated_at || b.session.created_at || "").localeCompare(
+        String(a.session.updated_at || a.session.created_at || "")
+      )
+    );
 
   dom.needsYouCount.textContent = String(needing.length);
   if (needing.length === 0) {
@@ -1175,6 +1225,22 @@ function renderNeedsYou() {
   } else {
     dom.unreadDoneStrip.classList.remove("hidden");
     dom.unreadDoneList.innerHTML = unreadDone.map((entry) => renderNotificationItemHtml(entry, "done")).join("");
+  }
+
+  dom.workingCount.textContent = String(working.length);
+  if (working.length === 0) {
+    dom.workingStrip.classList.add("hidden");
+    dom.workingList.classList.add("hidden");
+    dom.workingList.innerHTML = "";
+  } else {
+    const expanded = Boolean(state.workingStripExpanded);
+    dom.workingStrip.classList.remove("hidden");
+    dom.workingStripToggle.classList.toggle("is-collapsed", !expanded);
+    dom.workingStripToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    dom.workingList.classList.toggle("hidden", !expanded);
+    dom.workingList.innerHTML = expanded
+      ? working.map((entry) => renderWorkingItemHtml(entry)).join("")
+      : "";
   }
 
   const totalAlerts = needing.length + unreadDone.length;
@@ -2107,10 +2173,10 @@ function openFileTab(worktreeId, relPath, { lineStart = null, lineEnd = null } =
   ensureItemVisible(existing.id, { companionId: state.activeSessionId });
   if (switchedWorktree) {
     markVisibleSessionsRead({ rerender: false });
-    renderNeedsYou();
-    renderSidebarRepos();
     renderBreadcrumb();
   }
+  renderNeedsYou();
+  renderSidebarRepos();
   renderSessionTabs();
   renderTerminalStage();
   if (switchedWorktree) {
@@ -2695,6 +2761,7 @@ async function launchAgent(agentType, { mode = "", command = "", title = "" } = 
       state.activeSessionId = created.id;
       state.activeItemId = created.id;
       ensureItemVisible(created.id, { companionId: prevActiveId });
+      renderNeedsYou();
       renderSidebarRepos();
       renderSessionTabs();
       renderTerminalStage();
@@ -3397,6 +3464,20 @@ function bindSidebarEvents() {
     if (clearBtn) {
       event.stopPropagation();
       markAllUnreadRead();
+      return;
+    }
+    const btn = event.target.closest('[data-action="jump-session"]');
+    if (btn) {
+      selectWorktree(btn.dataset.worktreeId, btn.dataset.sessionId);
+    }
+  });
+
+  dom.workingStrip.addEventListener("click", (event) => {
+    const toggleBtn = event.target.closest('[data-action="toggle-working-strip"]');
+    if (toggleBtn) {
+      state.workingStripExpanded = !state.workingStripExpanded;
+      saveWorkingStripExpandedPref(state.workingStripExpanded);
+      renderNeedsYou();
       return;
     }
     const btn = event.target.closest('[data-action="jump-session"]');
