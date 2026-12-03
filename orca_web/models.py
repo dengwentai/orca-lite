@@ -93,7 +93,13 @@ class PermissionMode(str, Enum):
     READ_ONLY = "read_only"
 
 
-VALID_PERMISSION_MODES = frozenset(m.value for m in PermissionMode)
+ORCA_CTL_ENV_KEYS = (
+    "ORCA_WEB_URL",
+    "ORCA_WEB_SESSION_ID",
+    "ORCA_WEB_WORKTREE_ID",
+    "ORCA_WEB_PARENT_SESSION_ID",
+    "ORCA_WEB_TOKEN",
+)
 
 
 class AgentType(str, Enum):

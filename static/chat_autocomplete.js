@@ -6,8 +6,9 @@ const ORCA_CTL_SLASH_COMMAND = {
   name: "ctl",
   prefix: "/",
   insert_text: "/ctl",
-  scope: "orca-web",
-  description: "Control Orca Web via orca-ctl (dispatch, send, status, sessions, repos, worktrees)",
+  usage: "/ctl <instruction>",
+  scope: "orca-ctl",
+  description: "Hand off or control sessions via orca-ctl (worktree, repo, Claude <-> Codex)",
   argument_hint: "<instruction>",
 };
 

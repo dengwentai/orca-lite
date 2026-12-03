@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .models import (
+    ORCA_CTL_ENV_KEYS as _ORCA_CTL_ENV_KEYS,
     AgentType,
     DetectedAgent,
     NotFoundError,
@@ -33,12 +34,6 @@ from .models import (
 from .websocket import WebSocketConnection
 
 SCROLLBACK_LIMIT = 131072
-_ORCA_CTL_ENV_KEYS = (
-    "ORCA_WEB_URL",
-    "ORCA_WEB_TOKEN",
-    "ORCA_WEB_SESSION_ID",
-    "ORCA_WEB_WORKTREE_ID",
-)
 DEFAULT_IDLE_THRESHOLD = 2.5
 _RECENT_TAIL_LIMIT = 1024
 BRACKETED_PASTE_START = "\x1b[200~"

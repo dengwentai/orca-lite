@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 from .. import __version__
 from ..models import (
     ENV_KEY_RE as _ENV_KEY_RE,
-    VALID_PERMISSION_MODES as _VALID_PERMISSION_MODES,
+    ORCA_CTL_ENV_KEYS,
     AgentType,
     Attachment,
     PermissionMode,
@@ -27,27 +27,24 @@ from ..models import (
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
 SessionUpdatedCallback = Callable[[Dict[str, Any]], None]
-ControlEnvProvider = Callable[[str, str], Dict[str, str]]
+ControlEnvProvider = Callable[[str, str, str], Dict[str, str]]
 
-ORCA_CTL_ENV_KEYS = (
-    "ORCA_WEB_URL",
-    "ORCA_WEB_SESSION_ID",
-    "ORCA_WEB_WORKTREE_ID",
-    "ORCA_WEB_TOKEN",
-)
-ORCA_CTL_NATIVE_HINT = (
-    "You are running inside Orca Web with the `orca-ctl` CLI on PATH (pre-configured for this Orca Web server).\n"
-    "Commands: `repos`, `dispatch`, `sessions`, `status`, `send`, `worktree create|delete` "
-    "(run `orca-ctl <cmd> --help` for flags).\n"
-    "Use `orca-ctl` instead of built-in subagents or raw `claude`/`codex`/`git worktree` shell commands when the user asks to:\n"
-    "- work in another registered repo, or spin up an isolated worktree/branch for a task,\n"
-    "- launch or switch to a different agent type (e.g. Claude <-> Codex) or a separate persistent session visible in Orca Web,\n"
-    "- inspect, check status of, or send follow-up/steer instructions to other sessions,\n"
-    "- create or delete a worktree.\n"
-    "Keep built-in subagents for local, ephemeral subtasks inside the current repo.\n"
-    "Read-only queries (`repos`, `sessions`, `status`) are safe whenever context helps; "
-    "only run mutating commands (`dispatch`, `send`, `worktree create|delete`) when aligned with the user's request."
-)
+
+def orca_ctl_skill_path() -> str:
+    return str(Path(__file__).resolve().parent.parent.parent / "skills" / "orca-ctl" / "SKILL.md")
+
+
+def build_orca_ctl_pointer(skill_path: Optional[str] = None) -> str:
+    resolved = skill_path or orca_ctl_skill_path()
+    return (
+        "The `orca-ctl` CLI is available on PATH for managing sibling workspaces and persistent sessions "
+        "(parent session ID is in `$ORCA_WEB_PARENT_SESSION_ID` if set).\n"
+        "When the user wants a separate visible session (new worktree/branch handoff, switching Claude <-> Codex, "
+        f"working in another registered repo, or inspecting/messaging another session), read `{resolved}` first "
+        "and follow it; keep built-in subagents for local ephemeral subtasks."
+    )
+
+
 _CTL_COMMAND_RE = re.compile(r"^\s*/ctl(?:\s+([\s\S]*))?$", re.IGNORECASE)
 
 
@@ -56,11 +53,12 @@ def rewrite_ctl_command(text: str, *, orca_ctl_enabled: bool) -> Tuple[str, str,
     if not match:
         return text, text.strip(), False
     if not orca_ctl_enabled:
-        raise ValidationError("orca-ctl is disabled for this session; enable the orca-ctl toggle first to use /ctl")
+        raise ValidationError("orca-ctl is disabled; enable the orca-ctl toggle first to use /ctl")
     body = (match.group(1) or "").strip()
     if not body:
         raise ValidationError("Usage: /ctl <instruction>")
-    adapter_text = f"[orca-ctl] Use `orca-ctl` to handle this request:\n{body}"
+    skill_path = orca_ctl_skill_path()
+    adapter_text = f"[orca-ctl] Read `{skill_path}` and use `orca-ctl` to handle this request:\n{body}"
     return adapter_text, body, True
 
 _STRIPPED_ENV_KEYS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", *ORCA_CTL_ENV_KEYS)

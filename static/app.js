@@ -56,7 +56,6 @@ const state = {
     detected_agents: [],
     cli_capabilities: {},
     gateway_env: {},
-    settings: { orca_ctl_enabled: true },
   },
   settings: {
     orca_ctl_enabled: true,
@@ -2447,6 +2446,7 @@ function applySessionUpdated(incoming) {
   if (matched.mode === "chat") {
     chatManager.updateSession(matched);
   }
+  chatManager.syncAllLineage();
   if (archivedChanged) {
     reconcileSelection();
     markVisibleSessionsRead({ rerender: false });
@@ -2537,6 +2537,7 @@ async function refreshFleet({ reloadInspector = false } = {}) {
   }
   renderAll();
   chatManager.syncAllDispatchCardStatuses();
+  chatManager.syncAllLineage();
   const activeWorktreeChanged = prevActiveWorktreeId !== state.activeWorktreeId;
   if (reloadInspector || activeWorktreeChanged) {
     await refreshInspectorData();
@@ -2740,7 +2741,7 @@ async function selectWorktree(worktreeId, preferredSessionId = null) {
 
 async function openDispatchedSession(sessionId) {
   if (!sessionId) {
-    showToast("Dispatched session no longer exists", "error");
+    showToast("Session no longer exists", "error");
     return;
   }
   let entry = findSessionEntryById(sessionId);
@@ -2751,7 +2752,7 @@ async function openDispatchedSession(sessionId) {
     entry = findSessionEntryById(sessionId);
   }
   if (!entry) {
-    showToast("Dispatched session no longer exists", "error");
+    showToast("Session no longer exists", "error");
     return;
   }
   if (entry.session.archived && !state.showArchived) {

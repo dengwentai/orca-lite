@@ -22,7 +22,6 @@ from ..models import (
 )
 from .common import (
     ORCA_CTL_ENV_KEYS,
-    ORCA_CTL_NATIVE_HINT,
     _AppServerRpcError,
     _AppServerUnavailableError,
     _BaseChatAdapter,
@@ -52,6 +51,7 @@ from .common import (
     _truncate_tool_output,
     _wait_or_kill_process,
     _write_json_line,
+    build_orca_ctl_pointer,
 )
 
 if TYPE_CHECKING:
@@ -123,7 +123,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         if rec.model:
             base_params["model"] = rec.model
         if self._session.is_orca_ctl_enabled() and self._env_overrides.get("ORCA_WEB_URL"):
-            base_params["developerInstructions"] = ORCA_CTL_NATIVE_HINT
+            base_params["developerInstructions"] = build_orca_ctl_pointer()
             shell_config: Dict[str, Any] = {}
             for key in (*ORCA_CTL_ENV_KEYS, "PATH"):
                 val = self._env_overrides.get(key)
@@ -1380,7 +1380,7 @@ class CodexExecAdapter(_BaseChatAdapter):
         if rec.reasoning_effort:
             perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
         if self._session.is_orca_ctl_enabled() and self._env_overrides.get("ORCA_WEB_URL"):
-            perm_flags.extend(["-c", f"developer_instructions={json.dumps(ORCA_CTL_NATIVE_HINT)}"])
+            perm_flags.extend(["-c", f"developer_instructions={json.dumps(build_orca_ctl_pointer())}"])
             for key in (*ORCA_CTL_ENV_KEYS, "PATH"):
                 val = self._env_overrides.get(key)
                 if val:

@@ -148,6 +148,7 @@ export class ChatPane {
     this.hostEl.dataset.sessionId = this.sessionId;
     this.hostEl.innerHTML = this.buildShellHtml();
 
+    this.parentBarEl = this.hostEl.querySelector('[data-role="parent-bar"]');
     this.timelineEl = this.hostEl.querySelector('[data-role="timeline"]');
     this.media = new ChatMediaController({
       getTheme: () => this.theme || getDocumentTheme(),
@@ -239,12 +240,97 @@ export class ChatPane {
     this.steerBtn = this.hostEl.querySelector('[data-role="steer-btn"]');
     this.submitBtn = this.hostEl.querySelector('[data-role="submit-btn"]');
 
+    this.renderParentBreadcrumb();
     this.syncComposerControls();
     this.renderContextUsage();
     this.renderTodoDock();
     this.bindEvents();
     this.renderTimeline();
     this.connect();
+  }
+
+  getSessionInfo(sessionId) {
+    const cleanId = String(sessionId || "").trim();
+    if (!cleanId || typeof this.callbacks.getSessionById !== "function") {
+      return null;
+    }
+    const found = this.callbacks.getSessionById(cleanId);
+    if (!found) {
+      return null;
+    }
+    return {
+      id: found.id,
+      title: found.title || found.agent_type || found.id,
+    };
+  }
+
+  renderParentBreadcrumb() {
+    if (!this.parentBarEl) {
+      return;
+    }
+    const parentId =
+      typeof this.session.parent_session_id === "string"
+        ? this.session.parent_session_id.trim()
+        : "";
+    if (!parentId) {
+      this.parentBarEl.classList.add("hidden");
+      this.parentBarEl.innerHTML = "";
+      return;
+    }
+    const parentInfo = this.getSessionInfo(parentId);
+    this.parentBarEl.classList.remove("hidden");
+    if (parentInfo) {
+      const parentTitle = parentInfo.title || parentId.slice(0, 8);
+      this.parentBarEl.innerHTML = `<button type="button" class="chat-parent-link" data-action="open-parent-session" data-session-id="${escapeHtml(parentId)}" data-testid="chat-parent-link" title="Jump to parent session">← From: ${escapeHtml(parentTitle)}</button>`;
+    } else {
+      const shortId = parentId.length > 12 ? parentId.slice(0, 8) : parentId;
+      this.parentBarEl.innerHTML = `<span class="chat-parent-link is-missing" data-testid="chat-parent-link" title="Parent session no longer exists">From: ${escapeHtml(shortId)}</span>`;
+    }
+  }
+
+  buildSenderBadgeHtml(msg) {
+    const meta = msg && msg.metadata && typeof msg.metadata === "object" ? msg.metadata : null;
+    const fromSessionId =
+      meta && typeof meta.from_session_id === "string" ? meta.from_session_id.trim() : "";
+    if (!fromSessionId) {
+      return "";
+    }
+    const senderInfo = this.getSessionInfo(fromSessionId);
+    const metaTitle =
+      typeof meta.from_session_title === "string" ? meta.from_session_title.trim() : "";
+    const label = (senderInfo && senderInfo.title) || metaTitle || fromSessionId;
+    if (senderInfo) {
+      return `<button type="button" class="chat-sender-badge is-clickable" data-action="open-sender-session" data-session-id="${escapeHtml(fromSessionId)}" data-testid="msg-sender-badge" title="Jump to sender session">Sent by ${escapeHtml(label)}</button>`;
+    }
+    return `<span class="chat-sender-badge" data-session-id="${escapeHtml(fromSessionId)}" data-testid="msg-sender-badge">Sent by ${escapeHtml(label)}</span>`;
+  }
+
+  syncLineage() {
+    this.renderParentBreadcrumb();
+    if (!this.timelineEl) {
+      return;
+    }
+    const badges = this.timelineEl.querySelectorAll('[data-testid="msg-sender-badge"]');
+    if (badges.length === 0) {
+      return;
+    }
+    for (const badgeEl of badges) {
+      const msgEl = badgeEl.closest("[data-msg-id]");
+      const msgId = msgEl ? msgEl.dataset.msgId : "";
+      const msg = msgId ? this.messages.find((m) => m.id === msgId) : null;
+      if (!msg) {
+        continue;
+      }
+      const nextHtml = this.buildSenderBadgeHtml(msg);
+      if (!nextHtml) {
+        continue;
+      }
+      const holder = document.createElement("div");
+      holder.innerHTML = nextHtml;
+      if (holder.firstElementChild) {
+        badgeEl.replaceWith(holder.firstElementChild);
+      }
+    }
   }
 
   isOrcaCtlEnabled() {
@@ -265,6 +351,7 @@ export class ChatPane {
     ).join("");
 
     return `
+      <div class="chat-lineage-bar hidden" data-role="parent-bar" data-testid="chat-lineage-bar"></div>
       <div class="chat-body">
         <nav class="chat-turn-rail hidden" data-role="turn-rail" data-testid="chat-turn-rail" aria-label="Conversation turns">
           <div class="chat-turn-rail-inner">
@@ -406,6 +493,7 @@ export class ChatPane {
     if (this.isTurnActive()) {
       this.clearArmedRewind();
     }
+    this.renderParentBreadcrumb();
     this.syncComposerControls();
     if (prevStatus !== this.session.status) {
       this.renderTimeline();
@@ -697,8 +785,7 @@ export class ChatPane {
   }
 
   syncComposerControls() {
-    const rawMode =
-      this.session.permission_mode === "plan" ? "read_only" : this.session.permission_mode || "full";
+    const rawMode = this.session.permission_mode || "full";
     const permOpt = PERMISSION_OPTIONS.find((o) => o.value === rawMode) || PERMISSION_OPTIONS[0];
     const mode = permOpt.value;
     if (this.permissionSelect && this.permissionSelect.value !== mode) {
@@ -1546,6 +1633,26 @@ export class ChatPane {
           return;
         }
 
+        const openParentBtn = event.target.closest('[data-action="open-parent-session"]');
+        if (openParentBtn) {
+          event.stopPropagation();
+          const parentSessionId = openParentBtn.dataset.sessionId || this.session.parent_session_id;
+          if (parentSessionId && this.callbacks.onOpenSession) {
+            this.callbacks.onOpenSession(parentSessionId);
+          }
+          return;
+        }
+
+        const openSenderBtn = event.target.closest('[data-action="open-sender-session"]');
+        if (openSenderBtn) {
+          event.stopPropagation();
+          const senderSessionId = openSenderBtn.dataset.sessionId;
+          if (senderSessionId && this.callbacks.onOpenSession) {
+            this.callbacks.onOpenSession(senderSessionId);
+          }
+          return;
+        }
+
         const openDispatchBtn = event.target.closest('[data-action="open-dispatched-session"]');
         if (openDispatchBtn) {
           event.stopPropagation();
@@ -1941,6 +2048,7 @@ export class ChatPane {
             : "";
       this.todos = Array.isArray(event.todos) ? event.todos : [];
       this.todosExplanation = typeof event.todos_explanation === "string" ? event.todos_explanation : "";
+      this.renderParentBreadcrumb();
       this.syncComposerControls();
       this.renderContextUsage();
       this.renderTodoDock();
@@ -2046,6 +2154,7 @@ export class ChatPane {
 
     if (event.type === "session_updated" && event.session) {
       this.session = { ...this.session, ...event.session };
+      this.renderParentBreadcrumb();
       this.syncComposerControls();
       if (this.callbacks.onSessionUpdated) {
         this.callbacks.onSessionUpdated(this.session);
@@ -2355,12 +2464,22 @@ export class ChatPane {
       const isLastTurn = turnIdx === turns.length - 1;
       const turnParts = [];
       if (turn.userMessage) {
-        turnParts.push(renderUserMessageHtml(turn.userMessage, userCtx));
+        turnParts.push(
+          renderUserMessageHtml(turn.userMessage, {
+            ...userCtx,
+            senderBadgeHtml: this.buildSenderBadgeHtml(turn.userMessage),
+          })
+        );
       }
 
       for (const seg of turn.segments) {
         if (seg.steeredUser) {
-          turnParts.push(renderUserMessageHtml(seg.steeredUser, userCtx));
+          turnParts.push(
+            renderUserMessageHtml(seg.steeredUser, {
+              ...userCtx,
+              senderBadgeHtml: this.buildSenderBadgeHtml(seg.steeredUser),
+            })
+          );
         }
 
         if (seg.intermediateItems.length > 0) {
@@ -2568,6 +2687,12 @@ export class ChatManager {
   syncAllDispatchCardStatuses() {
     for (const pane of this.panes.values()) {
       pane.syncAllDispatchCardStatuses();
+    }
+  }
+
+  syncAllLineage() {
+    for (const pane of this.panes.values()) {
+      pane.syncLineage();
     }
   }
 

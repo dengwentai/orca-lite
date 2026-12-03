@@ -344,7 +344,14 @@ export function summarizeTurn(msg) {
 
 export function renderUserMessageHtml(
   msg,
-  { isBusy = false, isTurnActive = false, rewinding = false, forking = false, armedRewindId = "" } = {}
+  {
+    isBusy = false,
+    isTurnActive = false,
+    rewinding = false,
+    forking = false,
+    armedRewindId = "",
+    senderBadgeHtml = "",
+  } = {}
 ) {
   const meta = msg.metadata || {};
   const isSteered = isSteeredUserMessage(msg);
@@ -393,6 +400,7 @@ export function renderUserMessageHtml(
     <div class="chat-msg chat-msg-user${isSteered ? " is-steered" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-user">
       ${actionsHtml}
       <div class="chat-user-bubble">
+        ${senderBadgeHtml ? `<div class="chat-sender-row">${senderBadgeHtml}</div>` : ""}
         ${isSteered ? `<span class="chat-steered-tag" data-testid="chat-steered-tag">Steered</span>` : ""}
         ${attachmentsHtml}
         ${textHtml}

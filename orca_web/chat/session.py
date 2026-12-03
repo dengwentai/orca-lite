@@ -266,7 +266,7 @@ class ChatSession:
             merged.pop(key, None)
         if not self.is_orca_ctl_enabled() or self._control_env_provider is None:
             return merged
-        control_env = self._control_env_provider(rec.id, rec.worktree_id)
+        control_env = self._control_env_provider(rec.id, rec.worktree_id, rec.parent_session_id)
         if not control_env:
             return merged
         has_user_path = "PATH" in merged
@@ -481,6 +481,7 @@ class ChatSession:
         text: str,
         attachment_ids: Optional[List[str]] = None,
         setting_updates: Optional[Dict[str, Any]] = None,
+        extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> ChatMessage:
         cleaned = text.strip()
         if not cleaned and not attachment_ids:
@@ -505,7 +506,7 @@ class ChatSession:
             if setting_updates:
                 self._apply_settings_unlocked(setting_updates)
 
-            msg_meta: Dict[str, Any] = {}
+            msg_meta: Dict[str, Any] = dict(extra_metadata) if extra_metadata else {}
             if resolved_attachments:
                 msg_meta["attachments"] = [att.to_public_dict() for att in resolved_attachments]
 
@@ -548,6 +549,7 @@ class ChatSession:
         self,
         text: str,
         attachment_ids: Optional[List[str]] = None,
+        extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> ChatMessage:
         cleaned = text.strip()
         if not cleaned and not attachment_ids:
@@ -566,7 +568,8 @@ class ChatSession:
             if not cleaned and not resolved_attachments:
                 raise ValidationError("Message text or attachments are required")
             adapter.validate_steer()
-            msg_meta: Dict[str, Any] = {"steered": True}
+            msg_meta: Dict[str, Any] = dict(extra_metadata) if extra_metadata else {}
+            msg_meta["steered"] = True
             if resolved_attachments:
                 msg_meta["attachments"] = [att.to_public_dict() for att in resolved_attachments]
             user_msg = self.store.append_chat_message(
@@ -955,6 +958,7 @@ class ChatManager:
         permission_mode: Optional[str] = None,
         model: Optional[str] = None,
         attachment_ids: Optional[List[str]] = None,
+        extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> Tuple[ChatMessage, Dict[str, Any]]:
         session = self.get_or_load(session_id)
         updates: Dict[str, Any] = {}
@@ -966,6 +970,7 @@ class ChatManager:
             text,
             attachment_ids=attachment_ids,
             setting_updates=updates or None,
+            extra_metadata=extra_metadata,
         )
         return msg, session.summary()
 
@@ -974,9 +979,14 @@ class ChatManager:
         session_id: str,
         text: str,
         attachment_ids: Optional[List[str]] = None,
+        extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> Tuple[ChatMessage, Dict[str, Any]]:
         session = self.get_or_load(session_id)
-        msg = session.steer_message(text, attachment_ids=attachment_ids)
+        msg = session.steer_message(
+            text,
+            attachment_ids=attachment_ids,
+            extra_metadata=extra_metadata,
+        )
         return msg, session.summary()
 
     def rewind_session(self, session_id: str, message_id: str) -> Dict[str, Any]:

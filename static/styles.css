@@ -2820,6 +2820,57 @@ body.is-resizing-inspector * {
   background: var(--bg-workspace);
 }
 
+.chat-lineage-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-card);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.chat-parent-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+button.chat-parent-link {
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+button.chat-parent-link:hover {
+  border-color: var(--ai-violet-border);
+  background: var(--ai-violet-bg);
+  color: var(--ai-violet);
+}
+
+button.chat-parent-link:focus-visible {
+  outline: 1.5px solid var(--ai-violet);
+  outline-offset: 1px;
+}
+
+.chat-parent-link.is-missing {
+  cursor: default;
+  border-color: var(--border);
+  color: var(--text-faint);
+}
+
 .chat-body {
   position: relative;
   flex: 1;
@@ -3287,6 +3338,45 @@ body.is-resizing-inspector * {
   letter-spacing: 0.03em;
   text-transform: uppercase;
   line-height: 16px;
+}
+
+.chat-sender-row {
+  display: flex;
+  align-items: center;
+  margin-bottom: 5px;
+  min-width: 0;
+}
+
+.chat-sender-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--ai-violet-border);
+  background: var(--ai-violet-bg);
+  color: var(--ai-violet);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+button.chat-sender-badge.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+button.chat-sender-badge.is-clickable:hover {
+  border-color: var(--ai-violet);
+  color: var(--text);
+}
+
+button.chat-sender-badge.is-clickable:focus-visible {
+  outline: 1.5px solid var(--ai-violet);
+  outline-offset: 1px;
 }
 
 .chat-user-content {

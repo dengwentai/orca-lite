@@ -751,10 +751,26 @@ class TestPtyWebSocket(BackendTestBase):
         self.assertEqual(self.app.server_url, f"http://127.0.0.1:{self.port}")
         self.app.set_server_url(self.host, self.port)
 
-        self.assertEqual(
-            self.app.build_agent_control_env("s1", "w1").get("ORCA_WEB_URL"),
-            f"http://{self.host}:{self.port}",
-        )
+        ctrl_no_parent = self.app.build_agent_control_env("s1", "w1")
+        self.assertEqual(ctrl_no_parent.get("ORCA_WEB_URL"), f"http://{self.host}:{self.port}")
+        self.assertNotIn("ORCA_WEB_PARENT_SESSION_ID", ctrl_no_parent)
+        ctrl_with_parent = self.app.build_agent_control_env("s1", "w1", "parent-99")
+        self.assertEqual(ctrl_with_parent.get("ORCA_WEB_PARENT_SESSION_ID"), "parent-99")
+
+        from unittest.mock import patch
+
+        with patch("orca_web.git_service.get_dirty_count", side_effect=AssertionError("should not run")) as mock_dirty:
+            st_fast, _, fast_repos = self.request("GET", "/api/repos?include_git_status=false")
+            self.assertEqual(st_fast, 200)
+            self.assertEqual(len(fast_repos["repos"]), 1)
+            self.assertEqual(fast_repos["repos"][0]["worktrees"][0]["dirty_count"], 0)
+            mock_dirty.assert_not_called()
+
+        with patch("orca_web.git_service.get_dirty_count", return_value=3) as mock_dirty_full:
+            st_full, _, full_repos = self.request("GET", "/api/repos")
+            self.assertEqual(st_full, 200)
+            self.assertEqual(full_repos["repos"][0]["worktrees"][0]["dirty_count"], 3)
+            self.assertGreaterEqual(mock_dirty_full.call_count, 1)
 
         st, _, created = self.request(
             "POST",

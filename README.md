@@ -3,7 +3,7 @@
 Offline, zero-dependency Web ADE replicating [stablyai/orca](https://github.com/stablyai/orca), built for air-gapped Citrix Linux and macOS environments.
 
 - **Native Chat Web UI (zero prompt wrapping)**:
-  - **Claude Code (`2.1.x`)**: speaks Claude Code's native bidirectional `--input-format stream-json --output-format stream-json` protocol with streaming Markdown, native image attachments (clipboard paste, drag-and-drop, file picker, lightbox), collapsible thinking & `Worked for Xs` summaries, expandable tool cards (`Read`, `Edit`, `Bash`), interactive approval cards (`Allow` / `Allow for session` / `Deny`), permission modes (`Ask`, `Accept Edits`, `Plan`, `Full Access`), mid-turn **Steer**, confirmed **Rewind** (`--resume-session-at` / clean restart), turn-end **Fork** (`--fork-session`), and dynamic model & `--effort` switching.
+  - **Claude Code (`2.1.x`)**: speaks Claude Code's native bidirectional `--input-format stream-json --output-format stream-json` protocol with streaming Markdown, native image attachments (clipboard paste, drag-and-drop, file picker, lightbox), collapsible thinking & `Worked for Xs` summaries, expandable tool cards (`Read`, `Edit`, `Bash`), interactive approval cards (`Allow` / `Allow for session` / `Deny`), permission modes (`Full Access` default, `Read Only`), mid-turn **Steer**, confirmed **Rewind** (`--resume-session-at` / clean restart), turn-end **Fork** (`--fork-session`), and dynamic model & `--effort` switching.
   - **Codex CLI (`0.172.x`)**: speaks native `codex app-server` JSON-RPC 2.0 (with automatic fallback to `codex exec --json`) with streaming output, native `localImage` / `--image` attachments, tool/command cards, interactive approvals, mid-turn **Steer** (`turn/steer`), confirmed **Rewind** (`thread/revert`), turn-end **Fork** (`thread/fork` with `lastTurnId`), and dynamic `model/list` + `effort` switching.
   - **Companion Shell Terminals**: open standalone `Shell` (`bash`/`zsh`) or `+ Custom` command terminals backed by `tmux` (when installed) or direct PTY alongside Chat and Code Viewer tabs.
 - **100% Dynamic Models, Reasoning Effort & Slash Commands**: Queries models, supported reasoning effort levels, and live `/` slash commands / Codex `$` skills directly from your installed `claude` and `codex` CLIs (plus `~/.claude/settings.json`, `~/.codex/config.toml`, and gateway env vars) — zero hardcoded presets, plus custom model ID input for internal LLM gateways.
@@ -53,6 +53,18 @@ export OPENAI_API_KEY="<internal-key>"
 ```
 
 Open **Env** in the bottom-left sidebar to verify inherited URLs and confirm tokens/proxy credentials are redacted.
+
+## Cross-Session Handoffs (`orca-ctl`)
+
+Chat sessions have `orca-ctl` pre-configured on `PATH` whenever the global **orca-ctl** switch in the bottom-left sidebar is on (enabled by default). Agents read [`skills/orca-ctl/SKILL.md`](skills/orca-ctl/SKILL.md) on demand for cross-session handoffs, and you can also invoke `/ctl <instruction>` directly from the chat input.
+
+```bash
+# Hand off a parallel fix in a new worktree of the current repo to Codex
+orca-ctl dispatch --new-worktree fix-auth --agent codex --prompt "Fix token refresh race condition and add regression tests"
+
+# Check recent conversation turns of another session (or parent via $ORCA_WEB_PARENT_SESSION_ID)
+orca-ctl status <session_id> --tail 16
+```
 
 ## CLI Options
 

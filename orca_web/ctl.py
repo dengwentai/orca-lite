@@ -11,13 +11,17 @@ from urllib.parse import quote, urlsplit
 import urllib.request
 
 _DEFAULT_TIMEOUT = 30.0
+_DEFAULT_STATUS_TAIL = 16
+_MAX_STATUS_MESSAGE_CHARS = 4000
+_READABLE_STATUS_KINDS = frozenset({"text", "error", "dispatch"})
+_READABLE_STATUS_ROLES = frozenset({"user", "assistant", "system"})
 _SAFETY_NOTE = (
-    "Safety: Never delete worktrees or dispatch/send mutating actions unprompted unless the user asks."
+    "Safety: Only dispatch, send, or create worktrees when aligned with the user's request."
 )
 _ROOT_EPILOG = (
     "Examples:\n"
     "  orca-ctl repos\n"
-    "  orca-ctl dispatch --repo backend-api --new-worktree fix-auth --agent codex \\\n"
+    "  orca-ctl dispatch --new-worktree fix-auth --agent codex \\\n"
     "    --prompt \"Fix token refresh race condition and add regression tests\"\n"
     "  orca-ctl dispatch --repo web-ui --worktree main --agent claude \\\n"
     "    --prompt \"Update login error banner to match backend-api 401 payload\"\n"
@@ -25,7 +29,7 @@ _ROOT_EPILOG = (
 )
 _DISPATCH_EPILOG = (
     "Examples:\n"
-    "  orca-ctl dispatch --repo backend-api --new-worktree fix-auth --agent codex \\\n"
+    "  orca-ctl dispatch --new-worktree fix-auth --agent codex \\\n"
     "    --prompt \"Fix token refresh race condition and add regression tests\"\n"
     "  orca-ctl dispatch --repo web-ui --worktree main --agent claude \\\n"
     "    --prompt \"Update login error banner to match backend-api 401 payload\"\n"
@@ -151,7 +155,7 @@ def _resolve_repo_from_list(repos: List[Dict[str, Any]], repo_ref: str) -> Dict[
 
 
 def _cmd_repos(client: OrcaCtlClient, _args: argparse.Namespace) -> Dict[str, Any]:
-    raw = client.request_json("GET", "/api/repos")
+    raw = client.request_json("GET", "/api/repos?include_git_status=false")
     repos_out: List[Dict[str, Any]] = []
     for repo in raw.get("repos") or []:
         if not isinstance(repo, dict):
@@ -182,10 +186,12 @@ def _cmd_repos(client: OrcaCtlClient, _args: argparse.Namespace) -> Dict[str, An
 
 def _cmd_dispatch(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]:
     prompt = _read_prompt(args.prompt, args.prompt_file)
-    payload: Dict[str, Any] = {
-        "repo": args.repo,
-        "prompt": prompt,
-    }
+    payload: Dict[str, Any] = {"prompt": prompt}
+    if args.repo:
+        payload["repo"] = args.repo
+    source_wt_id = os.environ.get("ORCA_WEB_WORKTREE_ID", "").strip()
+    if source_wt_id:
+        payload["source_worktree_id"] = source_wt_id
     if args.worktree:
         payload["worktree"] = args.worktree
     if args.new_worktree:
@@ -212,7 +218,7 @@ def _cmd_dispatch(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, 
 
 
 def _cmd_sessions(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]:
-    raw = client.request_json("GET", "/api/repos")
+    raw = client.request_json("GET", "/api/repos?include_git_status=false")
     repo_filter = (args.repo or "").strip().lower()
     wt_filter = (args.worktree or "").strip().lower()
     sessions_out: List[Dict[str, Any]] = []
@@ -234,6 +240,9 @@ def _cmd_sessions(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, 
             for sess in wt.get("sessions") or []:
                 if not isinstance(sess, dict):
                     continue
+                mode = str(sess.get("mode") or "")
+                if not args.all_modes and mode != "chat":
+                    continue
                 archived = bool(sess.get("archived", False))
                 if archived and not args.include_archived:
                     continue
@@ -241,10 +250,14 @@ def _cmd_sessions(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, 
                     {
                         "id": sess.get("id", ""),
                         "title": sess.get("title", ""),
+                        "mode": mode,
                         "agent_type": sess.get("agent_type", ""),
                         "status": sess.get("status", ""),
                         "repo_id": rid,
+                        "repo_name": rname,
                         "worktree_id": wid,
+                        "worktree_name": wname,
+                        "branch": wbranch,
                         "parent_session_id": sess.get("parent_session_id", ""),
                         "archived": archived,
                     }
@@ -252,17 +265,38 @@ def _cmd_sessions(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, 
     return {"sessions": sessions_out}
 
 
+def _truncate_status_message(msg: Dict[str, Any], limit: int = _MAX_STATUS_MESSAGE_CHARS) -> Dict[str, Any]:
+    copied = dict(msg)
+    content = copied.get("content")
+    if isinstance(content, str) and len(content) > limit:
+        copied["content"] = content[:limit] + "\n... [truncated]"
+        copied["truncated"] = True
+        copied["original_chars"] = len(content)
+    return copied
+
+
 def _cmd_status(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]:
     if args.tail < 0:
         raise CtlError("--tail must be a non-negative integer")
     sid = quote(args.session_id, safe="")
     raw = client.request_json("GET", f"/api/sessions/{sid}/messages")
-    messages = raw.get("messages") if isinstance(raw.get("messages"), list) else []
-    recent = messages[-args.tail :] if args.tail > 0 else []
+    messages = [m for m in (raw.get("messages") or []) if isinstance(m, dict)]
+    if args.include_tools:
+        filtered_all = messages
+    else:
+        filtered_all = [
+            m
+            for m in messages
+            if m.get("kind") in _READABLE_STATUS_KINDS and m.get("role") in _READABLE_STATUS_ROLES
+        ]
+    recent_slice = filtered_all[-args.tail :] if args.tail > 0 else []
+    recent = [_truncate_status_message(m) for m in recent_slice]
     return {
         "session": raw.get("session"),
         "pending_approvals": raw.get("pending_approvals", []),
         "activity": raw.get("activity", ""),
+        "total_conversation_messages": len(filtered_all),
+        "returned_messages": len(recent),
         "recent_messages": recent,
     }
 
@@ -271,13 +305,35 @@ def _cmd_send(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]
     prompt = _read_prompt(args.prompt, args.prompt_file)
     sid = quote(args.session_id, safe="")
     endpoint = f"/api/sessions/{sid}/steer" if args.steer else f"/api/sessions/{sid}/messages"
-    return client.request_json("POST", endpoint, body={"text": prompt})
+    body: Dict[str, Any] = {"text": prompt}
+    from_sid = os.environ.get("ORCA_WEB_SESSION_ID", "").strip()
+    if from_sid:
+        body["from_session_id"] = from_sid
+    return client.request_json("POST", endpoint, body=body)
+
+
+def _resolve_repo_for_worktree_id(repos: List[Dict[str, Any]], worktree_id: str) -> Optional[Dict[str, Any]]:
+    for repo in repos:
+        for wt in repo.get("worktrees") or []:
+            if isinstance(wt, dict) and str(wt.get("id") or "") == worktree_id:
+                return repo
+    return None
 
 
 def _cmd_worktree_create(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]:
-    raw_repos = client.request_json("GET", "/api/repos")
+    raw_repos = client.request_json("GET", "/api/repos?include_git_status=false")
     repos = [r for r in (raw_repos.get("repos") or []) if isinstance(r, dict)]
-    repo = _resolve_repo_from_list(repos, args.repo.strip())
+    repo_arg = (args.repo or "").strip()
+    if repo_arg:
+        repo = _resolve_repo_from_list(repos, repo_arg)
+    else:
+        wt_id = os.environ.get("ORCA_WEB_WORKTREE_ID", "").strip()
+        if not wt_id:
+            raise CtlError("--repo is required when ORCA_WEB_WORKTREE_ID is not set")
+        found = _resolve_repo_for_worktree_id(repos, wt_id)
+        if found is None:
+            raise CtlError(f"Could not resolve repository for worktree '{wt_id}'; pass --repo explicitly")
+        repo = found
     branch = (args.branch or args.name or "").strip()
     if not branch:
         raise CtlError("--branch or --name is required")
@@ -288,12 +344,6 @@ def _cmd_worktree_create(client: OrcaCtlClient, args: argparse.Namespace) -> Dic
         payload["base_ref"] = args.base
     rid = quote(str(repo.get("id") or ""), safe="")
     return client.request_json("POST", f"/api/repos/{rid}/worktrees", body=payload)
-
-
-def _cmd_worktree_delete(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]:
-    wid = quote(args.worktree_id, safe="")
-    suffix = "?force=true" if args.force else ""
-    return client.request_json("DELETE", f"/api/worktrees/{wid}{suffix}")
 
 
 def _register_repos_command(subparsers: Any) -> None:
@@ -308,7 +358,7 @@ def _register_dispatch_command(subparsers: Any) -> None:
         epilog=_DISPATCH_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--repo", required=True, help="Target repository ID or name")
+    p.add_argument("--repo", required=False, default=None, help="Target repository ID or name (default: current repo)")
     wt_group = p.add_mutually_exclusive_group()
     wt_group.add_argument("--worktree", default=None, help="Existing worktree ID, name, or branch")
     wt_group.add_argument("--new-worktree", default=None, help="Create a new worktree with this name/branch")
@@ -335,13 +385,24 @@ def _register_sessions_command(subparsers: Any) -> None:
     p.add_argument("--repo", default=None, help="Filter by repository ID or name")
     p.add_argument("--worktree", default=None, help="Filter by worktree ID, name, or branch")
     p.add_argument("--include-archived", action="store_true", help="Include archived sessions")
+    p.add_argument("--all-modes", action="store_true", help="Include non-chat (terminal) sessions")
     p.set_defaults(handler=_cmd_sessions)
 
 
 def _register_status_command(subparsers: Any) -> None:
     p = subparsers.add_parser("status", help="Inspect session status, approvals, and recent messages")
     p.add_argument("session_id", help="Target session ID")
-    p.add_argument("--tail", type=int, default=5, help="Number of recent messages to include (default: 5)")
+    p.add_argument(
+        "--tail",
+        type=int,
+        default=_DEFAULT_STATUS_TAIL,
+        help=f"Number of recent messages to include (default: {_DEFAULT_STATUS_TAIL})",
+    )
+    p.add_argument(
+        "--include-tools",
+        action="store_true",
+        help="Include thinking, tool_use, and tool_result entries",
+    )
     p.set_defaults(handler=_cmd_status)
 
 
@@ -357,22 +418,23 @@ def _register_send_command(subparsers: Any) -> None:
 def _register_worktree_command(subparsers: Any) -> None:
     p = subparsers.add_parser(
         "worktree",
-        help="Create or delete git worktrees in registered repositories",
+        help="Create git worktrees in registered repositories",
         epilog=_SAFETY_NOTE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.set_defaults(_help_parser=p)
     wt_sub = p.add_subparsers(dest="worktree_command")
     p_create = wt_sub.add_parser("create", help="Create a new worktree")
-    p_create.add_argument("--repo", required=True, help="Target repository ID or name")
+    p_create.add_argument(
+        "--repo",
+        required=False,
+        default=None,
+        help="Target repository ID or name (default: current worktree's repo)",
+    )
     p_create.add_argument("--name", default=None, help="Worktree directory name")
     p_create.add_argument("--branch", default=None, help="Branch name (defaults to --name)")
     p_create.add_argument("--base", default=None, help="Base branch or git ref (default: HEAD)")
     p_create.set_defaults(handler=_cmd_worktree_create)
-
-    p_delete = wt_sub.add_parser("delete", help="Delete an existing non-primary worktree")
-    p_delete.add_argument("worktree_id", help="Target worktree ID")
-    p_delete.add_argument("--force", action="store_true", help="Force removal even with uncommitted changes")
-    p_delete.set_defaults(handler=_cmd_worktree_delete)
 
 
 _COMMAND_REGISTRARS: List[Callable[[Any], None]] = [
@@ -413,7 +475,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     handler = getattr(args, "handler", None)
     if handler is None:
-        parser.print_help(sys.stderr)
+        help_parser = getattr(args, "_help_parser", parser)
+        help_parser.print_help(sys.stderr)
         return 2
     base_url = args.url if args.url is not None else os.environ.get("ORCA_WEB_URL", "")
     token = args.token if args.token is not None else os.environ.get("ORCA_WEB_TOKEN", "")
