@@ -387,6 +387,7 @@ export function groupMessagesIntoTurns(messages, { isActiveSession = false } = {
       const chunk = chunks[subIdx];
       const isFinalSub = subIdx === chunks.length - 1;
       const workItems = [];
+      const dispatches = [];
       const notices = [];
       const errors = [];
       const summaries = [];
@@ -394,6 +395,8 @@ export function groupMessagesIntoTurns(messages, { isActiveSession = false } = {
       for (const item of chunk.items) {
         if (item.kind === "error") {
           errors.push(item);
+        } else if (item.kind === "dispatch") {
+          dispatches.push(item);
         } else if (item.kind === "notice") {
           notices.push(item);
         } else if (item.kind === "turn_summary") {
@@ -435,6 +438,7 @@ export function groupMessagesIntoTurns(messages, { isActiveSession = false } = {
         steeredUser: chunk.steeredUser,
         intermediateItems,
         finalMessages,
+        dispatches,
         notices,
         errors,
         turnSummaries: [],

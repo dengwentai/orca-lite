@@ -250,6 +250,12 @@ const chatManager = new ChatManager({
     const catalog = state.health && state.health.available_models;
     return catalog && Array.isArray(catalog[agentType]) ? catalog[agentType] : [];
   },
+  getSessionById(sessionId) {
+    return findSessionById(sessionId);
+  },
+  onOpenSession(sessionId) {
+    openDispatchedSession(sessionId);
+  },
   async onSessionForked(forkedSession) {
     if (!forkedSession || !forkedSession.id) {
       return;
@@ -490,16 +496,21 @@ function getAllSessions() {
   return sessions;
 }
 
-function findSessionById(sessionId) {
+function findSessionEntryById(sessionId) {
   if (!sessionId) {
     return null;
   }
   for (const entry of getAllSessions()) {
     if (entry.session.id === sessionId) {
-      return entry.session;
+      return entry;
     }
   }
   return null;
+}
+
+function findSessionById(sessionId) {
+  const entry = findSessionEntryById(sessionId);
+  return entry ? entry.session : null;
 }
 
 function isSessionVisibleByFilter(session) {
@@ -2059,6 +2070,7 @@ function renderAll() {
 }
 
 function applySessionStatus(sessionId, status, exitCode) {
+  chatManager.syncDispatchCardStatus(sessionId, status);
   let matched = null;
   let prevStatus = null;
   for (const { session } of getAllSessions()) {
@@ -2083,6 +2095,9 @@ function applySessionStatus(sessionId, status, exitCode) {
 function applySessionUpdated(incoming) {
   if (!incoming || !incoming.id) {
     return;
+  }
+  if (incoming.status) {
+    chatManager.syncDispatchCardStatus(incoming.id, incoming.status);
   }
   let matched = null;
   let prevStatus = null;
@@ -2196,6 +2211,7 @@ async function refreshFleet({ reloadInspector = false } = {}) {
     closeModal("close-session-modal");
   }
   renderAll();
+  chatManager.syncAllDispatchCardStatuses();
   if (reloadInspector) {
     await refreshInspectorData();
     if (state.inspector.tab === "files") {
@@ -2386,6 +2402,29 @@ async function selectWorktree(worktreeId, preferredSessionId = null) {
   if (state.inspector.tab === "files") {
     await loadFileExplorerDir("", { force: true });
   }
+}
+
+async function openDispatchedSession(sessionId) {
+  if (!sessionId) {
+    showToast("Dispatched session no longer exists", "error");
+    return;
+  }
+  let entry = findSessionEntryById(sessionId);
+  if (!entry) {
+    try {
+      await refreshFleet();
+    } catch {}
+    entry = findSessionEntryById(sessionId);
+  }
+  if (!entry) {
+    showToast("Dispatched session no longer exists", "error");
+    return;
+  }
+  if (entry.session.archived && !state.showArchived) {
+    state.showArchived = true;
+    saveShowArchivedPref(true);
+  }
+  await selectWorktree(entry.worktree.id, entry.session.id);
 }
 
 async function launchAgent(agentType, { mode = "", command = "", title = "" } = {}) {

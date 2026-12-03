@@ -13,8 +13,9 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sqlite3
 import tempfile
-from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from . import __version__, file_service, git_service
@@ -33,12 +34,14 @@ from .models import (
     NotFoundError,
     OrcaError,
     PermissionMode,
+    Repo,
     SessionMode,
     SessionRecord,
     SessionStatus,
     ValidationError,
     Worktree,
     new_id,
+    resolve_binary,
     utc_now_iso,
 )
 from .pty_manager import DEFAULT_IDLE_THRESHOLD, PtyManager, detect_agents, format_pty_input
@@ -200,6 +203,69 @@ def _require_session(app: OrcaApp, sid: str) -> SessionRecord:
     return rec
 
 
+def _resolve_dispatch_repo(app: OrcaApp, repo_ref: str) -> Repo:
+    repos = app.store.list_repos()
+    avail = ", ".join(r.name for r in repos) if repos else "(none)"
+    for r in repos:
+        if r.id == repo_ref:
+            return r
+    exact_name = [r for r in repos if r.name == repo_ref]
+    if len(exact_name) == 1:
+        return exact_name[0]
+    if len(exact_name) > 1:
+        ids = ", ".join(f"{r.name} ({r.id})" for r in exact_name)
+        raise ValidationError(f"Ambiguous repository '{repo_ref}': {ids}. Available repos: {avail}")
+    lower_ref = repo_ref.lower()
+    ci_name = [r for r in repos if r.name.lower() == lower_ref]
+    if len(ci_name) == 1:
+        return ci_name[0]
+    if len(ci_name) > 1:
+        ids = ", ".join(f"{r.name} ({r.id})" for r in ci_name)
+        raise ValidationError(f"Ambiguous repository '{repo_ref}': {ids}. Available repos: {avail}")
+    raise ValidationError(f"Repository not found: '{repo_ref}'. Available repos: {avail}")
+
+
+def _resolve_dispatch_worktree(worktrees: List[Worktree], repo: Repo, wt_ref: str) -> Worktree:
+    avail = ", ".join(f"{w.name} ({w.branch})" for w in worktrees) if worktrees else "(none)"
+    for w in worktrees:
+        if w.id == wt_ref:
+            return w
+    exact_name = [w for w in worktrees if w.name == wt_ref]
+    if len(exact_name) == 1:
+        return exact_name[0]
+    if len(exact_name) > 1:
+        ids = ", ".join(f"{w.name} ({w.id})" for w in exact_name)
+        raise ValidationError(f"Ambiguous worktree '{wt_ref}' in '{repo.name}': {ids}. Available worktrees: {avail}")
+    exact_branch = [w for w in worktrees if w.branch == wt_ref]
+    if len(exact_branch) == 1:
+        return exact_branch[0]
+    if len(exact_branch) > 1:
+        ids = ", ".join(f"{w.name} ({w.id})" for w in exact_branch)
+        raise ValidationError(f"Ambiguous worktree '{wt_ref}' in '{repo.name}': {ids}. Available worktrees: {avail}")
+    lower_ref = wt_ref.lower()
+    ci_matches = [w for w in worktrees if w.name.lower() == lower_ref or w.branch.lower() == lower_ref]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    if len(ci_matches) > 1:
+        ids = ", ".join(f"{w.name} ({w.id})" for w in ci_matches)
+        raise ValidationError(f"Ambiguous worktree '{wt_ref}' in '{repo.name}': {ids}. Available worktrees: {avail}")
+    raise ValidationError(f"Worktree not found in '{repo.name}': '{wt_ref}'. Available worktrees: {avail}")
+
+
+def _check_dispatch_depth(app: OrcaApp, parent_rec: SessionRecord) -> None:
+    depth = 0
+    cur: Optional[SessionRecord] = parent_rec
+    visited: Set[str] = set()
+    while cur is not None and cur.parent_session_id:
+        if cur.id in visited:
+            raise ValidationError("Dispatch parent cycle detected")
+        visited.add(cur.id)
+        depth += 1
+        if depth >= 2:
+            raise ValidationError("Max dispatch recursion depth (2) reached")
+        cur = app.store.get_session(cur.parent_session_id)
+
+
 def _parse_chat_input(
     payload: Dict[str, Any],
     *,
@@ -246,17 +312,44 @@ class OrcaApp:
         else:
             self.auth_token = None
         self.quiet = quiet
+        self.server_url: str = ""
+        self._bin_dir: str = str((Path(__file__).resolve().parent.parent / "bin").resolve())
         self.event_hub = EventHub()
         self.pty_manager = PtyManager(
             use_tmux=use_tmux,
             idle_threshold=idle_threshold,
             on_status_change=self._on_session_status,
+            control_env_provider=self.build_agent_control_env,
         )
         self.chat_manager = ChatManager(
             store=self.store,
             on_status_change=self._on_session_status,
             on_session_updated=self._on_session_updated,
+            control_env_provider=self.build_agent_control_env,
         )
+
+    def set_server_url(self, host: str, port: int) -> None:
+        clean_host = (host or "").strip()
+        if clean_host in ("", "0.0.0.0", "::", "[::]"):
+            clean_host = "127.0.0.1"
+        elif ":" in clean_host and not clean_host.startswith("["):
+            clean_host = f"[{clean_host}]"
+        self.server_url = f"http://{clean_host}:{int(port)}"
+
+    def build_agent_control_env(self, session_id: str, worktree_id: str) -> Dict[str, str]:
+        if not self.server_url:
+            return {}
+        env: Dict[str, str] = {
+            "ORCA_WEB_URL": self.server_url,
+            "ORCA_WEB_SESSION_ID": session_id,
+            "ORCA_WEB_WORKTREE_ID": worktree_id,
+        }
+        if self.auth_required and self.auth_token:
+            env["ORCA_WEB_TOKEN"] = self.auth_token
+        base_path = os.environ.get("PATH", "")
+        path_parts = [p for p in base_path.split(os.pathsep) if p and p != self._bin_dir]
+        env["PATH"] = f"{self._bin_dir}{os.pathsep}{os.pathsep.join(path_parts)}" if path_parts else self._bin_dir
+        return env
 
     def _on_session_status(
         self,
@@ -510,6 +603,8 @@ class OrcaHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address: Tuple[str, int], app: OrcaApp) -> None:
         self.app = app
         super().__init__(server_address, OrcaRequestHandler)
+        bound_host, bound_port = self.server_address[:2]
+        app.set_server_url(bound_host, bound_port)
 
 
 class OrcaRequestHandler(BaseHTTPRequestHandler):
@@ -1116,8 +1211,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         if command is not None and not isinstance(command, str):
             raise ValidationError("command must be a string")
         title = body.get("title")
-        if title is not None and not isinstance(title, str):
-            raise ValidationError("title must be a string")
+        if title is not None and (not isinstance(title, str) or "\x00" in title):
+            raise ValidationError("title must be a string without null bytes")
         env_overrides = body.get("env")
         if env_overrides is not None and not isinstance(env_overrides, dict):
             raise ValidationError("env must be an object")
@@ -1139,21 +1234,28 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             raise ValidationError(f"Unsupported agent_type: {agent_type}")
 
         permission_mode = (
-            PermissionMode.DEFAULT.value
+            PermissionMode.FULL.value
             if body.get("permission_mode") is None
             else body.get("permission_mode")
         )
         if not isinstance(permission_mode, str) or permission_mode not in _VALID_PERMISSION_MODES:
             raise ValidationError("Invalid permission_mode")
         model = "" if body.get("model") is None else body.get("model")
-        if not isinstance(model, str):
-            raise ValidationError("model must be a string")
+        if not isinstance(model, str) or "\x00" in model:
+            raise ValidationError("model must be a string without null bytes")
         reasoning_effort = "" if body.get("reasoning_effort") is None else body.get("reasoning_effort")
-        if not isinstance(reasoning_effort, str):
-            raise ValidationError("reasoning_effort must be a string")
+        if not isinstance(reasoning_effort, str) or "\x00" in reasoning_effort:
+            raise ValidationError("reasoning_effort must be a string without null bytes")
         provider_sid = "" if body.get("provider_session_id") is None else body.get("provider_session_id")
-        if not isinstance(provider_sid, str):
-            raise ValidationError("provider_session_id must be a string")
+        if not isinstance(provider_sid, str) or "\x00" in provider_sid:
+            raise ValidationError("provider_session_id must be a string without null bytes")
+        raw_ctl = body.get("orca_ctl_enabled")
+        if raw_ctl is None:
+            orca_ctl_enabled = True
+        elif isinstance(raw_ctl, bool):
+            orca_ctl_enabled = raw_ctl
+        else:
+            raise ValidationError("orca_ctl_enabled must be a boolean")
 
         if mode == SessionMode.CHAT.value:
             chat_live = app.chat_manager.create_session(
@@ -1166,6 +1268,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 reasoning_effort=reasoning_effort,
                 provider_session_id=provider_sid,
                 env_overrides=env_overrides,
+                orca_ctl_enabled=orca_ctl_enabled,
             )
             try:
                 app.store.create_session(chat_live.record)
@@ -1190,6 +1293,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             cols=cols,
             rows=rows,
             env_overrides=env_overrides,
+            orca_ctl_enabled=orca_ctl_enabled,
         )
         try:
             app.store.create_session(live.record)
@@ -1206,8 +1310,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         fields: Dict[str, Any] = {}
         if "title" in body and body["title"] is not None:
             new_title = body["title"]
-            if not isinstance(new_title, str) or not new_title.strip():
-                raise ValidationError("title must be a non-empty string")
+            if not isinstance(new_title, str) or not new_title.strip() or "\x00" in new_title:
+                raise ValidationError("title must be a non-empty string without null bytes")
             fields["title"] = new_title.strip()
             fields["title_source"] = "user"
         if "permission_mode" in body and body["permission_mode"] is not None:
@@ -1217,8 +1321,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             fields["permission_mode"] = perm
         if "model" in body and body["model"] is not None:
             model_val = body["model"]
-            if not isinstance(model_val, str):
-                raise ValidationError("model must be a string")
+            if not isinstance(model_val, str) or "\x00" in model_val:
+                raise ValidationError("model must be a string without null bytes")
             fields["model"] = model_val.strip()
         if "reasoning_effort" in body and body["reasoning_effort"] is not None:
             effort_val = body["reasoning_effort"]
@@ -1233,6 +1337,11 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(archived_val, bool):
                 raise ValidationError("archived must be a boolean")
             fields["archived"] = archived_val
+        if "orca_ctl_enabled" in body and body["orca_ctl_enabled"] is not None:
+            ctl_val = body["orca_ctl_enabled"]
+            if not isinstance(ctl_val, bool):
+                raise ValidationError("orca_ctl_enabled must be a boolean")
+            fields["orca_ctl_enabled"] = ctl_val
 
         if existing.mode == SessionMode.CHAT.value:
             chat_live = app.chat_manager.get_or_load(sid) if fields else app.chat_manager.get(sid)
@@ -1241,6 +1350,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             else:
                 summary = app.summarize_session(existing)
         else:
+            if "orca_ctl_enabled" in fields:
+                raise ValidationError("orca_ctl_enabled cannot be changed on terminal sessions")
             pty_live = app.pty_manager.get(sid)
             if fields.get("archived") is True and pty_live is not None:
                 if pty_live.summary().get("status") in (
@@ -1474,6 +1585,209 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
 
         return False
 
+    def _handle_dispatch_api(self, method: str, parts: List[str]) -> bool:
+        if parts != ["api", "dispatch"] or method != "POST":
+            return False
+        app = self._app()
+        body = self._read_json_body()
+
+        raw_repo = body.get("repo")
+        if not isinstance(raw_repo, str) or not raw_repo.strip():
+            repos = app.store.list_repos()
+            avail = ", ".join(r.name for r in repos) if repos else "(none)"
+            raise ValidationError(f"repo is required. Available repos: {avail}")
+        repo = _resolve_dispatch_repo(app, raw_repo.strip())
+
+        raw_prompt = body.get("prompt")
+        if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+            raise ValidationError("prompt is required and must be a non-empty string")
+        prompt = raw_prompt
+
+        raw_wt = body.get("worktree")
+        if raw_wt is not None and not isinstance(raw_wt, str):
+            raise ValidationError("worktree must be a string")
+        wt_ref = raw_wt.strip() if isinstance(raw_wt, str) else ""
+
+        raw_new_wt = body.get("new_worktree")
+        if raw_new_wt is not None and not isinstance(raw_new_wt, str):
+            raise ValidationError("new_worktree must be a string")
+        new_wt_ref = raw_new_wt.strip() if isinstance(raw_new_wt, str) else ""
+
+        if wt_ref and new_wt_ref:
+            raise ValidationError("worktree and new_worktree are mutually exclusive")
+
+        raw_branch = body.get("branch")
+        if raw_branch is not None and not isinstance(raw_branch, str):
+            raise ValidationError("branch must be a string")
+        raw_base = body.get("base_branch") if body.get("base_branch") is not None else body.get("base_ref")
+        if raw_base is not None and not isinstance(raw_base, str):
+            raise ValidationError("base_branch must be a string")
+
+        raw_parent_sid = body.get("parent_session_id")
+        if raw_parent_sid is not None and not isinstance(raw_parent_sid, str):
+            raise ValidationError("parent_session_id must be a string")
+        parent_sid = raw_parent_sid.strip() if isinstance(raw_parent_sid, str) else ""
+        parent_rec: Optional[SessionRecord] = None
+        if parent_sid:
+            parent_rec = app.store.get_session(parent_sid)
+            if parent_rec is not None:
+                _check_dispatch_depth(app, parent_rec)
+            else:
+                parent_sid = ""
+
+        raw_perm = body.get("permission_mode")
+        if raw_perm is not None:
+            if not isinstance(raw_perm, str) or raw_perm not in _VALID_PERMISSION_MODES:
+                raise ValidationError("Invalid permission_mode")
+            permission_mode = raw_perm
+        elif parent_rec is not None:
+            permission_mode = parent_rec.permission_mode
+        else:
+            permission_mode = PermissionMode.FULL.value
+
+        raw_agent = body.get("agent_type")
+        if raw_agent is not None:
+            if not isinstance(raw_agent, str) or raw_agent not in _CHAT_DEFAULT_AGENTS:
+                raise ValidationError("agent_type must be 'claude' or 'codex'")
+            agent_type = raw_agent
+        elif parent_rec is not None and parent_rec.agent_type in _CHAT_DEFAULT_AGENTS:
+            agent_type = parent_rec.agent_type
+        else:
+            agent_type = AgentType.CODEX.value
+
+        model = "" if body.get("model") is None else body.get("model")
+        if not isinstance(model, str) or "\x00" in model:
+            raise ValidationError("model must be a string without null bytes")
+        reasoning_effort = "" if body.get("reasoning_effort") is None else body.get("reasoning_effort")
+        if not isinstance(reasoning_effort, str) or "\x00" in reasoning_effort:
+            raise ValidationError("reasoning_effort must be a string without null bytes")
+        clean_effort = reasoning_effort.strip()
+        if clean_effort and not re.match(r"^[a-zA-Z0-9_-]{1,32}$", clean_effort):
+            raise ValidationError("Invalid reasoning_effort")
+        title = body.get("title")
+        if title is not None and (not isinstance(title, str) or "\x00" in title):
+            raise ValidationError("title must be a string without null bytes")
+        raw_ctl = body.get("orca_ctl_enabled")
+        if raw_ctl is None:
+            orca_ctl_enabled = True
+        elif isinstance(raw_ctl, bool):
+            orca_ctl_enabled = raw_ctl
+        else:
+            raise ValidationError("orca_ctl_enabled must be a boolean")
+        if not resolve_binary(agent_type):
+            raise ValidationError(f"Executable not found on PATH: {agent_type}")
+
+        created_worktree: Optional[Worktree] = None
+        if new_wt_ref:
+            wt_branch = raw_branch.strip() if isinstance(raw_branch, str) and raw_branch.strip() else new_wt_ref
+            wt_base = raw_base.strip() if isinstance(raw_base, str) and raw_base.strip() else "HEAD"
+            wt_name = None if (not (isinstance(raw_branch, str) and raw_branch.strip()) and "/" in new_wt_ref) else new_wt_ref
+            created = git_service.create_worktree(repo.path, wt_branch, base_ref=wt_base, name=wt_name)
+            synced = app.store.sync_worktrees(repo.id, git_service.list_worktrees(repo.path))
+            wt_match = next((w for w in synced if w.path == created["path"]), None)
+            if wt_match is None:
+                wt_match = app.store.create_worktree_record(
+                    repo_id=repo.id,
+                    name=created["name"],
+                    path=created["path"],
+                    branch=created["branch"],
+                    is_main=False,
+                )
+            wt = wt_match
+            created_worktree = wt
+        else:
+            if Path(repo.path).is_dir():
+                try:
+                    worktrees = app.store.sync_worktrees(repo.id, git_service.list_worktrees(repo.path))
+                except OrcaError:
+                    worktrees = app.store.list_worktrees(repo.id)
+            else:
+                worktrees = app.store.list_worktrees(repo.id)
+            if wt_ref:
+                wt = _resolve_dispatch_worktree(worktrees, repo, wt_ref)
+            else:
+                if not worktrees:
+                    raise ValidationError(f"Repository '{repo.name}' has no worktrees")
+                wt = next((w for w in worktrees if w.is_main), worktrees[0])
+
+        created_session_id = ""
+        session_persisted = False
+        try:
+            chat_live = app.chat_manager.create_session(
+                worktree_id=wt.id,
+                cwd=wt.path,
+                agent_type=agent_type,
+                title=title,
+                permission_mode=permission_mode,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                orca_ctl_enabled=orca_ctl_enabled,
+                parent_session_id=parent_sid,
+            )
+            created_session_id = chat_live.record.id
+            app.store.create_session(chat_live.record)
+            session_persisted = True
+            app.broadcast_sessions_changed()
+            _, updated_summary = app.chat_manager.send_message(created_session_id, prompt)
+        except Exception:
+            if created_session_id:
+                app.chat_manager.terminate_session(created_session_id)
+                if session_persisted:
+                    app.store.delete_session(created_session_id)
+            if created_worktree is not None:
+                try:
+                    git_service.remove_worktree(repo.path, created_worktree.path, force=True)
+                except OrcaError:
+                    pass
+                app.store.delete_worktree(created_worktree.id)
+            if session_persisted or created_worktree is not None:
+                app.broadcast_sessions_changed()
+            raise
+
+        if parent_rec is not None and parent_rec.mode == SessionMode.CHAT.value:
+            dispatch_meta = {
+                "child_session_id": updated_summary["id"],
+                "repo_id": repo.id,
+                "repo_name": repo.name,
+                "worktree_id": wt.id,
+                "worktree_name": wt.name,
+                "branch": wt.branch,
+                "agent_type": updated_summary["agent_type"],
+                "model": updated_summary["model"],
+                "title": updated_summary["title"],
+            }
+            try:
+                live_parent = app.chat_manager.get(parent_rec.id)
+                if live_parent is not None:
+                    live_parent.append_message(
+                        role="system",
+                        kind="dispatch",
+                        content=updated_summary["title"],
+                        metadata=dispatch_meta,
+                        status="done",
+                    )
+                else:
+                    app.store.append_chat_message(
+                        session_id=parent_rec.id,
+                        role="system",
+                        kind="dispatch",
+                        content=updated_summary["title"],
+                        metadata=dispatch_meta,
+                        status="done",
+                    )
+            except (sqlite3.IntegrityError, NotFoundError):
+                pass
+
+        self._send_json(
+            HTTPStatus.CREATED,
+            {
+                "session": updated_summary,
+                "worktree": wt.to_dict(),
+                "repo": repo.to_dict(),
+            },
+        )
+        return True
+
     def _dispatch_api(self, method: str, parts: List[str], query: Dict[str, List[str]]) -> None:
         app = self._app()
         if parts == ["api", "health"] and method == "GET":
@@ -1492,6 +1806,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self._handle_dispatch_api(method, parts):
+            return
         if self._handle_repos_api(method, parts):
             return
         if self._handle_worktrees_api(method, parts, query):

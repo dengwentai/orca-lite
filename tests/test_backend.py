@@ -742,6 +742,44 @@ class TestPtyWebSocket(BackendTestBase):
             if sid_shell:
                 self.request("DELETE", f"/api/sessions/{sid_shell}")
 
+    def test_shell_pty_receives_orca_ctl_env_and_url_normalization(self) -> None:
+        self.app.set_server_url("0.0.0.0", self.port)
+        self.assertEqual(self.app.server_url, f"http://127.0.0.1:{self.port}")
+        self.app.set_server_url("::", self.port)
+        self.assertEqual(self.app.server_url, f"http://127.0.0.1:{self.port}")
+        self.app.set_server_url("", self.port)
+        self.assertEqual(self.app.server_url, f"http://127.0.0.1:{self.port}")
+        self.app.set_server_url(self.host, self.port)
+
+        st, _, created = self.request(
+            "POST",
+            "/api/sessions",
+            body={
+                "worktree_id": self.wt_id,
+                "agent_type": "custom",
+                "command": "/bin/sh",
+                "title": "Ctl Shell",
+            },
+        )
+        self.assertEqual(st, 201)
+        sid = created["session"]["id"]
+        self.assertNotIn("ORCA_WEB_TOKEN", created["session"]["env_overrides_json"])
+        ws = RawWSClient(self.host, self.port, f"/ws/sessions/{sid}?token={self.auth_token}")
+        try:
+            ws.send_json(
+                {
+                    "type": "input",
+                    "data": "printf 'URL=%s SID=%s CTL=%s\\n' \"$ORCA_WEB_URL\" \"$ORCA_WEB_SESSION_ID\" \"$(command -v orca-ctl)\"\n",
+                }
+            )
+            out = self._collect_output_until(ws, "bin/orca-ctl", timeout=5.0)
+            self.assertIn(f"URL=http://{self.host}:{self.port}", out)
+            self.assertIn(f"SID={sid}", out)
+            self.assertIn("bin/orca-ctl", out)
+        finally:
+            ws.close()
+            self.request("DELETE", f"/api/sessions/{sid}")
+
 
 class TestSecurityAndHardening(BackendTestBase):
     def _raw_http_request(
