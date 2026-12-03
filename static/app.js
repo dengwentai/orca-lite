@@ -17,6 +17,7 @@ const THEME_STORAGE_KEY = "orca_web_theme";
 const INSPECTOR_WIDTH_STORAGE_KEY = "orca.inspectorWidth";
 const UNREAD_STORAGE_KEY = "orca_web_unread_v1";
 const SHOW_ARCHIVED_STORAGE_KEY = "orca_web_show_archived_v1";
+const SIDEBAR_COLLAPSE_STORAGE_KEY = "orca_web_sidebar_collapse_v1";
 const BASE_DOCUMENT_TITLE = "Orca Web — Offline Agentic IDE";
 const INSPECTOR_MIN_WIDTH = 300;
 const INSPECTOR_MAX_WIDTH = 780;
@@ -40,6 +41,7 @@ const PENCIL_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" 
 const ARCHIVE_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"></rect><path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5"></path><path d="M6.5 8.5h3"></path></svg>`;
 const UNARCHIVE_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"></rect><path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5"></path><path d="M8 11.4V7.6M6.3 9.2L8 7.5l1.7 1.7"></path></svg>`;
 const IMPORT_SVG = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5M5 7l3 3 3-3M2.8 11.5v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3"></path></svg>`;
+const SIDEBAR_CHEVRON_SVG = `<svg class="sidebar-chevron-svg" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.2L8 9.8l3.5-3.6"></path></svg>`;
 const FILE_TAB_SVG = `<svg class="agent-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V14H4z"></path><path d="M9 2v3.5h3.5"></path></svg>`;
 
 const state = {
@@ -90,6 +92,7 @@ const state = {
   eventsHasOpenedOnce: false,
   fleetRefreshTimer: null,
   fleetRefreshSeq: 0,
+  fleetLoaded: false,
   unreadDoneBySession: new Map(),
   lastReadBySession: new Map(),
   unreadPopoverOpen: false,
@@ -100,6 +103,8 @@ const state = {
   confirmActionReturnFocus: null,
   showArchived: false,
   archivingSessionIds: new Set(),
+  collapsedRepoIds: new Set(),
+  collapsedWorktreeIds: new Set(),
 };
 
 function loadShowArchivedPref() {
@@ -155,6 +160,118 @@ function saveUnreadStore() {
 }
 
 loadUnreadStore();
+
+function loadSidebarCollapseStore() {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_COLLAPSE_STORAGE_KEY);
+    if (!raw) {
+      return;
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      if (Array.isArray(parsed.repos)) {
+        for (const id of parsed.repos) {
+          if (typeof id === "string" && id.trim()) {
+            state.collapsedRepoIds.add(id.trim());
+          }
+        }
+      }
+      if (Array.isArray(parsed.worktrees)) {
+        for (const id of parsed.worktrees) {
+          if (typeof id === "string" && id.trim()) {
+            state.collapsedWorktreeIds.add(id.trim());
+          }
+        }
+      }
+    }
+  } catch {}
+}
+
+function saveSidebarCollapseStore() {
+  try {
+    const payload = {
+      repos: Array.from(state.collapsedRepoIds),
+      worktrees: Array.from(state.collapsedWorktreeIds),
+    };
+    window.localStorage.setItem(SIDEBAR_COLLAPSE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {}
+}
+
+function expandSidebarPath({ repoId = "", worktreeId = "", expandSessions = false } = {}) {
+  let changed = false;
+  if (repoId && state.collapsedRepoIds.delete(repoId)) {
+    changed = true;
+  }
+  if (expandSessions && worktreeId && state.collapsedWorktreeIds.delete(worktreeId)) {
+    changed = true;
+  }
+  if (changed) {
+    saveSidebarCollapseStore();
+  }
+  return changed;
+}
+
+function pruneSidebarCollapseState(validRepoIds, validWtIds) {
+  let changed = false;
+  for (const repoId of Array.from(state.collapsedRepoIds)) {
+    if (!validRepoIds.has(repoId)) {
+      state.collapsedRepoIds.delete(repoId);
+      changed = true;
+    }
+  }
+  for (const wtId of Array.from(state.collapsedWorktreeIds)) {
+    if (!validWtIds.has(wtId)) {
+      state.collapsedWorktreeIds.delete(wtId);
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveSidebarCollapseStore();
+  }
+}
+
+function restoreSidebarButtonFocus(selector) {
+  const nextBtn = dom.repoList.querySelector(selector);
+  if (nextBtn && typeof nextBtn.focus === "function") {
+    nextBtn.focus();
+  }
+}
+
+function toggleRepoCollapse(repoId, { restoreFocus = false } = {}) {
+  if (!repoId || state.searchQuery.trim()) {
+    return;
+  }
+  if (state.collapsedRepoIds.has(repoId)) {
+    state.collapsedRepoIds.delete(repoId);
+  } else {
+    state.collapsedRepoIds.add(repoId);
+  }
+  saveSidebarCollapseStore();
+  renderSidebarRepos();
+  if (restoreFocus) {
+    restoreSidebarButtonFocus(`[data-action="toggle-repo-collapse"][data-repo-id="${CSS.escape(repoId)}"]`);
+  }
+}
+
+function toggleWorktreeCollapse(worktreeId, { restoreFocus = false } = {}) {
+  if (!worktreeId || state.searchQuery.trim()) {
+    return;
+  }
+  if (state.collapsedWorktreeIds.has(worktreeId)) {
+    state.collapsedWorktreeIds.delete(worktreeId);
+  } else {
+    state.collapsedWorktreeIds.add(worktreeId);
+  }
+  saveSidebarCollapseStore();
+  renderSidebarRepos();
+  if (restoreFocus) {
+    restoreSidebarButtonFocus(
+      `[data-action="toggle-worktree-collapse"][data-worktree-id="${CSS.escape(worktreeId)}"]`
+    );
+  }
+}
+
+loadSidebarCollapseStore();
 
 const dom = {
   authOverlay: document.getElementById("auth-overlay"),
@@ -730,6 +847,7 @@ function closeAllModals({ force = false } = {}) {
 function lockAuth(errorMessage = "") {
   const wasLocked = state.authLocked;
   state.authLocked = true;
+  state.fleetLoaded = false;
   if (state.fleetRefreshTimer) {
     window.clearTimeout(state.fleetRefreshTimer);
     state.fleetRefreshTimer = null;
@@ -1212,158 +1330,212 @@ function renderSidebarRepos() {
     return;
   }
 
+  const hasSearch = Boolean(state.searchQuery.trim());
   dom.repoList.innerHTML = visibleRepos
     .map((repo) => {
-      const worktreesHtml = (repo.worktrees || [])
-        .map((wt) => {
-          const isActiveWt = wt.id === state.activeWorktreeId;
-          const activeClass = isActiveWt ? " active" : "";
-          const sessions = (wt.sessions || []).filter((s) => isSessionVisibleByFilter(s));
-          const wtStatus = resolveWorktreeStatus(sessions);
-          const dirtyHtml =
-            wt.dirty_count > 0
-              ? `<span class="dirty-badge" title="${wt.dirty_count} modified files">${wt.dirty_count}</span>`
-              : "";
-          const importBtn = `<button type="button" class="icon-btn icon-btn-xs wt-import-btn" data-action="open-import-cli" data-worktree-id="${escapeHtml(wt.id)}" data-branch="${escapeHtml(wt.branch)}" data-testid="import-cli-btn" title="Import existing Claude / Codex CLI sessions">${IMPORT_SVG}</button>`;
-          const deleteBtn = wt.is_main
-            ? ""
-            : `<button type="button" class="icon-btn icon-btn-xs icon-btn-danger wt-delete-btn" data-action="delete-worktree" data-worktree-id="${escapeHtml(wt.id)}" data-branch="${escapeHtml(wt.branch)}" data-testid="worktree-delete-btn-${escapeHtml(wt.id)}" title="Remove worktree">&times;</button>`;
+      const repoWorktrees = repo.worktrees || [];
+      const isRepoCollapsed = !hasSearch && state.collapsedRepoIds.has(repo.id);
+      const repoVisibleSessions = repoWorktrees.flatMap((wt) =>
+        (wt.sessions || []).filter((s) => isSessionVisibleByFilter(s))
+      );
+      const repoHasUnread = repoVisibleSessions.some(
+        (s) => !s.archived && s.mode === "chat" && state.unreadDoneBySession.has(s.id) && s.status !== "needs_input"
+      );
+      const repoStatus = resolveWorktreeStatus(repoVisibleSessions);
+      const repoCollapsedStatusHtml =
+        repoStatus === "needs_input" || repoStatus === "running"
+          ? renderStatusGlyph(repoStatus)
+          : repoHasUnread
+            ? `<span class="unread-dot" title="Finished (unread)"></span>`
+            : "";
+      const repoCollapsedSummaryHtml = isRepoCollapsed
+        ? `<span class="sidebar-collapse-meta" data-testid="repo-collapsed-meta-${escapeHtml(repo.id)}">${repoCollapsedStatusHtml}<span class="sidebar-collapse-count" title="${repoWorktrees.length} worktree(s) · ${repoVisibleSessions.length} session(s)">${repoWorktrees.length}</span></span>`
+        : "";
 
-          const nestedSessionsHtml =
-            sessions.length > 0
-              ? `<div class="worktree-sessions">
-                  ${sessions
-                    .map((s) => {
-                      const isActiveSession = isActiveWt && s.id === state.activeItemId;
-                      const sStatus = s.status || "idle";
-                      const archiveMeta = getArchiveButtonMeta(s);
-                      const isArchived = archiveMeta.isArchived;
-                      const isUnreadDone =
-                        !isArchived && s.mode === "chat" && state.unreadDoneBySession.has(s.id) && sStatus !== "needs_input";
-                      const isRenaming =
-                        state.renaming &&
-                        state.renaming.sessionId === s.id &&
-                        state.renaming.surface === "sidebar";
-                      const effectiveModel = s.model || s.resolved_model || "";
-                      const compactModel = compactModelLabel(effectiveModel, { maxLen: 14, slug: true });
-                      const relTime = formatRelativeTime(s.updated_at || s.created_at);
-                      const metaParts = [];
-                      if (isArchived) {
-                        metaParts.push(`<span class="archived-tag">Archived</span>`);
-                      } else if (sStatus === "needs_input") {
-                        metaParts.push(`<span class="status-text-needs_input">Needs You</span>`);
-                      } else if (isUnreadDone) {
-                        metaParts.push(`<span class="status-text-done">Done</span>`);
-                      }
-                      if (compactModel) {
-                        metaParts.push(escapeHtml(compactModel));
-                      }
-                      if (relTime) {
-                        metaParts.push(escapeHtml(relTime));
-                      }
-                      if (metaParts.length === 0) {
-                        metaParts.push(
-                          `<span class="status-text-${escapeHtml(sStatus)}">${escapeHtml(STATUS_LABEL[sStatus] || sStatus)}</span>`
-                        );
-                      }
-                      const metaBadge = `<span class="nested-session-meta" title="${escapeHtml(effectiveModel || STATUS_LABEL[sStatus] || sStatus)}">${metaParts.join(" · ")}</span>`;
+      const worktreesHtml = isRepoCollapsed
+        ? ""
+        : repoWorktrees
+            .map((wt) => {
+              const isActiveWt = wt.id === state.activeWorktreeId;
+              const activeClass = isActiveWt ? " active" : "";
+              const sessions = (wt.sessions || []).filter((s) => isSessionVisibleByFilter(s));
+              const hasSessions = sessions.length > 0;
+              const isWtCollapsed = !hasSearch && hasSessions && state.collapsedWorktreeIds.has(wt.id);
+              const wtStatus = resolveWorktreeStatus(sessions);
+              const wtHasUnread = sessions.some(
+                (s) =>
+                  !s.archived && s.mode === "chat" && state.unreadDoneBySession.has(s.id) && s.status !== "needs_input"
+              );
+              const wtStatusGlyph =
+                isWtCollapsed && wtStatus !== "needs_input" && wtStatus !== "running" && wtHasUnread
+                  ? `<span class="unread-dot" title="Finished (unread)"></span>`
+                  : renderStatusGlyph(wtStatus);
+              const wtCollapseBtn = hasSessions
+                ? `<button type="button" class="wt-collapse-btn${isWtCollapsed ? " is-collapsed" : ""}" data-action="toggle-worktree-collapse" data-worktree-id="${escapeHtml(wt.id)}" data-testid="worktree-collapse-btn-${escapeHtml(wt.id)}" aria-expanded="${isWtCollapsed ? "false" : "true"}" aria-label="${isWtCollapsed ? "Expand sessions" : "Collapse sessions"}" title="${isWtCollapsed ? "Expand sessions" : "Collapse sessions"}"${hasSearch ? " disabled" : ""}>${SIDEBAR_CHEVRON_SVG}</button>`
+                : `<span class="wt-collapse-spacer" aria-hidden="true"></span>`;
+              const wtSessionCountHtml = isWtCollapsed
+                ? `<span class="wt-session-count" data-testid="worktree-session-count-${escapeHtml(wt.id)}" title="${sessions.length} session(s)">${sessions.length}</span>`
+                : "";
+              const dirtyHtml =
+                wt.dirty_count > 0
+                  ? `<span class="dirty-badge" title="${wt.dirty_count} modified files">${wt.dirty_count}</span>`
+                  : "";
+              const importBtn = `<button type="button" class="icon-btn icon-btn-xs wt-import-btn" data-action="open-import-cli" data-worktree-id="${escapeHtml(wt.id)}" data-branch="${escapeHtml(wt.branch)}" data-testid="import-cli-btn" title="Import existing Claude / Codex CLI sessions">${IMPORT_SVG}</button>`;
+              const deleteBtn = wt.is_main
+                ? ""
+                : `<button type="button" class="icon-btn icon-btn-xs icon-btn-danger wt-delete-btn" data-action="delete-worktree" data-worktree-id="${escapeHtml(wt.id)}" data-branch="${escapeHtml(wt.branch)}" data-testid="worktree-delete-btn-${escapeHtml(wt.id)}" title="Remove worktree">&times;</button>`;
 
-                      const titlePart = isRenaming
-                        ? `<input
-                            type="text"
-                            class="inline-rename-input"
-                            value="${escapeHtml(s.title || s.agent_type)}"
-                            data-rename-session-id="${escapeHtml(s.id)}"
-                            data-testid="rename-session-input"
-                          >`
-                        : `<span
-                            class="nested-session-title"
-                            data-rename-dblclick="${escapeHtml(s.id)}"
-                            data-rename-surface="sidebar"
-                            title="${escapeHtml(s.title || s.agent_type)}"
-                          >${escapeHtml(s.title || s.agent_type)}</span>`;
+              const nestedSessionsHtml =
+                hasSessions && !isWtCollapsed
+                  ? `<div class="worktree-sessions">
+                      ${sessions
+                        .map((s) => {
+                          const isActiveSession = isActiveWt && s.id === state.activeItemId;
+                          const sStatus = s.status || "idle";
+                          const archiveMeta = getArchiveButtonMeta(s);
+                          const isArchived = archiveMeta.isArchived;
+                          const isUnreadDone =
+                            !isArchived &&
+                            s.mode === "chat" &&
+                            state.unreadDoneBySession.has(s.id) &&
+                            sStatus !== "needs_input";
+                          const isRenaming =
+                            state.renaming &&
+                            state.renaming.sessionId === s.id &&
+                            state.renaming.surface === "sidebar";
+                          const effectiveModel = s.model || s.resolved_model || "";
+                          const compactModel = compactModelLabel(effectiveModel, { maxLen: 14, slug: true });
+                          const relTime = formatRelativeTime(s.updated_at || s.created_at);
+                          const metaParts = [];
+                          if (isArchived) {
+                            metaParts.push(`<span class="archived-tag">Archived</span>`);
+                          } else if (sStatus === "needs_input") {
+                            metaParts.push(`<span class="status-text-needs_input">Needs You</span>`);
+                          } else if (isUnreadDone) {
+                            metaParts.push(`<span class="status-text-done">Done</span>`);
+                          }
+                          if (compactModel) {
+                            metaParts.push(escapeHtml(compactModel));
+                          }
+                          if (relTime) {
+                            metaParts.push(escapeHtml(relTime));
+                          }
+                          if (metaParts.length === 0) {
+                            metaParts.push(
+                              `<span class="status-text-${escapeHtml(sStatus)}">${escapeHtml(STATUS_LABEL[sStatus] || sStatus)}</span>`
+                            );
+                          }
+                          const metaBadge = `<span class="nested-session-meta" title="${escapeHtml(effectiveModel || STATUS_LABEL[sStatus] || sStatus)}">${metaParts.join(" · ")}</span>`;
 
-                      return `
-                        <div
-                          role="button"
-                          tabindex="0"
-                          class="nested-session-row${isActiveSession ? " active" : ""}${isUnreadDone ? " is-unread" : ""}${isArchived ? " is-archived" : ""}"
-                          data-action="jump-session"
-                          data-worktree-id="${escapeHtml(wt.id)}"
-                          data-session-id="${escapeHtml(s.id)}"
-                          data-testid="sidebar-session-${escapeHtml(s.id)}"
-                        >
-                          <div class="nested-session-top">
-                            <span class="nested-session-left">
-                              ${isUnreadDone ? `<span class="unread-dot" data-testid="unread-dot-${escapeHtml(s.id)}" title="Finished (unread)"></span>` : renderStatusGlyph(sStatus)}
-                              ${renderAgentIcon(s.agent_type, 12)}
-                              ${titlePart}
-                            </span>
-                            <span class="nested-session-actions">
-                              <button
-                                type="button"
-                                class="icon-btn icon-btn-xs session-archive-btn"
-                                data-action="toggle-archive-session"
-                                data-session-id="${escapeHtml(s.id)}"
-                                data-archived="${isArchived ? "1" : "0"}"
-                                data-testid="sidebar-archive-session-${escapeHtml(s.id)}"
-                                title="${escapeHtml(archiveMeta.title)}"
-                                aria-label="${escapeHtml(archiveMeta.title)}"
-                                ${archiveMeta.disabled ? "disabled" : ""}
-                              >${archiveMeta.icon}</button>
-                              <button
-                                type="button"
-                                class="icon-btn icon-btn-xs session-rename-btn"
-                                data-action="rename-session"
-                                data-session-id="${escapeHtml(s.id)}"
-                                data-surface="sidebar"
-                                data-testid="rename-session-btn"
-                                title="Rename session"
-                              >${PENCIL_SVG}</button>
-                            </span>
-                          </div>
-                          <div class="nested-session-sub">${metaBadge}</div>
-                        </div>
-                      `;
-                    })
-                    .join("")}
-                </div>`
-              : "";
+                          const titlePart = isRenaming
+                            ? `<input
+                                type="text"
+                                class="inline-rename-input"
+                                value="${escapeHtml(s.title || s.agent_type)}"
+                                data-rename-session-id="${escapeHtml(s.id)}"
+                                data-testid="rename-session-input"
+                              >`
+                            : `<span
+                                class="nested-session-title"
+                                data-rename-dblclick="${escapeHtml(s.id)}"
+                                data-rename-surface="sidebar"
+                                title="${escapeHtml(s.title || s.agent_type)}"
+                              >${escapeHtml(s.title || s.agent_type)}</span>`;
 
-          return `
-            <div
-              class="worktree-card${activeClass}"
-              data-action="select-worktree"
-              data-worktree-id="${escapeHtml(wt.id)}"
-              data-testid="worktree-item-${escapeHtml(wt.id)}"
-            >
-              <div class="worktree-row-top">
-                <div class="worktree-info">
-                  ${renderStatusGlyph(wtStatus)}
-                  <span class="worktree-branch" title="${escapeHtml(wt.branch)}">${escapeHtml(wt.branch)}</span>
-                  ${wt.is_main ? `<span class="main-tag">primary</span>` : ""}
+                          return `
+                            <div
+                              role="button"
+                              tabindex="0"
+                              class="nested-session-row${isActiveSession ? " active" : ""}${isUnreadDone ? " is-unread" : ""}${isArchived ? " is-archived" : ""}"
+                              data-action="jump-session"
+                              data-worktree-id="${escapeHtml(wt.id)}"
+                              data-session-id="${escapeHtml(s.id)}"
+                              data-testid="sidebar-session-${escapeHtml(s.id)}"
+                            >
+                              <div class="nested-session-top">
+                                <span class="nested-session-left">
+                                  ${isUnreadDone ? `<span class="unread-dot" data-testid="unread-dot-${escapeHtml(s.id)}" title="Finished (unread)"></span>` : renderStatusGlyph(sStatus)}
+                                  ${renderAgentIcon(s.agent_type, 12)}
+                                  ${titlePart}
+                                </span>
+                                <span class="nested-session-actions">
+                                  <button
+                                    type="button"
+                                    class="icon-btn icon-btn-xs session-archive-btn"
+                                    data-action="toggle-archive-session"
+                                    data-session-id="${escapeHtml(s.id)}"
+                                    data-archived="${isArchived ? "1" : "0"}"
+                                    data-testid="sidebar-archive-session-${escapeHtml(s.id)}"
+                                    title="${escapeHtml(archiveMeta.title)}"
+                                    aria-label="${escapeHtml(archiveMeta.title)}"
+                                    ${archiveMeta.disabled ? "disabled" : ""}
+                                  >${archiveMeta.icon}</button>
+                                  <button
+                                    type="button"
+                                    class="icon-btn icon-btn-xs session-rename-btn"
+                                    data-action="rename-session"
+                                    data-session-id="${escapeHtml(s.id)}"
+                                    data-surface="sidebar"
+                                    data-testid="rename-session-btn"
+                                    title="Rename session"
+                                  >${PENCIL_SVG}</button>
+                                </span>
+                              </div>
+                              <div class="nested-session-sub">${metaBadge}</div>
+                            </div>
+                          `;
+                        })
+                        .join("")}
+                    </div>`
+                  : "";
+
+              return `
+                <div
+                  class="worktree-card${activeClass}${isWtCollapsed ? " is-sessions-collapsed" : ""}"
+                  data-action="select-worktree"
+                  data-worktree-id="${escapeHtml(wt.id)}"
+                  data-testid="worktree-item-${escapeHtml(wt.id)}"
+                >
+                  <div class="worktree-row-top">
+                    <div class="worktree-info">
+                      ${wtCollapseBtn}
+                      ${wtStatusGlyph}
+                      <span class="worktree-branch" title="${escapeHtml(wt.branch)}">${escapeHtml(wt.branch)}</span>
+                      ${wt.is_main ? `<span class="main-tag">primary</span>` : ""}
+                    </div>
+                    <div class="worktree-meta">
+                      ${wtSessionCountHtml}
+                      ${dirtyHtml}
+                      ${importBtn}
+                      ${deleteBtn}
+                    </div>
+                  </div>
+                  ${nestedSessionsHtml}
                 </div>
-                <div class="worktree-meta">
-                  ${dirtyHtml}
-                  ${importBtn}
-                  ${deleteBtn}
-                </div>
-              </div>
-              ${nestedSessionsHtml}
-            </div>
-          `;
-        })
-        .join("");
+              `;
+            })
+            .join("");
 
       return `
-        <div class="repo-block" data-testid="repo-item-${escapeHtml(repo.id)}">
+        <div class="repo-block${isRepoCollapsed ? " is-collapsed" : ""}" data-testid="repo-item-${escapeHtml(repo.id)}">
           <div class="repo-header">
-            <div class="repo-title-wrap">
+            <button
+              type="button"
+              class="repo-title-btn${isRepoCollapsed ? " is-collapsed" : ""}"
+              data-action="toggle-repo-collapse"
+              data-repo-id="${escapeHtml(repo.id)}"
+              data-testid="repo-collapse-btn-${escapeHtml(repo.id)}"
+              aria-expanded="${isRepoCollapsed ? "false" : "true"}"
+              title="${escapeHtml(repo.path)}"
+              ${hasSearch ? "disabled" : ""}
+            >
+              ${SIDEBAR_CHEVRON_SVG}
               <svg class="repo-folder-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.4 1.5h5.2A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2z"></path>
               </svg>
-              <span class="repo-name" title="${escapeHtml(repo.path)}">${escapeHtml(repo.name)}</span>
-            </div>
+              <span class="repo-name">${escapeHtml(repo.name)}</span>
+              ${repoCollapsedSummaryHtml}
+            </button>
             <div class="repo-actions">
               <button
                 type="button"
@@ -1385,7 +1557,7 @@ function renderSidebarRepos() {
               >&times;</button>
             </div>
           </div>
-          <div class="worktree-list">${worktreesHtml}</div>
+          ${isRepoCollapsed ? "" : `<div class="worktree-list">${worktreesHtml}</div>`}
         </div>
       `;
     })
@@ -1520,6 +1692,16 @@ function focusInlineRenameInput() {
 }
 
 function startInlineRename(sessionId, surface) {
+  if (surface === "sidebar") {
+    const entry = findSessionEntryById(sessionId);
+    if (entry) {
+      expandSidebarPath({
+        repoId: entry.repo.id,
+        worktreeId: entry.worktree.id,
+        expandSessions: true,
+      });
+    }
+  }
   state.renaming = { sessionId, surface, cancelling: false };
   renderSidebarRepos();
   renderSessionTabs();
@@ -2174,7 +2356,11 @@ function applySessionUpdated(incoming) {
 
 function reconcileSelection() {
   const allWorktrees = getAllWorktrees();
+  const validRepoIds = new Set(state.repos.map((r) => r.id));
   const validWtIds = new Set(allWorktrees.map((e) => e.worktree.id));
+  if (state.fleetLoaded) {
+    pruneSidebarCollapseState(validRepoIds, validWtIds);
+  }
 
   for (const wtId of Array.from(state.openFilesByWorktree.keys())) {
     if (!validWtIds.has(wtId)) {
@@ -2237,6 +2423,7 @@ async function refreshFleet({ reloadInspector = false } = {}) {
   const prevActiveWorktreeId = state.activeWorktreeId;
   const prevStatusById = new Map(getAllSessions().map(({ session }) => [session.id, session.status]));
   state.repos = data.repos || [];
+  state.fleetLoaded = true;
   reconcileSelection();
   syncUnreadWithFleet(prevStatusById);
   if (state.pendingCloseSessionId && !state.closingSession && !findSessionById(state.pendingCloseSessionId)) {
@@ -2402,6 +2589,14 @@ async function selectWorktree(worktreeId, preferredSessionId = null) {
   const changed = state.activeWorktreeId !== worktreeId;
   const prevActiveId = changed ? null : state.activeItemId;
   state.activeWorktreeId = worktreeId;
+  const activeCtx = getActiveContext();
+  if (activeCtx) {
+    expandSidebarPath({
+      repoId: activeCtx.repo.id,
+      worktreeId,
+      expandSessions: Boolean(preferredSessionId),
+    });
+  }
   const sessions = getActiveWorktreeSessions();
 
   if (preferredSessionId && sessions.some((s) => s.id === preferredSessionId)) {
@@ -2484,6 +2679,11 @@ async function launchAgent(agentType, { mode = "", command = "", title = "" } = 
     const created = res.session;
     await refreshFleet();
     if (created && created.id) {
+      expandSidebarPath({
+        repoId: ctx.repo.id,
+        worktreeId: ctx.worktree.id,
+        expandSessions: true,
+      });
       state.activeSessionId = created.id;
       state.activeItemId = created.id;
       ensureItemVisible(created.id, { companionId: prevActiveId });
@@ -3112,6 +3312,22 @@ function bindSidebarEvents() {
       return;
     }
     const action = actionEl.dataset.action;
+
+    if (action === "toggle-repo-collapse") {
+      event.stopPropagation();
+      toggleRepoCollapse(actionEl.dataset.repoId, {
+        restoreFocus: document.activeElement === actionEl,
+      });
+      return;
+    }
+
+    if (action === "toggle-worktree-collapse") {
+      event.stopPropagation();
+      toggleWorktreeCollapse(actionEl.dataset.worktreeId, {
+        restoreFocus: document.activeElement === actionEl,
+      });
+      return;
+    }
 
     if (action === "open-add-repo") {
       openModal("add-repo-modal");
