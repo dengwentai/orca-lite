@@ -305,14 +305,35 @@ class OrcaApp:
             use_tmux=use_tmux,
             idle_threshold=idle_threshold,
             on_status_change=self._on_session_status,
-            control_env_provider=self.build_agent_control_env,
         )
         self.chat_manager = ChatManager(
             store=self.store,
             on_status_change=self._on_session_status,
             on_session_updated=self._on_session_updated,
             control_env_provider=self.build_agent_control_env,
+            orca_ctl_enabled_provider=self.is_orca_ctl_enabled,
         )
+
+    def is_orca_ctl_enabled(self) -> bool:
+        return _parse_bool(self.store.get_setting("orca_ctl_enabled", "1"), default=True)
+
+    def get_settings(self) -> Dict[str, Any]:
+        return {"orca_ctl_enabled": self.is_orca_ctl_enabled()}
+
+    def update_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        changed = False
+        for key, val in updates.items():
+            if key == "orca_ctl_enabled":
+                if not isinstance(val, bool):
+                    raise ValidationError("orca_ctl_enabled must be a boolean")
+                self.store.set_setting("orca_ctl_enabled", "1" if val else "0")
+                changed = True
+            else:
+                raise ValidationError(f"Unsupported setting: {key}")
+        settings = self.get_settings()
+        if changed:
+            self.event_hub.broadcast({"type": "settings_updated", "settings": settings})
+        return settings
 
     def set_server_url(self, host: str, port: int) -> None:
         clean_host = (host or "").strip()
@@ -323,7 +344,7 @@ class OrcaApp:
         self.server_url = f"http://{clean_host}:{int(port)}"
 
     def build_agent_control_env(self, session_id: str, worktree_id: str) -> Dict[str, str]:
-        if not self.server_url:
+        if not self.server_url or not self.is_orca_ctl_enabled():
             return {}
         env: Dict[str, str] = {
             "ORCA_WEB_URL": self.server_url,
@@ -1232,13 +1253,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         provider_sid = "" if body.get("provider_session_id") is None else body.get("provider_session_id")
         if not isinstance(provider_sid, str) or "\x00" in provider_sid:
             raise ValidationError("provider_session_id must be a string without null bytes")
-        raw_ctl = body.get("orca_ctl_enabled")
-        if raw_ctl is None:
-            orca_ctl_enabled = True
-        elif isinstance(raw_ctl, bool):
-            orca_ctl_enabled = raw_ctl
-        else:
-            raise ValidationError("orca_ctl_enabled must be a boolean")
 
         if mode == SessionMode.CHAT.value:
             chat_live = app.chat_manager.create_session(
@@ -1251,7 +1265,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 reasoning_effort=reasoning_effort,
                 provider_session_id=provider_sid,
                 env_overrides=env_overrides,
-                orca_ctl_enabled=orca_ctl_enabled,
             )
             try:
                 app.store.create_session(chat_live.record)
@@ -1276,7 +1289,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             cols=cols,
             rows=rows,
             env_overrides=env_overrides,
-            orca_ctl_enabled=orca_ctl_enabled,
         )
         try:
             app.store.create_session(live.record)
@@ -1317,11 +1329,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(archived_val, bool):
                 raise ValidationError("archived must be a boolean")
             fields["archived"] = archived_val
-        if "orca_ctl_enabled" in body and body["orca_ctl_enabled"] is not None:
-            ctl_val = body["orca_ctl_enabled"]
-            if not isinstance(ctl_val, bool):
-                raise ValidationError("orca_ctl_enabled must be a boolean")
-            fields["orca_ctl_enabled"] = ctl_val
 
         if existing.mode == SessionMode.CHAT.value:
             chat_live = app.chat_manager.get_or_load(sid) if fields else app.chat_manager.get(sid)
@@ -1330,8 +1337,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             else:
                 summary = app.summarize_session(existing)
         else:
-            if "orca_ctl_enabled" in fields:
-                raise ValidationError("orca_ctl_enabled cannot be changed on terminal sessions")
             pty_live = app.pty_manager.get(sid)
             if fields.get("archived") is True and pty_live is not None:
                 if pty_live.summary().get("status") in (
@@ -1643,13 +1648,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         title = body.get("title")
         if title is not None and (not isinstance(title, str) or "\x00" in title):
             raise ValidationError("title must be a string without null bytes")
-        raw_ctl = body.get("orca_ctl_enabled")
-        if raw_ctl is None:
-            orca_ctl_enabled = True
-        elif isinstance(raw_ctl, bool):
-            orca_ctl_enabled = raw_ctl
-        else:
-            raise ValidationError("orca_ctl_enabled must be a boolean")
         if not resolve_binary(agent_type):
             raise ValidationError(f"Executable not found on PATH: {agent_type}")
 
@@ -1697,7 +1695,6 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 permission_mode=permission_mode,
                 model=model,
                 reasoning_effort=reasoning_effort,
-                orca_ctl_enabled=orca_ctl_enabled,
                 parent_session_id=parent_sid,
             )
             created_session_id = chat_live.record.id
@@ -1764,6 +1761,12 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         )
         return True
 
+    def _handle_patch_settings(self) -> None:
+        app = self._app()
+        body = self._read_json_body()
+        updated = app.update_settings(body)
+        self._send_json(HTTPStatus.OK, {"settings": updated})
+
     def _dispatch_api(self, method: str, parts: List[str], query: Dict[str, List[str]]) -> None:
         app = self._app()
         if parts == ["api", "health"] and method == "GET":
@@ -1778,8 +1781,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     "cli_capabilities": probe_cli_capabilities(force_refresh=refresh),
                     "available_models": discover_available_models(app.store, force_refresh=refresh),
                     "gateway_env": inspect_gateway_env(),
+                    "settings": app.get_settings(),
                 },
             )
+            return
+
+        if parts == ["api", "settings"] and method == "PATCH":
+            self._handle_patch_settings()
             return
 
         if self._handle_dispatch_api(method, parts):

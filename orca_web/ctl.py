@@ -204,8 +204,6 @@ def _cmd_dispatch(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, 
         payload["permission_mode"] = args.permission
     if args.title:
         payload["title"] = args.title
-    if args.no_orca_ctl:
-        payload["orca_ctl_enabled"] = False
     if not args.no_parent:
         parent_sid = os.environ.get("ORCA_WEB_SESSION_ID", "").strip()
         if parent_sid:
@@ -328,7 +326,6 @@ def _register_dispatch_command(subparsers: Any) -> None:
     p.add_argument("--title", default=None, help="Explicit session title")
     p.add_argument("--prompt", default=None, help="Initial prompt text")
     p.add_argument("--prompt-file", default=None, help="Read initial prompt from file (use '-' for stdin)")
-    p.add_argument("--no-orca-ctl", action="store_true", help="Disable orca-ctl injection in the dispatched session")
     p.add_argument("--no-parent", action="store_true", help="Do not link to ORCA_WEB_SESSION_ID parent")
     p.set_defaults(handler=_cmd_dispatch)
 

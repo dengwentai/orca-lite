@@ -199,7 +199,6 @@ class SessionRecord:
     pending_fork_session_id: str = ""
     pending_fork_resume_at: str = ""
     archived: bool = False
-    orca_ctl_enabled: bool = True
     parent_session_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:

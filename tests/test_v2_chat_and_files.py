@@ -1111,6 +1111,10 @@ class TestV2NativeDiscoveryFilesAndMigration(V2BackendTestBase):
                 ).fetchall()
             }
             self.assertNotIn("diff_notes", tables)
+            self.assertIn("app_settings", tables)
+            self.assertEqual(store1.get_setting("orca_ctl_enabled", "1"), "1")
+            store1.set_setting("orca_ctl_enabled", "0")
+            self.assertEqual(store1.get_setting("orca_ctl_enabled", "1"), "0")
             migrated = store1.get_session("s1")
             self.assertIsNotNone(migrated)
             assert migrated is not None
@@ -1118,7 +1122,6 @@ class TestV2NativeDiscoveryFilesAndMigration(V2BackendTestBase):
             self.assertEqual(migrated.permission_mode, "full")
             self.assertEqual(migrated.title_source, "default")
             self.assertEqual(migrated.updated_at, "2026-01-01T00:00:00Z")
-            self.assertTrue(migrated.orca_ctl_enabled)
             self.assertEqual(migrated.parent_session_id, "")
 
             msg = store1.append_chat_message("s1", "user", "text", "hello migrated")
@@ -5609,6 +5612,8 @@ args = sys.argv[1:]
 if args == ["--version"]:
     print("2.1.302 (Claude Code)", flush=True)
     sys.exit(0)
+if "--include-partial-messages" not in args:
+    sys.exit(0)
 
 def record(entry):
     with open(LOG, "a", encoding="utf-8") as fh:
@@ -5669,20 +5674,12 @@ def record(entry):
     with open(LOG, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry) + "\\n")
 
-record({{
-    "kind": "spawn",
-    "ORCA_WEB_URL": os.environ.get("ORCA_WEB_URL"),
-    "ORCA_WEB_SESSION_ID": os.environ.get("ORCA_WEB_SESSION_ID"),
-    "ORCA_WEB_WORKTREE_ID": os.environ.get("ORCA_WEB_WORKTREE_ID"),
-    "ORCA_WEB_TOKEN": os.environ.get("ORCA_WEB_TOKEN"),
-    "PATH": os.environ.get("PATH", ""),
-}})
-
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
 tid = "thr_ctl_1"
+spawn_logged = False
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -5690,7 +5687,19 @@ for raw in sys.stdin:
     msg = json.loads(raw)
     method = msg.get("method")
     rpc_id = msg.get("id")
-    if method in ("thread/start", "thread/resume"):
+    if method == "model/list":
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"data": []}}}})
+    elif method in ("thread/start", "thread/resume"):
+        if not spawn_logged:
+            spawn_logged = True
+            record({{
+                "kind": "spawn",
+                "ORCA_WEB_URL": os.environ.get("ORCA_WEB_URL"),
+                "ORCA_WEB_SESSION_ID": os.environ.get("ORCA_WEB_SESSION_ID"),
+                "ORCA_WEB_WORKTREE_ID": os.environ.get("ORCA_WEB_WORKTREE_ID"),
+                "ORCA_WEB_TOKEN": os.environ.get("ORCA_WEB_TOKEN"),
+                "PATH": os.environ.get("PATH", ""),
+            }})
         record({{"kind": method, "params": msg.get("params") or {{}}}})
         emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"thread": {{"id": tid, "model": "gpt-5.4"}}}}}})
     elif method == "initialize":
@@ -5706,12 +5715,16 @@ for raw in sys.stdin:
         os.environ["ORCA_WEB_URL"] = "http://leaked.invalid:1"
         os.environ["ORCA_WEB_TOKEN"] = "leaked-token"
 
-        bad_st, _, _ = self.request(
-            "POST",
-            "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "claude", "orca_ctl_enabled": "yes"},
-        )
-        self.assertEqual(bad_st, 400)
+        st_h1, _, health1 = self.request("GET", "/api/health")
+        self.assertEqual(st_h1, 200)
+        self.assertEqual(health1["settings"], {"orca_ctl_enabled": True})
+
+        bad_st1, _, _ = self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": "yes"})
+        self.assertEqual(bad_st1, 400)
+        bad_st2, _, _ = self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": 1})
+        self.assertEqual(bad_st2, 400)
+        bad_st3, _, _ = self.request("PATCH", "/api/settings", body={"unknown_key": True})
+        self.assertEqual(bad_st3, 400)
 
         st_cl, _, cl_created = self.request(
             "POST",
@@ -5722,19 +5735,14 @@ for raw in sys.stdin:
         cl_sess = cl_created["session"]
         cl_sid = cl_sess["id"]
         self.assertEqual(cl_sess["permission_mode"], "full")
-        self.assertTrue(cl_sess["orca_ctl_enabled"])
+        self.assertNotIn("orca_ctl_enabled", cl_sess)
         self.assertEqual(cl_sess["parent_session_id"], "")
-
-        bad_patch, _, _ = self.request(
-            "PATCH",
-            f"/api/sessions/{cl_sid}",
-            body={"orca_ctl_enabled": 1},
-        )
-        self.assertEqual(bad_patch, 400)
 
         bin_dir = str((Path(__file__).resolve().parent.parent / "bin").resolve())
         expected_url = f"http://{self.host}:{self.port}"
+        ws_events = RawWSClient(self.host, self.port, f"/ws/events?token={self.auth_token}")
         ws_cl = RawWSClient(self.host, self.port, f"/ws/chat/{cl_sid}?token={self.auth_token}")
+        cl_off_sid = ""
         fork_sid = ""
         try:
             ws_cl.recv_json(timeout=3.0)
@@ -5743,27 +5751,60 @@ for raw in sys.stdin:
             self.drain_until(ws_cl, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
 
             st_off, _, off_body = self.request(
-                "PATCH", f"/api/sessions/{cl_sid}", body={"orca_ctl_enabled": False}
+                "PATCH", "/api/settings", body={"orca_ctl_enabled": False}
             )
             self.assertEqual(st_off, 200)
-            self.assertFalse(off_body["session"]["orca_ctl_enabled"])
+            self.assertEqual(off_body["settings"], {"orca_ctl_enabled": False})
+            off_evs = self.drain_until(
+                ws_events,
+                lambda m, _: m.get("type") == "settings_updated"
+                and m.get("settings") == {"orca_ctl_enabled": False},
+                timeout=3.0,
+            )
+            self.assertTrue(
+                any(ev.get("type") == "settings_updated" for ev in off_evs),
+                "PATCH /api/settings must broadcast settings_updated",
+            )
+            _, _, health_off = self.request("GET", "/api/health")
+            self.assertEqual(health_off["settings"], {"orca_ctl_enabled": False})
+            self.assertEqual(self.app.build_agent_control_env(cl_sid, self.wt_id), {})
 
             st_m2, _, _ = self.request("POST", f"/api/sessions/{cl_sid}/messages", body={"text": "Turn 2"})
             self.assertEqual(st_m2, 202)
             self.drain_until(ws_cl, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
 
+            st_cl_off, _, cl_off_created = self.request(
+                "POST",
+                "/api/sessions",
+                body={"worktree_id": self.wt_id, "agent_type": "claude"},
+            )
+            self.assertEqual(st_cl_off, 201)
+            cl_off_sid = cl_off_created["session"]["id"]
+            ws_cl_off = RawWSClient(self.host, self.port, f"/ws/chat/{cl_off_sid}?token={self.auth_token}")
+            try:
+                ws_cl_off.recv_json(timeout=3.0)
+                st_m3, _, _ = self.request(
+                    "POST", f"/api/sessions/{cl_off_sid}/messages", body={"text": "Turn while off"}
+                )
+                self.assertEqual(st_m3, 202)
+                self.drain_until(
+                    ws_cl_off, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0
+                )
+            finally:
+                ws_cl_off.close()
+
             st_fork, _, fork_body = self.request("POST", f"/api/sessions/{cl_sid}/fork", body={})
             self.assertEqual(st_fork, 201)
             fork_sess = fork_body["session"]
             fork_sid = fork_sess["id"]
-            self.assertFalse(fork_sess["orca_ctl_enabled"])
+            self.assertNotIn("orca_ctl_enabled", fork_sess)
             self.assertEqual(fork_sess["parent_session_id"], "")
 
-            st_fork_on, _, fork_on_body = self.request(
-                "PATCH", f"/api/sessions/{fork_sid}", body={"orca_ctl_enabled": True}
+            st_on, _, on_body = self.request(
+                "PATCH", "/api/settings", body={"orca_ctl_enabled": True}
             )
-            self.assertEqual(st_fork_on, 200)
-            self.assertTrue(fork_on_body["session"]["orca_ctl_enabled"])
+            self.assertEqual(st_on, 200)
+            self.assertEqual(on_body["settings"], {"orca_ctl_enabled": True})
 
             ws_fork = RawWSClient(self.host, self.port, f"/ws/chat/{fork_sid}?token={self.auth_token}")
             try:
@@ -5800,8 +5841,12 @@ for raw in sys.stdin:
             self.assertEqual(cl_spawns[2]["ORCA_WEB_URL"], expected_url)
             self.assertEqual(cl_spawns[2]["ORCA_WEB_SESSION_ID"], fork_sid)
         finally:
+            ws_events.close()
             ws_cl.close()
+            self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": True})
             self.request("DELETE", f"/api/sessions/{cl_sid}")
+            if cl_off_sid:
+                self.request("DELETE", f"/api/sessions/{cl_off_sid}")
             if fork_sid:
                 self.request("DELETE", f"/api/sessions/{fork_sid}")
 
@@ -5814,7 +5859,7 @@ for raw in sys.stdin:
         cx_sess = cx_created["session"]
         cx_sid = cx_sess["id"]
         self.assertEqual(cx_sess["permission_mode"], "full")
-        self.assertTrue(cx_sess["orca_ctl_enabled"])
+        self.assertNotIn("orca_ctl_enabled", cx_sess)
 
         ws_cx = RawWSClient(self.host, self.port, f"/ws/chat/{cx_sid}?token={self.auth_token}")
         try:
@@ -5824,9 +5869,13 @@ for raw in sys.stdin:
             self.drain_until(ws_cx, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
 
             st_cx_off, _, _ = self.request(
-                "PATCH", f"/api/sessions/{cx_sid}", body={"orca_ctl_enabled": False}
+                "PATCH", "/api/settings", body={"orca_ctl_enabled": False}
             )
             self.assertEqual(st_cx_off, 200)
+            st_cx_perm, _, _ = self.request(
+                "PATCH", f"/api/sessions/{cx_sid}", body={"permission_mode": "read_only"}
+            )
+            self.assertEqual(st_cx_perm, 200)
 
             st_c2, _, _ = self.request("POST", f"/api/sessions/{cx_sid}/messages", body={"text": "Codex 2"})
             self.assertEqual(st_c2, 202)
@@ -5862,6 +5911,7 @@ for raw in sys.stdin:
             self.assertIsNone(cx_spawns[1]["ORCA_WEB_TOKEN"])
         finally:
             ws_cx.close()
+            self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": True})
             self.request("DELETE", f"/api/sessions/{cx_sid}")
 
     def test_orca_ctl_cli_dispatch_cross_repo_proxy_bypass_depth_and_worktree(self) -> None:
@@ -6018,7 +6068,7 @@ for raw in sys.stdin:
             self.assertTrue(Path(wt_created["path"]).is_dir())
             self.assertEqual(child1["permission_mode"], "full")
             self.assertEqual(child1["parent_session_id"], parent_sid)
-            self.assertTrue(child1["orca_ctl_enabled"])
+            self.assertNotIn("orca_ctl_enabled", child1)
 
             deadline = time.monotonic() + 6.0
             while time.monotonic() < deadline:
@@ -6151,12 +6201,11 @@ for raw in sys.stdin:
                 "worktree_id": self.wt_id,
                 "agent_type": "custom",
                 "command": f"/bin/sh -c 'env > {env_out}; sleep 1'",
-                "orca_ctl_enabled": False,
             },
         )
         self.assertEqual(st_pty, 201)
         pty_sid = pty_body["session"]["id"]
-        self.assertFalse(pty_body["session"]["orca_ctl_enabled"])
+        self.assertNotIn("orca_ctl_enabled", pty_body["session"])
         try:
             deadline = time.monotonic() + 4.0
             while time.monotonic() < deadline and not env_out.is_file():
@@ -6164,13 +6213,8 @@ for raw in sys.stdin:
             dumped = env_out.read_text(encoding="utf-8") if env_out.is_file() else ""
             self.assertNotIn("ORCA_WEB_TOKEN=", dumped)
             self.assertNotIn("ORCA_WEB_URL=", dumped)
-
-            st_patch, _, _ = self.request(
-                "PATCH",
-                f"/api/sessions/{pty_sid}",
-                body={"orca_ctl_enabled": True},
-            )
-            self.assertEqual(st_patch, 400)
+            self.assertNotIn("ORCA_WEB_SESSION_ID=", dumped)
+            self.assertNotIn(self.app._bin_dir, dumped)
         finally:
             self.request("DELETE", f"/api/sessions/{pty_sid}")
 
@@ -6244,7 +6288,13 @@ for raw in sys.stdin:
             argv = exec_adapter._build_argv()
             self.assertTrue(any(a.startswith("developer_instructions=") for a in argv))
             self.assertTrue(any(a.startswith("shell_environment_policy.set.ORCA_WEB_URL=") for a in argv))
+            self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": False})
+            exec_adapter_off = CodexExecAdapter(cx_live, env_overrides=cx_live.adapter_env_overrides())
+            argv_off = exec_adapter_off._build_argv()
+            self.assertFalse(any(a.startswith("developer_instructions=") for a in argv_off))
+            self.assertFalse(any(a.startswith("shell_environment_policy.set.ORCA_WEB_URL=") for a in argv_off))
         finally:
+            self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": True})
             self.request("DELETE", f"/api/sessions/{cx_sid}")
 
         st_null, _, null_body = self.request(
@@ -6292,7 +6342,7 @@ for raw in sys.stdin:
         st_on, _, on_body = self.request(
             "POST",
             "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "claude", "orca_ctl_enabled": True},
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
         )
         self.assertEqual(st_on, 201)
         sid_on = on_body["session"]["id"]
@@ -6300,7 +6350,7 @@ for raw in sys.stdin:
         st_off, _, off_body = self.request(
             "POST",
             "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "claude", "orca_ctl_enabled": False},
+            body={"worktree_id": self.wt_id, "agent_type": "claude"},
         )
         self.assertEqual(st_off, 201)
         sid_off = off_body["session"]["id"]
@@ -6313,14 +6363,6 @@ for raw in sys.stdin:
             self.assertIn("Usage: /ctl", empty_body["error"])
             _, _, msgs_after_empty = self.request("GET", f"/api/sessions/{sid_on}/messages")
             self.assertEqual(msgs_after_empty["messages"], [])
-
-            st_dis, _, dis_body = self.request(
-                "POST", f"/api/sessions/{sid_off}/messages", body={"text": "/ctl list repos"}
-            )
-            self.assertEqual(st_dis, 400)
-            self.assertIn("orca-ctl is disabled", dis_body["error"])
-            _, _, msgs_after_dis = self.request("GET", f"/api/sessions/{sid_off}/messages")
-            self.assertEqual(msgs_after_dis["messages"], [])
 
             st_send, _, sent_body = self.request(
                 "POST",
@@ -6359,6 +6401,19 @@ for raw in sys.stdin:
             )
             self.assertFalse(sent_lines[0].startswith("/"))
 
+            st_disable, _, _ = self.request(
+                "PATCH", "/api/settings", body={"orca_ctl_enabled": False}
+            )
+            self.assertEqual(st_disable, 200)
+
+            st_dis, _, dis_body = self.request(
+                "POST", f"/api/sessions/{sid_off}/messages", body={"text": "/ctl list repos"}
+            )
+            self.assertEqual(st_dis, 400)
+            self.assertIn("orca-ctl is disabled", dis_body["error"])
+            _, _, msgs_after_dis = self.request("GET", f"/api/sessions/{sid_off}/messages")
+            self.assertEqual(msgs_after_dis["messages"], [])
+
             st_nonctl, _, _ = self.request(
                 "POST",
                 f"/api/sessions/{sid_off}/messages",
@@ -6374,6 +6429,7 @@ for raw in sys.stdin:
             lines2 = [json.loads(l)["content"] for l in received_log.read_text().splitlines() if l.strip()]
             self.assertEqual(lines2[2], "/ctlfoo normal text")
         finally:
+            self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": True})
             self.request("DELETE", f"/api/sessions/{sid_on}")
             self.request("DELETE", f"/api/sessions/{sid_off}")
 

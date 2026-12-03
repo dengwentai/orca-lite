@@ -96,7 +96,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             argv.extend(["--model", rec.model])
         if rec.reasoning_effort:
             argv.extend(["--effort", rec.reasoning_effort])
-        if rec.orca_ctl_enabled and self._env_overrides.get("ORCA_WEB_URL"):
+        if self._session.is_orca_ctl_enabled() and self._env_overrides.get("ORCA_WEB_URL"):
             argv.extend(["--append-system-prompt", ORCA_CTL_NATIVE_HINT])
         if rec.pending_fork_session_id:
             argv.extend(["--resume", rec.pending_fork_session_id, "--fork-session"])

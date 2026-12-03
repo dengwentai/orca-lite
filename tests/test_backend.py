@@ -742,7 +742,7 @@ class TestPtyWebSocket(BackendTestBase):
             if sid_shell:
                 self.request("DELETE", f"/api/sessions/{sid_shell}")
 
-    def test_shell_pty_receives_orca_ctl_env_and_url_normalization(self) -> None:
+    def test_shell_pty_does_not_receive_orca_ctl_env_and_url_normalization(self) -> None:
         self.app.set_server_url("0.0.0.0", self.port)
         self.assertEqual(self.app.server_url, f"http://127.0.0.1:{self.port}")
         self.app.set_server_url("::", self.port)
@@ -750,6 +750,11 @@ class TestPtyWebSocket(BackendTestBase):
         self.app.set_server_url("", self.port)
         self.assertEqual(self.app.server_url, f"http://127.0.0.1:{self.port}")
         self.app.set_server_url(self.host, self.port)
+
+        self.assertEqual(
+            self.app.build_agent_control_env("s1", "w1").get("ORCA_WEB_URL"),
+            f"http://{self.host}:{self.port}",
+        )
 
         st, _, created = self.request(
             "POST",
@@ -763,19 +768,18 @@ class TestPtyWebSocket(BackendTestBase):
         )
         self.assertEqual(st, 201)
         sid = created["session"]["id"]
+        self.assertNotIn("orca_ctl_enabled", created["session"])
         self.assertNotIn("ORCA_WEB_TOKEN", created["session"]["env_overrides_json"])
         ws = RawWSClient(self.host, self.port, f"/ws/sessions/{sid}?token={self.auth_token}")
         try:
             ws.send_json(
                 {
                     "type": "input",
-                    "data": "printf 'URL=%s SID=%s CTL=%s\\n' \"$ORCA_WEB_URL\" \"$ORCA_WEB_SESSION_ID\" \"$(command -v orca-ctl)\"\n",
+                    "data": "printf 'URL=[%s] SID=[%s] TOK=[%s] %s%s\\n' \"$ORCA_WEB_URL\" \"$ORCA_WEB_SESSION_ID\" \"$ORCA_WEB_TOKEN\" \"PTY_\" \"DONE\"\n",
                 }
             )
-            out = self._collect_output_until(ws, "bin/orca-ctl", timeout=5.0)
-            self.assertIn(f"URL=http://{self.host}:{self.port}", out)
-            self.assertIn(f"SID={sid}", out)
-            self.assertIn("bin/orca-ctl", out)
+            out = self._collect_output_until(ws, "PTY_DONE", timeout=5.0)
+            self.assertIn("URL=[] SID=[] TOK=[] PTY_DONE", out)
         finally:
             ws.close()
             self.request("DELETE", f"/api/sessions/{sid}")

@@ -61,6 +61,7 @@ class ChatSession:
         on_session_updated: Optional[SessionUpdatedCallback] = None,
         env_overrides: Optional[Dict[str, str]] = None,
         control_env_provider: Optional[ControlEnvProvider] = None,
+        orca_ctl_enabled_provider: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.record = record
         self.store = store
@@ -68,6 +69,7 @@ class ChatSession:
         self.exit_code: Optional[int] = None
         self._env_overrides = dict(env_overrides or {})
         self._control_env_provider = control_env_provider
+        self._orca_ctl_enabled_provider = orca_ctl_enabled_provider
         self._on_status_change = on_status_change
         self._on_session_updated = on_session_updated
         self._lock = threading.Lock()
@@ -251,13 +253,18 @@ class ChatSession:
         if fields:
             self.update_record_fields(**fields)
 
+    def is_orca_ctl_enabled(self) -> bool:
+        if self._orca_ctl_enabled_provider is not None:
+            return bool(self._orca_ctl_enabled_provider())
+        return True
+
     def adapter_env_overrides(self) -> Dict[str, str]:
         with self._lock:
             rec = self.record
             merged = dict(self._env_overrides)
         for key in ORCA_CTL_ENV_KEYS:
             merged.pop(key, None)
-        if not rec.orca_ctl_enabled or self._control_env_provider is None:
+        if not self.is_orca_ctl_enabled() or self._control_env_provider is None:
             return merged
         control_env = self._control_env_provider(rec.id, rec.worktree_id)
         if not control_env:
@@ -291,10 +298,6 @@ class ChatSession:
                 ("permission_mode" in fields and fields["permission_mode"] != rec.permission_mode)
                 or ("model" in fields and fields["model"] != rec.model)
                 or ("reasoning_effort" in fields and fields["reasoning_effort"] != rec.reasoning_effort)
-                or (
-                    "orca_ctl_enabled" in fields
-                    and bool(fields["orca_ctl_enabled"]) != bool(rec.orca_ctl_enabled)
-                )
             )
             is_idle = self.status == SessionStatus.IDLE
         self.update_record_fields(**fields)
@@ -490,15 +493,10 @@ class ChatSession:
                     raise ConflictError("A turn is already in progress; steer or stop it first")
                 needs_auto_title = self.record.title_source == "default"
                 was_archived = bool(self.record.archived)
-                effective_ctl_enabled = bool(
-                    setting_updates.get("orca_ctl_enabled", self.record.orca_ctl_enabled)
-                    if setting_updates
-                    else self.record.orca_ctl_enabled
-                )
 
             adapter_text, title_text, _ = rewrite_ctl_command(
                 text,
-                orca_ctl_enabled=effective_ctl_enabled,
+                orca_ctl_enabled=self.is_orca_ctl_enabled(),
             )
             resolved_attachments = self._resolve_attachments(attachment_ids)
             if not cleaned and not resolved_attachments:
@@ -561,10 +559,9 @@ class ChatSession:
                 if self.status != SessionStatus.RUNNING:
                     raise ConflictError("Session is not running; send a normal message instead")
                 adapter = self._adapter
-                ctl_enabled = bool(self.record.orca_ctl_enabled)
             if adapter is None:
                 raise ConflictError("Session is not running; send a normal message instead")
-            adapter_text, _, _ = rewrite_ctl_command(text, orca_ctl_enabled=ctl_enabled)
+            adapter_text, _, _ = rewrite_ctl_command(text, orca_ctl_enabled=self.is_orca_ctl_enabled())
             resolved_attachments = self._resolve_attachments(attachment_ids)
             if not cleaned and not resolved_attachments:
                 raise ValidationError("Message text or attachments are required")
@@ -835,11 +832,13 @@ class ChatManager:
         on_status_change: Optional[StatusCallback] = None,
         on_session_updated: Optional[SessionUpdatedCallback] = None,
         control_env_provider: Optional[ControlEnvProvider] = None,
+        orca_ctl_enabled_provider: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._store = store
         self._on_status_change = on_status_change
         self._on_session_updated = on_session_updated
         self._control_env_provider = control_env_provider
+        self._orca_ctl_enabled_provider = orca_ctl_enabled_provider
         self._lock = threading.Lock()
         self._sessions: Dict[str, ChatSession] = {}
 
@@ -856,7 +855,6 @@ class ChatManager:
         env_overrides: Optional[Dict[str, str]] = None,
         check_binary: bool = True,
         title_source: Optional[str] = None,
-        orca_ctl_enabled: bool = True,
         parent_session_id: str = "",
     ) -> ChatSession:
         if not os.path.isdir(cwd):
@@ -896,7 +894,6 @@ class ChatManager:
             permission_mode=permission_mode,
             title_source=resolved_title_source,
             updated_at=now,
-            orca_ctl_enabled=bool(orca_ctl_enabled),
             parent_session_id=parent_session_id.strip(),
         )
         session = ChatSession(
@@ -906,6 +903,7 @@ class ChatManager:
             on_session_updated=self._on_session_updated,
             env_overrides=clean_env,
             control_env_provider=self._control_env_provider,
+            orca_ctl_enabled_provider=self._orca_ctl_enabled_provider,
         )
         with self._lock:
             self._sessions[record.id] = session
@@ -930,6 +928,7 @@ class ChatManager:
             on_status_change=self._on_status_change,
             on_session_updated=self._on_session_updated,
             control_env_provider=self._control_env_provider,
+            orca_ctl_enabled_provider=self._orca_ctl_enabled_provider,
         )
         with self._lock:
             raced = self._sessions.get(session_id)
@@ -1122,7 +1121,6 @@ class ChatManager:
                 fork_parent_session_id=parent_rec.id,
                 pending_fork_session_id=pending_fork_sid,
                 pending_fork_resume_at=pending_fork_resume_at,
-                orca_ctl_enabled=parent_rec.orca_ctl_enabled,
             )
 
             created_in_db = False
@@ -1165,6 +1163,7 @@ class ChatManager:
                     on_session_updated=self._on_session_updated,
                     env_overrides=parent_env,
                     control_env_provider=self._control_env_provider,
+                    orca_ctl_enabled_provider=self._orca_ctl_enabled_provider,
                 )
                 with self._lock:
                     self._sessions[new_rec.id] = forked_session

@@ -12,11 +12,20 @@ const ORCA_CTL_SLASH_COMMAND = {
 };
 
 export class ChatAutocompleteController {
-  constructor({ inputEl, mentionMenuEl, slashMenuEl, getSession, isDisposed, onResizeInput } = {}) {
+  constructor({
+    inputEl,
+    mentionMenuEl,
+    slashMenuEl,
+    getSession,
+    isOrcaCtlEnabled,
+    isDisposed,
+    onResizeInput,
+  } = {}) {
     this.inputEl = inputEl || null;
     this.mentionMenuEl = mentionMenuEl || null;
     this.slashMenuEl = slashMenuEl || null;
     this.getSession = typeof getSession === "function" ? getSession : () => ({});
+    this.isOrcaCtlEnabled = typeof isOrcaCtlEnabled === "function" ? isOrcaCtlEnabled : () => true;
     this.isDisposed = typeof isDisposed === "function" ? isDisposed : () => false;
     this.onResizeInput = typeof onResizeInput === "function" ? onResizeInput : () => {};
 
@@ -391,9 +400,8 @@ export class ChatAutocompleteController {
   }
 
   getAvailableSlashCommands() {
-    const session = this.getSession();
     const base = Array.isArray(this.slashState.allCommands) ? this.slashState.allCommands : [];
-    const includeCtl = this.slashState.trigger === "/" && session.orca_ctl_enabled !== false;
+    const includeCtl = this.slashState.trigger === "/" && Boolean(this.isOrcaCtlEnabled());
     if (!includeCtl) {
       return base;
     }

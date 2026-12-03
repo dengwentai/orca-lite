@@ -1094,6 +1094,7 @@ body {
 
 .footer-utility-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
@@ -1118,6 +1119,31 @@ body {
   background: var(--bg-sidebar-hover);
   border-color: var(--border);
   color: var(--text);
+}
+
+.footer-ctl-btn {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 0 6px;
+  border-color: var(--border);
+  white-space: nowrap;
+}
+
+.footer-ctl-btn.is-on {
+  border-color: var(--ai-violet-border);
+  background: var(--ai-violet-bg);
+  color: var(--ai-violet);
+}
+
+.footer-ctl-btn.is-on:hover:not(:disabled) {
+  border-color: var(--ai-violet);
+  background: var(--ai-violet-bg);
+  color: var(--ai-violet);
+}
+
+.footer-ctl-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .agent-status-strip {
@@ -4906,12 +4932,8 @@ body.is-resizing-inspector * {
   color: var(--working);
 }
 
-.chat-perm-wrap[data-perm="plan"] {
+.chat-perm-wrap[data-perm="read_only"] {
   color: var(--ai-violet);
-}
-
-.chat-perm-wrap[data-perm="acceptEdits"] {
-  color: var(--green);
 }
 
 .perm-shield-svg {
@@ -4952,52 +4974,6 @@ body.is-resizing-inspector * {
 .chat-perm-select option {
   background: var(--bg-card);
   color: var(--text);
-}
-
-.chat-ctl-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 550;
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.chat-ctl-toggle:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-  color: var(--text);
-}
-
-.chat-ctl-toggle.is-on {
-  border-color: var(--ai-violet-border);
-  background: var(--ai-violet-bg);
-  color: var(--ai-violet);
-}
-
-.chat-ctl-toggle.is-on:hover:not(:disabled) {
-  border-color: var(--ai-violet);
-  background: var(--ai-violet-bg);
-  color: var(--ai-violet);
-}
-
-.chat-ctl-toggle:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.chat-ctl-svg {
-  flex-shrink: 0;
 }
 
 .chat-context-pill {

@@ -80,6 +80,13 @@ export const api = {
     return request(refresh ? "/api/health?refresh=1" : "/api/health");
   },
 
+  updateSettings(payload) {
+    return request("/api/settings", {
+      method: "PATCH",
+      body: payload,
+    });
+  },
+
   listRepos() {
     return request("/api/repos");
   },
@@ -162,7 +169,7 @@ export const api = {
 
   updateSession(
     sessionId,
-    { title, permission_mode, model, reasoning_effort, archived, orca_ctl_enabled } = {}
+    { title, permission_mode, model, reasoning_effort, archived } = {}
   ) {
     const body = {};
     if (title !== undefined) {
@@ -179,9 +186,6 @@ export const api = {
     }
     if (archived !== undefined) {
       body.archived = Boolean(archived);
-    }
-    if (orca_ctl_enabled !== undefined) {
-      body.orca_ctl_enabled = Boolean(orca_ctl_enabled);
     }
     return request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: "PATCH",
