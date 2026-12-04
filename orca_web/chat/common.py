@@ -5,24 +5,21 @@ import json
 import os
 from pathlib import Path
 import re
-import select
-import signal
-import subprocess
-import threading
-import time
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .. import __version__
-from ..models import (
-    ORCA_CTL_ENV_KEYS,
-    Attachment,
-    SessionStatus,
-    ValidationError,
-)
+from ..models import Attachment, SessionStatus, ValidationError
+from .codex_items import _extract_codex_item_payload
+from .process import _BaseChatAdapter
 
 StatusCallback = Callable[[str, str, SessionStatus, Optional[int]], None]
 SessionUpdatedCallback = Callable[[Dict[str, Any]], None]
 ControlEnvProvider = Callable[[str, str, str], Dict[str, str]]
+
+_CTL_COMMAND_RE = re.compile(r"^\s*/ctl(?:\s+([\s\S]*))?$", re.IGNORECASE)
+_LEADING_MENTION_RE = re.compile(r"^(?:@\S+\s+)+")
+_REASONING_HEADLINE_RE = re.compile(r"^\s*\*\*([^*\n]+?)\*\*\s*$")
+_MAX_TOOL_OUTPUT_BYTES = 131072
+_MAX_TOOL_DIFF_CHARS = 32768
 
 
 def orca_ctl_skill_path() -> str:
@@ -40,9 +37,6 @@ def build_orca_ctl_pointer(skill_path: Optional[str] = None) -> str:
     )
 
 
-_CTL_COMMAND_RE = re.compile(r"^\s*/ctl(?:\s+([\s\S]*))?$", re.IGNORECASE)
-
-
 def rewrite_ctl_command(text: str, *, orca_ctl_enabled: bool) -> Tuple[str, str, bool]:
     match = _CTL_COMMAND_RE.match(text or "")
     if not match:
@@ -55,72 +49,6 @@ def rewrite_ctl_command(text: str, *, orca_ctl_enabled: bool) -> Tuple[str, str,
     skill_path = orca_ctl_skill_path()
     adapter_text = f"[orca-ctl] Read `{skill_path}` and use `orca-ctl` to handle this request:\n{body}"
     return adapter_text, body, True
-
-_STRIPPED_ENV_KEYS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE", *ORCA_CTL_ENV_KEYS)
-_LEADING_MENTION_RE = re.compile(r"^(?:@\S+\s+)+")
-_REASONING_HEADLINE_RE = re.compile(r"^\s*\*\*([^*\n]+?)\*\*\s*$")
-
-_COLLAB_ACTION_LABELS: Dict[str, Tuple[str, str]] = {
-    "spawnAgent": ("spawn", "Spawn"),
-    "spawn_agent": ("spawn", "Spawn"),
-    "sendInput": ("send", "Message"),
-    "send_input": ("send", "Message"),
-    "sendMessage": ("send", "Message"),
-    "send_message": ("send", "Message"),
-    "followupTask": ("send", "Follow-up"),
-    "followup_task": ("send", "Follow-up"),
-    "resumeAgent": ("resume", "Resume"),
-    "resume_agent": ("resume", "Resume"),
-    "wait": ("wait", "Wait"),
-    "waitAgent": ("wait", "Wait"),
-    "wait_agent": ("wait", "Wait"),
-    "closeAgent": ("close", "Close"),
-    "close_agent": ("close", "Close"),
-    "interruptAgent": ("interrupt", "Interrupt"),
-    "interrupt_agent": ("interrupt", "Interrupt"),
-    "listAgents": ("list", "List"),
-    "list_agents": ("list", "List"),
-}
-
-_CODEX_ITEM_TYPE_MAP: Dict[str, str] = {
-    "CommandExecution": "commandExecution",
-    "command_execution": "commandExecution",
-    "FileChange": "fileChange",
-    "file_change": "fileChange",
-    "McpToolCall": "mcpToolCall",
-    "mcp_tool_call": "mcpToolCall",
-    "DynamicToolCall": "dynamicToolCall",
-    "dynamic_tool_call": "dynamicToolCall",
-    "WebSearch": "webSearch",
-    "web_search": "webSearch",
-    "ImageView": "imageView",
-    "image_view": "imageView",
-    "CollabAgentToolCall": "collabAgentToolCall",
-    "collab_agent_tool_call": "collabAgentToolCall",
-    "SubAgentActivity": "subAgentActivity",
-    "sub_agent_activity": "subAgentActivity",
-    "Reasoning": "reasoning",
-    "Plan": "plan",
-    "AgentMessage": "agentMessage",
-    "agent_message": "agentMessage",
-    "UserMessage": "userMessage",
-    "user_message": "userMessage",
-    "ContextCompaction": "contextCompaction",
-    "context_compaction": "contextCompaction",
-}
-
-_CODEX_FIELD_KEY_MAP: Dict[str, str] = {
-    "aggregated_output": "aggregatedOutput",
-    "exit_code": "exitCode",
-    "command_actions": "commandActions",
-    "receiver_thread_ids": "receiverThreadIds",
-    "agents_states": "agentsStates",
-    "agent_thread_id": "agentThreadId",
-    "agent_path": "agentPath",
-    "reasoning_effort": "reasoningEffort",
-    "content_items": "contentItems",
-    "summary_text": "summary",
-}
 
 
 def derive_session_title(text: str, attachments: Optional[List[Attachment]] = None) -> str:
@@ -147,15 +75,6 @@ def derive_session_title(text: str, attachments: Optional[List[Attachment]] = No
     if last_space >= 36:
         clipped = clipped[:last_space].rstrip()
     return f"{clipped}…"
-
-
-def _build_agent_env(env_overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    env = os.environ.copy()
-    for key in _STRIPPED_ENV_KEYS:
-        env.pop(key, None)
-    if env_overrides:
-        env.update(env_overrides)
-    return env
 
 
 def _relativize_tool_path(raw_path: Any, cwd: str) -> Optional[str]:
@@ -227,27 +146,6 @@ def _extract_reasoning_headline(text: str) -> str:
             if headline:
                 return headline
     return ""
-
-
-def _normalize_codex_rollout_item(raw: Dict[str, Any]) -> Dict[str, Any]:
-    if not isinstance(raw, dict):
-        return {}
-    source = raw
-    unwrapped_type = ""
-    if "type" not in raw and len(raw) == 1:
-        only_key, only_val = next(iter(raw.items()))
-        if isinstance(only_val, dict) and only_key in _CODEX_ITEM_TYPE_MAP:
-            unwrapped_type = _CODEX_ITEM_TYPE_MAP[only_key]
-            source = only_val
-    normalized: Dict[str, Any] = {}
-    for key, val in source.items():
-        mapped_key = _CODEX_FIELD_KEY_MAP.get(key, key)
-        if mapped_key not in normalized or key == mapped_key:
-            normalized[mapped_key] = val
-    raw_type = unwrapped_type or str(normalized.get("type") or "")
-    if raw_type:
-        normalized["type"] = _CODEX_ITEM_TYPE_MAP.get(raw_type, raw_type)
-    return normalized
 
 
 def _extract_subagent_tool_meta(tool_name: str, tool_input: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -323,10 +221,6 @@ def _summarize_tool_call(tool_name: str, tool_input: Dict[str, Any], cwd: str = 
     return tool_name
 
 
-_MAX_TOOL_OUTPUT_BYTES = 131072
-_MAX_TOOL_DIFF_CHARS = 32768
-
-
 def _truncate_tool_output(text: str, max_bytes: int = _MAX_TOOL_OUTPUT_BYTES) -> Tuple[str, bool]:
     if not text:
         return "", False
@@ -382,83 +276,57 @@ def _match_question_answers(
     return matched
 
 
-def _build_subagent_activity_card_meta(
-    call_id: str,
-    cwd: str,
-    *,
-    agent_tid: str = "",
-    agent_path: str = "",
-    nickname: str = "",
-    act_kind: str = "",
-    model: str = "",
-    effort: str = "",
-) -> Tuple[str, Dict[str, Any]]:
-    base_name = agent_path.rsplit("/", 1)[-1].strip() if agent_path else ""
-    role = nickname or base_name or "Subagent"
-    title = nickname or base_name or agent_path or "Subagent"
-    tool_input = {
-        k: v
-        for k, v in (
-            ("kind", act_kind),
-            ("agentThreadId", agent_tid),
-            ("agentPath", agent_path),
-            ("agentNickname", nickname),
-            ("model", model),
-            ("reasoningEffort", effort),
-        )
-        if v
-    }
-    extra: Dict[str, Any] = {
-        "tool_use_id": call_id,
-        "item_id": call_id,
-        "is_subagent": True,
-        "subagent_action": "spawn",
-        "subagent_role": role,
-        "subagent_title": title,
-        "subagent_activity": act_kind.lower() if act_kind else "started",
-    }
-    for k, v in (("subagent_path", agent_path), ("subagent_model", model), ("subagent_effort", effort)):
-        if v:
-            extra[k] = v
-    if agent_tid:
-        extra["receiver_thread_ids"] = [agent_tid]
-    return title, _build_tool_metadata("subAgentActivity", tool_input, cwd, title, extra)
+def _extract_claude_parent_tool_use_id(obj: Dict[str, Any]) -> str:
+    raw = obj.get("parent_tool_use_id") or obj.get("parentToolUseID")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else ""
 
 
-def _patch_subagent_card_meta(
-    meta: Dict[str, Any],
+def _extract_claude_envelope_meta(
+    obj: Dict[str, Any],
+    message: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, bool, str, Dict[str, Any]]:
+    parent_id = _extract_claude_parent_tool_use_id(obj)
+    is_sidechain = bool(obj.get("isSidechain") or parent_id)
+    msg_dict = message if isinstance(message, dict) else {}
+    raw_uuid = obj.get("uuid") or msg_dict.get("uuid")
+    uuid_str = "" if is_sidechain else (raw_uuid.strip() if isinstance(raw_uuid, str) and raw_uuid.strip() else "")
+    base_meta: Dict[str, Any] = {}
+    if parent_id:
+        base_meta["parent_tool_use_id"] = parent_id
+    elif uuid_str:
+        base_meta["provider_uuid"] = uuid_str
+    return parent_id, is_sidechain, uuid_str, base_meta
+
+
+def _sum_claude_usage_tokens(usage: Dict[str, Any]) -> int:
+    return (
+        int(usage.get("input_tokens") or 0)
+        + int(usage.get("cache_creation_input_tokens") or 0)
+        + int(usage.get("cache_read_input_tokens") or 0)
+        + int(usage.get("output_tokens") or 0)
+    )
+
+
+def _format_turn_summary_content(
+    duration_ms: Any = None,
+    cost_usd: Any = None,
     *,
-    agent_path: str = "",
-    nickname: str = "",
-    agent_name: str = "",
-    model: str = "",
-    effort: str = "",
-    activity: str = "",
-    agent_tid: str = "",
-    patch_title: bool = False,
-) -> bool:
-    changed = False
-    if activity and meta.get("subagent_activity") != activity:
-        meta["subagent_activity"] = activity
-        changed = True
-    for key, val in (("subagent_path", agent_path), ("subagent_model", model), ("subagent_effort", effort)):
-        if val and not meta.get(key):
-            meta[key] = val
-            changed = True
-    label = nickname or agent_name
-    if label and meta.get("subagent_role") in ("", "Spawn", "Subagent"):
-        meta["subagent_role"] = label
-        changed = True
-    if patch_title and label and meta.get("subagent_title") in ("", "Spawn subagent", "Subagent"):
-        meta["subagent_title"] = label
-        changed = True
-    if agent_tid:
-        rids = list(meta.get("receiver_thread_ids") or [])
-        if agent_tid not in rids:
-            rids.append(agent_tid)
-            meta["receiver_thread_ids"] = rids
-            changed = True
-    return changed
+    is_interrupted: bool = False,
+    is_error: bool = False,
+    fail_overrides_stats: bool = False,
+) -> str:
+    if is_interrupted:
+        return "Turn interrupted"
+    if fail_overrides_stats and is_error:
+        return "Turn failed"
+    parts: List[str] = []
+    if isinstance(duration_ms, (int, float)):
+        parts.append(f"{duration_ms / 1000.0:.2f}s")
+    if isinstance(cost_usd, (int, float)):
+        parts.append(f"${cost_usd:.4f}")
+    if parts:
+        return " · ".join(parts)
+    return "Turn failed" if is_error else "Turn completed"
 
 
 def _build_claude_tool_use_meta(
@@ -746,118 +614,6 @@ def _extract_text_blocks(content: Any) -> str:
     return ""
 
 
-def _extract_command_action_types(item: Dict[str, Any]) -> List[str]:
-    raw_actions = item.get("commandActions")
-    if raw_actions is None:
-        raw_actions = item.get("command_actions")
-    if not isinstance(raw_actions, list):
-        return []
-    action_types: List[str] = []
-    for act in raw_actions:
-        if isinstance(act, dict):
-            atype = str(act.get("type") or "").strip()
-        elif isinstance(act, str):
-            atype = act.strip()
-        else:
-            atype = ""
-        if atype and atype not in action_types:
-            action_types.append(atype)
-    return action_types
-
-
-def _summarize_collab_item(
-    item: Dict[str, Any],
-    cwd: str,
-    item_id: str,
-    is_completed: bool,
-) -> Tuple[str, str, Dict[str, Any]]:
-    tool_raw = str(item.get("tool") or "spawnAgent").strip()
-    action_key, action_label = _COLLAB_ACTION_LABELS.get(tool_raw, (tool_raw.lower(), tool_raw))
-    is_subagent = action_key == "spawn"
-    prompt = str(item.get("prompt") or "").strip()
-    model = str(item.get("model") or "").strip()
-    effort = str(item.get("reasoningEffort") or item.get("reasoning_effort") or "").strip()
-    raw_receivers = item.get("receiverThreadIds")
-    if raw_receivers is None:
-        raw_receivers = item.get("receiver_thread_ids")
-    receivers = [str(r).strip() for r in (raw_receivers or []) if isinstance(r, str) and r.strip()]
-    raw_states = (
-        item.get("agentsStates")
-        if isinstance(item.get("agentsStates"), dict)
-        else (item.get("agents_states") if isinstance(item.get("agents_states"), dict) else {})
-    )
-    states_list: List[Dict[str, str]] = []
-    output_lines: List[str] = []
-    for tid, st in raw_states.items():
-        if not isinstance(st, dict):
-            continue
-        st_status = str(st.get("status") or "").strip()
-        st_msg = str(st.get("message") or "").strip()
-        states_list.append({"thread_id": str(tid), "status": st_status, "message": st_msg})
-        if st_msg:
-            output_lines.append(f"[{st_status or 'done'}] {st_msg}")
-        elif st_status:
-            output_lines.append(f"[{st_status}] {tid}")
-    tool_input: Dict[str, Any] = {"tool": tool_raw}
-    if prompt:
-        tool_input["prompt"] = prompt
-    if model:
-        tool_input["model"] = model
-    if receivers:
-        tool_input["receiverThreadIds"] = receivers
-    extra: Dict[str, Any] = {
-        "tool_use_id": item_id,
-        "item_id": item_id,
-        "is_subagent": is_subagent,
-        "subagent_action": action_key,
-    }
-    if receivers:
-        extra["receiver_thread_ids"] = receivers
-    if states_list:
-        extra["subagent_states"] = states_list
-    if output_lines:
-        extra["output"] = "\n\n".join(output_lines)
-
-    if is_subagent:
-        if prompt:
-            title_text = _compact_single_line(prompt, limit=90)
-        elif receivers:
-            noun = "subagent" if len(receivers) == 1 else "subagents"
-            title_text = f"{action_label} {len(receivers)} {noun}"
-        else:
-            title_text = f"{action_label} subagent"
-        summary = f"{action_label}: {title_text}" if prompt else title_text
-        extra["subagent_role"] = action_label
-        extra["subagent_title"] = title_text
-        if model:
-            extra["subagent_model"] = model
-        if effort:
-            extra["subagent_effort"] = effort
-        if prompt:
-            extra["subagent_prompt"] = prompt
-        return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra)
-
-    if action_key == "send":
-        summary = (
-            f"Send input to subagent: {_compact_single_line(prompt, limit=70)}"
-            if prompt
-            else "Send input to subagent"
-        )
-    else:
-        summary = {
-            "wait": "Wait for subagents",
-            "close": "Close subagent",
-            "resume": "Resume subagent",
-            "list": "List subagents",
-            "interrupt": "Interrupt subagent",
-        }.get(action_key, f"{action_label} subagent")
-    if not output_lines and action_key == "wait" and (
-        is_completed or str(item.get("status") or "").strip().lower() in ("completed", "done")
-    ):
-        extra["output"] = "Finished waiting"
-    return "tool_use", summary, _build_tool_metadata("collabAgentToolCall", tool_input, cwd, summary, extra)
-
-
 def _summarize_codex_item_data(
     item: Dict[str, Any],
     cwd: str,
@@ -865,452 +621,44 @@ def _summarize_codex_item_data(
     allow_empty_text: bool = False,
     is_completed: bool = False,
 ) -> Tuple[str, str, Dict[str, Any]]:
-    itype = str(item.get("type") or "")
-    if itype == "commandExecution":
-        raw_cmd = item.get("command") or ""
-        cmd = " ".join(str(x) for x in raw_cmd) if isinstance(raw_cmd, list) else str(raw_cmd)
-        summary = _summarize_tool_call("commandExecution", {"command": cmd})
-        extra: Dict[str, Any] = {}
-        raw_out = None
-        if isinstance(item.get("aggregatedOutput"), str):
-            raw_out = item["aggregatedOutput"]
-        elif isinstance(item.get("output"), str):
-            raw_out = item["output"]
-        if raw_out is not None:
-            _attach_truncated_output(extra, raw_out)
-        if item.get("exitCode") is not None:
-            extra["exit_code"] = item["exitCode"]
-        action_types = _extract_command_action_types(item)
-        if action_types:
-            extra["command_actions"] = action_types
-        return "tool_use", summary, _build_tool_metadata("commandExecution", {"command": cmd}, cwd, summary, extra)
-    if itype == "fileChange":
-        changes = item.get("changes") if isinstance(item.get("changes"), list) else []
-        summary = _summarize_tool_call("fileChange", {"changes": changes}, cwd=cwd)
-        extra = {}
-        if isinstance(item.get("output"), str):
-            _attach_truncated_output(extra, item["output"])
-        return (
-            "tool_use",
-            summary,
-            _build_tool_metadata("fileChange", {"changes": changes}, cwd, summary, extra or None),
-        )
-    if itype in ("mcpToolCall", "dynamicToolCall"):
-        tool_name = str(item.get("tool") or item.get("name") or itype)
-        args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
-        summary = _summarize_tool_call(tool_name, args, cwd=cwd)
-        extra = {"server": item.get("server", "")} if itype == "mcpToolCall" else {}
-        if item.get("error"):
-            err_val = item["error"]
-            err_str = (
-                err_val.get("message")
-                if isinstance(err_val, dict) and err_val.get("message")
-                else (err_val if isinstance(err_val, str) else json.dumps(err_val, separators=(",", ":")))
-            )
-            _attach_truncated_output(extra, str(err_str))
-            extra["is_error"] = True
-        elif "result" in item:
-            res = item["result"]
-            raw_out = res if isinstance(res, str) else json.dumps(res, separators=(",", ":"))
-            _attach_truncated_output(extra, raw_out)
-        elif isinstance(item.get("contentItems"), list):
-            _attach_truncated_output(extra, _extract_text_blocks(item.get("contentItems")))
-        return "tool_use", summary, _build_tool_metadata(tool_name, args, cwd, summary, extra)
-    if itype == "collabAgentToolCall":
-        return _summarize_collab_item(item, cwd, item_id, is_completed)
-    if itype == "webSearch":
-        query = str(item.get("query") or "").strip()
-        summary = f"Web search: {_compact_single_line(query, limit=80)}" if query else "Web search"
-        extra_ws: Dict[str, Any] = {}
-        action = item.get("action")
-        raw_results = item.get("results")
-        if raw_results is None and isinstance(action, dict):
-            raw_results = action.get("results")
-        search_results: List[Dict[str, str]] = []
-        if isinstance(raw_results, list):
-            for res_item in raw_results:
-                if not isinstance(res_item, dict):
-                    continue
-                r_title = str(res_item.get("title") or "").strip()
-                r_url = str(res_item.get("url") or "").strip()
-                if r_title or r_url:
-                    search_results.append({"title": r_title or r_url, "url": r_url})
-        if search_results:
-            extra_ws["search_results"] = search_results
-        if action is not None:
-            extra_ws["action"] = action
-        return (
-            "tool_use",
-            summary,
-            _build_tool_metadata("webSearch", {"query": query}, cwd, summary, extra_ws or None),
-        )
-    if itype == "imageView":
-        path = str(item.get("path") or "").strip()
-        summary = _summarize_tool_call("Read", {"path": path}, cwd=cwd)
-        return "tool_use", summary, _build_tool_metadata("imageView", {"path": path}, cwd, summary)
-    if itype == "reasoning":
-        reasoning_text = _extract_text_blocks(item.get("summary") or item.get("text") or item.get("content"))
-        return ("thinking", reasoning_text, {}) if (reasoning_text.strip() or allow_empty_text) else ("skip", "", {})
-    if itype == "plan":
-        plan_text = _extract_text_blocks(item.get("text") or item.get("content"))
-        return ("plan", plan_text, {}) if (plan_text.strip() or allow_empty_text) else ("skip", "", {})
-    if itype == "agentMessage":
-        msg_text = _extract_text_blocks(item.get("text") or item.get("content"))
-        return ("text", msg_text, {}) if (msg_text.strip() or allow_empty_text) else ("skip", "", {})
-    fallback_text = _extract_text_blocks(item.get("text") or item.get("content"))
-    if not fallback_text.strip():
-        return "skip", "", {}
-    return "text", fallback_text, {}
-
-
-def _kill_process_group(proc: subprocess.Popen[Any], timeout: float = 1.5) -> Optional[int]:
-    if proc.poll() is not None:
-        return proc.returncode
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        return proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except OSError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    try:
-        return proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        return proc.poll()
-
-
-def _wait_or_kill_process(proc: subprocess.Popen[Any], timeout: float = 1.5) -> Optional[int]:
-    try:
-        return proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return _kill_process_group(proc, timeout=0.5)
-
-
-def _close_proc_pipes(proc: subprocess.Popen[Any]) -> None:
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
-
-
-def _write_json_line(
-    write_lock: threading.Lock,
-    proc: Optional[subprocess.Popen[str]],
-    payload: Dict[str, Any],
-    err_cls: type,
-    closed_msg: str,
-    fail_prefix: str,
-) -> None:
-    raw = json.dumps(payload, separators=(",", ":")) + "\n"
-    with write_lock:
-        if proc is None or proc.stdin is None or proc.poll() is not None:
-            raise err_cls(closed_msg)
-        try:
-            proc.stdin.write(raw)
-            proc.stdin.flush()
-        except (OSError, ValueError) as exc:
-            raise err_cls(f"{fail_prefix}: {exc}") from exc
-
-
-def _spawn_pipe_process(
-    argv: List[str],
-    cwd: str,
-    env_overrides: Optional[Dict[str, str]] = None,
-) -> subprocess.Popen[str]:
-    return subprocess.Popen(
-        argv,
+    payload = _extract_codex_item_payload(
+        item,
         cwd=cwd,
-        env=_build_agent_env(env_overrides),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=1,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=True,
+        item_id=item_id,
+        allow_empty_text=allow_empty_text,
+        is_completed=is_completed,
     )
-
-
-def _drain_stderr_stream(
-    stream: Any,
-    tail: List[str],
-    lock: threading.Lock,
-    max_lines: int = 20,
-    max_line_len: Optional[int] = None,
-) -> None:
-    if stream is None:
-        return
-    try:
-        for line in stream:
-            stripped = line.rstrip("\r\n")
-            if stripped:
-                item = stripped[-max_line_len:] if max_line_len else stripped
-                with lock:
-                    tail.append(item)
-                    if len(tail) > max_lines:
-                        del tail[:-max_lines]
-    except (OSError, ValueError):
-        pass
-
-
-def _iter_json_stream(stream: Any, stop_event: threading.Event) -> Iterator[Dict[str, Any]]:
-    if stream is None:
-        return
-    try:
-        for line in stream:
-            if stop_event.is_set():
-                break
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                yield obj
-    except (OSError, ValueError):
-        pass
-
-
-def _stop_pipe_process(
-    proc: subprocess.Popen[str],
-    write_lock: threading.Lock,
-    reader_thread: Optional[threading.Thread],
-    stderr_thread: Optional[threading.Thread],
-) -> Optional[int]:
-    with write_lock:
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
-    code = _kill_process_group(proc, timeout=1.0)
-    cur = threading.current_thread()
-    if reader_thread is not None and cur is not reader_thread:
-        reader_thread.join(timeout=2.0)
-    if stderr_thread is not None and cur is not stderr_thread:
-        stderr_thread.join(timeout=1.0)
-    with write_lock:
-        _close_proc_pipes(proc)
-    return code
-
-
-def _finalize_pipe_process(
-    proc: subprocess.Popen[str],
-    write_lock: threading.Lock,
-    stop_event: threading.Event,
-    stderr_thread: Optional[threading.Thread],
-    state_lock: threading.Lock,
-    stderr_tail: List[str],
-    should_notify: bool = True,
-) -> Tuple[Optional[int], str]:
-    exit_code = (
-        _kill_process_group(proc, timeout=0.5)
-        if stop_event.is_set()
-        else _wait_or_kill_process(proc, timeout=1.5)
+    mode = payload[0]
+    if mode == "direct":
+        return payload[1], payload[2], payload[3]
+    if mode == "text_item":
+        _, kind, raw_source, allow_empty = payload
+        text = _extract_text_blocks(raw_source)
+        return (kind, text, {}) if (text.strip() or allow_empty) else ("skip", "", {})
+    _, tool_name, summary_tool_name, tool_input, summary_override, extra, raw_out = payload
+    if raw_out is not None:
+        if isinstance(raw_out, tuple) and raw_out[0] == "text_blocks":
+            _attach_truncated_output(extra, _extract_text_blocks(raw_out[1]))
+        else:
+            _attach_truncated_output(extra, str(raw_out))
+    summary = (
+        summary_override
+        if summary_override is not None
+        else _summarize_tool_call(summary_tool_name, tool_input, cwd=cwd)
     )
-    if should_notify and not stop_event.is_set():
-        if stderr_thread is not None and threading.current_thread() is not stderr_thread:
-            stderr_thread.join(timeout=1.0)
-        with write_lock:
-            _close_proc_pipes(proc)
-        with state_lock:
-            err_text = "\n".join(stderr_tail[-5:])
-        return exit_code, err_text
-    return exit_code, ""
+    return "tool_use", summary, _build_tool_metadata(tool_name, tool_input, cwd, summary, extra or None)
 
 
-def _read_matching_json(
-    stream: Any,
-    deadline: float,
-    matcher: Callable[[Dict[str, Any]], bool],
-    buf: Optional[bytearray] = None,
-) -> Optional[Dict[str, Any]]:
-    if buf is None:
-        buf = bytearray()
-    try:
-        fd = stream.fileno()
-    except (AttributeError, OSError, ValueError):
-        return None
-    while True:
-        while True:
-            nl = buf.find(b"\n")
-            if nl == -1:
-                break
-            raw_line = bytes(buf[:nl])
-            del buf[: nl + 1]
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped.decode("utf-8", errors="replace"))
-            except ValueError:
-                continue
-            if isinstance(obj, dict) and matcher(obj):
-                return obj
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        try:
-            ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
-        except (OSError, ValueError):
-            return None
-        if not ready:
-            continue
-        try:
-            chunk = os.read(fd, 4096)
-        except OSError:
-            return None
-        if not chunk:
-            stripped = bytes(buf).strip()
-            buf.clear()
-            if stripped:
-                try:
-                    obj = json.loads(stripped.decode("utf-8", errors="replace"))
-                except ValueError:
-                    return None
-                if isinstance(obj, dict) and matcher(obj):
-                    return obj
-            return None
-        buf.extend(chunk)
-
-
-class _AppServerUnavailableError(Exception):
-    pass
-
-
-class _AppServerRpcError(_AppServerUnavailableError):
-    pass
-
-
-def _run_codex_app_server_rpc(
-    codex_bin: str,
-    method: str,
-    params: Dict[str, Any],
-    *,
-    cwd: Optional[str] = None,
-    env_overrides: Optional[Dict[str, str]] = None,
-    timeout: float = 3.0,
-) -> Dict[str, Any]:
-    proc: Optional[subprocess.Popen[bytes]] = None
-    try:
-        try:
-            proc = subprocess.Popen(
-                [codex_bin, "app-server"],
-                cwd=cwd,
-                env=_build_agent_env(env_overrides),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=False,
-                bufsize=0,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            raise _AppServerUnavailableError(f"Failed launching codex app-server: {exc}") from exc
-        assert proc.stdin is not None and proc.stdout is not None
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
-                "capabilities": {"experimentalApi": True},
-            },
-        }
-        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        deadline = time.monotonic() + timeout
-        stdout_buf = bytearray()
-        init_resp = _read_matching_json(
-            proc.stdout,
-            deadline,
-            lambda o: o.get("id") == 1,
-            buf=stdout_buf,
-        )
-        if init_resp is None or "result" not in init_resp:
-            raise _AppServerUnavailableError("Codex app-server initialize failed")
-        proc.stdin.write(
-            (json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8")
-        )
-        proc.stdin.write(
-            (json.dumps({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}) + "\n").encode("utf-8")
-        )
-        proc.stdin.flush()
-        resp = _read_matching_json(
-            proc.stdout,
-            deadline,
-            lambda o: o.get("id") == 2,
-            buf=stdout_buf,
-        )
-        if resp is None:
-            raise _AppServerUnavailableError(f"Codex app-server timed out during {method}")
-        if "error" in resp:
-            err = resp["error"]
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            raise _AppServerRpcError(str(msg))
-        res = resp.get("result")
-        return res if isinstance(res, dict) else {}
-    except (_AppServerUnavailableError, _AppServerRpcError):
-        raise
-    except (OSError, ValueError) as exc:
-        raise _AppServerUnavailableError(str(exc)) from exc
-    finally:
-        if proc is not None:
-            _kill_process_group(proc, timeout=0.5)
-            _close_proc_pipes(proc)
-
-
-class _BaseChatAdapter:
-    def is_alive(self) -> bool:
-        return False
-
-    def start(self) -> None:
-        raise NotImplementedError
-
-    def send_user_message(
-        self,
-        text: str,
-        user_msg_id: Optional[str] = None,
-        attachments: Optional[List[Attachment]] = None,
-    ) -> None:
-        raise NotImplementedError
-
-    def validate_steer(self) -> None:
-        raise ValidationError("Mid-turn steer is not supported by this adapter")
-
-    def steer(self, text: str, attachments: Optional[List[Attachment]] = None) -> None:
-        raise ValidationError("Mid-turn steer is not supported by this adapter")
-
-    def rewind(self, anchor: Optional[str] = None) -> bool:
-        return False
-
-    def resolve_approval(
-        self,
-        request_id: str,
-        decision: str,
-        message: str = "",
-        answers: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        raise ValidationError("No active approval handler for this adapter")
-
-    def interrupt(self) -> None:
-        pass
-
-    def stop(self) -> Optional[int]:
-        return None
+__all__ = [
+    "ControlEnvProvider",
+    "SessionUpdatedCallback",
+    "StatusCallback",
+    "_BaseChatAdapter",
+    "_build_tool_metadata",
+    "_summarize_codex_item_data",
+    "_truncate_tool_output",
+    "build_orca_ctl_pointer",
+    "derive_session_title",
+    "orca_ctl_skill_path",
+    "rewrite_ctl_command",
+]
