@@ -132,6 +132,79 @@ class TestEngineeringHygieneGate(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_structural_guards_css_split_imports_assets_and_budgets(self) -> None:
+        checker = _load_check_module()
+        tmp = Path(tempfile.mkdtemp(prefix="orca_hygiene_struct_"))
+        try:
+            (tmp / "orca_web" / "chat").mkdir(parents=True)
+            (tmp / "static" / "css").mkdir(parents=True)
+
+            (tmp / "orca_web" / "__init__.py").write_text("from __future__ import annotations\n", encoding="utf-8")
+            (tmp / "orca_web" / "models.py").write_text(
+                "from __future__ import annotations\nfrom . import store\n",
+                encoding="utf-8",
+            )
+            (tmp / "orca_web" / "store.py").write_text(
+                "from __future__ import annotations\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from . import server\n",
+                encoding="utf-8",
+            )
+            (tmp / "orca_web" / "server.py").write_text(
+                "from __future__ import annotations\nfrom . import store\n",
+                encoding="utf-8",
+            )
+            (tmp / "orca_web" / "chat" / "__init__.py").write_text("from __future__ import annotations\n", encoding="utf-8")
+            (tmp / "orca_web" / "chat" / "a.py").write_text(
+                "from __future__ import annotations\nfrom . import b\n",
+                encoding="utf-8",
+            )
+            (tmp / "orca_web" / "chat" / "b.py").write_text(
+                "from __future__ import annotations\nfrom . import a\n",
+                encoding="utf-8",
+            )
+            (tmp / "orca_web" / "chat" / "big.py").write_text("x = 1\n" * 1205, encoding="utf-8")
+
+            (tmp / "static" / "index.html").write_text(
+                '<!doctype html><html><head>'
+                '<link rel="stylesheet" href="./css/base.css" />'
+                '<link rel="stylesheet" href="./css/chat.css" />'
+                '<link rel="stylesheet" href="./css/missing.css" />'
+                '</head><body><script type="module" src="./app.js"></script></body></html>\n',
+                encoding="utf-8",
+            )
+            (tmp / "static" / "css" / "base.css").write_text(
+                ":root { --shared-bg: #111; --orphan-tok: #222; }\n",
+                encoding="utf-8",
+            )
+            (tmp / "static" / "css" / "chat.css").write_text(
+                ".pane { background: var(--shared-bg); color: var(--missing-tok); }\n",
+                encoding="utf-8",
+            )
+            (tmp / "static" / "app.js").write_text(
+                'import { foo } from "./sub.js";\nconsole.log(foo);\n',
+                encoding="utf-8",
+            )
+            (tmp / "static" / "sub.js").write_text(
+                'import "./app.js";\nimport { nope } from "./ghost.js";\nexport const foo = nope;\n',
+                encoding="utf-8",
+            )
+
+            errors = checker.run_checks(tmp)
+            joined = "\n".join(errors)
+
+            self.assertIn("[css-var] static/css/chat.css:1: undefined CSS variable '--missing-tok'", joined)
+            self.assertIn("[css-var-unused] static/css/base.css: unused CSS variable '--orphan-tok'", joined)
+            self.assertNotIn("--shared-bg", joined)
+            self.assertIn("[static-ref] static/index.html:1: missing static asset './css/missing.css'", joined)
+            self.assertIn("[static-ref] static/sub.js:2: missing JS import './ghost.js'", joined)
+            self.assertIn("[import-boundary] orca_web/models.py:2", joined)
+            self.assertIn("[import-cycle] orca_web.chat.a -> orca_web.chat.b -> orca_web.chat.a", joined)
+            self.assertNotIn("orca_web/store.py", joined)
+            self.assertIn("[import-boundary] static/sub.js:1", joined)
+            self.assertIn("[import-cycle] static/app.js -> static/sub.js -> static/app.js", joined)
+            self.assertIn("[file-size] orca_web/chat/big.py: 1205 lines exceeds budget of 1200", joined)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,8 +30,33 @@ _JS_CONTROL_PAREN_KEYWORDS = frozenset({"if", "while", "for", "with"})
 _CSS_DEF_VAR_RE = re.compile(r"(--[a-zA-Z0-9_-]+)\s*:")
 _CSS_USE_VAR_RE = re.compile(r"var\(\s*(--[a-zA-Z0-9_-]+)")
 _JS_SET_PROP_VAR_RE = re.compile(r"""setProperty\(\s*["'](--[a-zA-Z0-9_-]+)["']""")
+_JS_GET_PROP_VAR_RE = re.compile(r"""getPropertyValue\(\s*["'](--[a-zA-Z0-9_-]+)["']""")
 _HTML_ID_RE = re.compile(r"""\bid=["']([^"']+)["']""")
+_HTML_ASSET_RE = re.compile(r"""<(?:link|script)\b[^>]*\b(?:href|src)=["'](\./[^"'?#]+)""")
 _JS_GET_BY_ID_RE = re.compile(r"""document\.getElementById\(\s*["']([^"']+)["']\s*\)""")
+_JS_IMPORT_SCAN_RE = re.compile(
+    r"""(?P<comment>//[^\n]*|/\*[\s\S]*?(?:\*/|$))"""
+    r"""|(?P<str>'(?:\\[\s\S]|[^'\\\n])*'|"(?:\\[\s\S]|[^"\\\n])*")"""
+    r"""|(?P<imp>(?:^|[;\n])[ \t]*(?:import|export)\s+(?:[^"'`;]*?\bfrom\s+)?["'](?P<spec>\.[^"'\n]+)["'])"""
+)
+_FILE_SIZE_DEFAULTS = {
+    "py_prod": 1200,
+    "js": 1200,
+    "css": 1600,
+    "py_test": 1500,
+}
+_FILE_SIZE_RATCHETS: Dict[str, int] = {
+    "orca_web/server.py": 1924,
+    "orca_web/chat/codex_adapter.py": 1619,
+    "orca_web/chat/common.py": 1316,
+    "orca_web/chat/session.py": 1253,
+    "static/app.js": 3393,
+    "static/chat_view.js": 2840,
+    "static/chat_cards.js": 1497,
+    "static/styles.css": 6169,
+    "tests/test_backend.py": 1938,
+    "tests/test_v2_chat_and_files.py": 7012,
+}
 _CSS_SCAN_RE = re.compile(
     r"""(?P<str>'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*")|(?P<comment>/\*[\s\S]*?(?:\*/|$))"""
 )
@@ -427,19 +452,307 @@ def check_frontend_constraints(
 
 def check_css_vars(root: Path) -> List[str]:
     errors: List[str] = []
-    css_path = root / "static" / "styles.css"
-    if not css_path.is_file():
-        return errors
-    css_text = css_path.read_text(encoding="utf-8")
-    defined = set(_CSS_DEF_VAR_RE.findall(css_text))
     static_dir = root / "static"
+    if not static_dir.is_dir():
+        return errors
+    css_files = _iter_repo_files(static_dir, ".css", exclude_vendor=True)
+    if not css_files:
+        return errors
+
+    css_texts: List[Tuple[str, str]] = []
+    defined_in_css: Dict[str, str] = {}
+    used: Set[str] = set()
+    for css_path in css_files:
+        rel = css_path.relative_to(root).as_posix()
+        text = css_path.read_text(encoding="utf-8")
+        css_texts.append((rel, text))
+        for var_name in _CSS_DEF_VAR_RE.findall(text):
+            defined_in_css.setdefault(var_name, rel)
+        used.update(_CSS_USE_VAR_RE.findall(text))
+
+    defined: Set[str] = set(defined_in_css.keys())
     for js_path in _iter_repo_files(static_dir, ".js", exclude_vendor=True):
-        defined.update(_JS_SET_PROP_VAR_RE.findall(js_path.read_text(encoding="utf-8")))
-    for match in _CSS_USE_VAR_RE.finditer(css_text):
-        var_name = match.group(1)
-        if var_name not in defined:
-            line_no = css_text.count("\n", 0, match.start()) + 1
-            errors.append(f"[css-var] static/styles.css:{line_no}: undefined CSS variable '{var_name}'")
+        js_text = js_path.read_text(encoding="utf-8")
+        defined.update(_JS_SET_PROP_VAR_RE.findall(js_text))
+        used.update(_JS_GET_PROP_VAR_RE.findall(js_text))
+
+    for rel, text in css_texts:
+        for match in _CSS_USE_VAR_RE.finditer(text):
+            var_name = match.group(1)
+            if var_name not in defined:
+                line_no = text.count("\n", 0, match.start()) + 1
+                errors.append(f"[css-var] {rel}:{line_no}: undefined CSS variable '{var_name}'")
+
+    for var_name in sorted(defined_in_css):
+        if var_name not in used:
+            errors.append(f"[css-var-unused] {defined_in_css[var_name]}: unused CSS variable '{var_name}'")
+    return errors
+
+
+def _is_type_checking_guard(node: ast.If) -> bool:
+    test = node.test
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _py_module_name(root: Path, path: Path) -> Tuple[str, bool]:
+    rel = path.relative_to(root)
+    parts = list(rel.with_suffix("").parts)
+    is_pkg = bool(parts and parts[-1] == "__init__")
+    if is_pkg:
+        parts = parts[:-1]
+    return ".".join(parts), is_pkg
+
+
+def _resolve_py_import(
+    importer: str,
+    is_pkg: bool,
+    module: Optional[str],
+    level: int,
+    known: Set[str],
+) -> Optional[str]:
+    if level == 0:
+        if not module or not (module == "orca_web" or module.startswith("orca_web.")):
+            return None
+        target = module
+    else:
+        pkg_parts = importer.split(".") if is_pkg else importer.split(".")[:-1]
+        up = level - 1
+        if up > len(pkg_parts):
+            return None
+        base_parts = pkg_parts[: len(pkg_parts) - up] if up else pkg_parts
+        target = ".".join(base_parts + ([module] if module else []))
+    if target in known:
+        return target
+    parts = target.split(".")
+    while len(parts) > 1:
+        parts.pop()
+        candidate = ".".join(parts)
+        if candidate in known:
+            return candidate
+    return None
+
+
+def _collect_runtime_py_imports(
+    node: ast.AST,
+    importer: str,
+    is_pkg: bool,
+    known: Set[str],
+    out: List[Tuple[int, str]],
+) -> None:
+    if isinstance(node, ast.If) and _is_type_checking_guard(node):
+        for stmt in node.orelse:
+            _collect_runtime_py_imports(stmt, importer, is_pkg, known, out)
+        return
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            target = _resolve_py_import(importer, is_pkg, alias.name, 0, known)
+            if target and target != importer:
+                out.append((node.lineno, target))
+        return
+    if isinstance(node, ast.ImportFrom):
+        base = _resolve_py_import(importer, is_pkg, node.module, node.level, known)
+        if base and base != importer:
+            out.append((node.lineno, base))
+        if node.level > 0 or (node.module and (node.module == "orca_web" or node.module.startswith("orca_web."))):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                sub_mod = f"{node.module}.{alias.name}" if node.module else alias.name
+                sub_target = _resolve_py_import(importer, is_pkg, sub_mod, node.level, known)
+                if sub_target and sub_target != importer and sub_target != base:
+                    out.append((node.lineno, sub_target))
+        return
+    for child in ast.iter_child_nodes(node):
+        _collect_runtime_py_imports(child, importer, is_pkg, known, out)
+
+
+def _find_cycles(graph: Dict[str, Set[str]]) -> List[List[str]]:
+    state: Dict[str, int] = {}
+    stack: List[str] = []
+    seen_cycles: Set[Tuple[str, ...]] = set()
+    cycles: List[List[str]] = []
+
+    def _dfs(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in sorted(graph.get(node, ())):
+            st = state.get(nxt, 0)
+            if st == 0:
+                _dfs(nxt)
+            elif st == 1:
+                idx = stack.index(nxt)
+                cyc = stack[idx:]
+                min_pos = min(range(len(cyc)), key=lambda i: cyc[i])
+                canon = tuple(cyc[min_pos:] + cyc[:min_pos])
+                if canon not in seen_cycles:
+                    seen_cycles.add(canon)
+                    cycles.append(list(canon) + [canon[0]])
+        stack.pop()
+        state[node] = 2
+
+    for node in sorted(graph):
+        if state.get(node, 0) == 0:
+            _dfs(node)
+    return cycles
+
+
+def _extract_js_imports(path: Path) -> List[Tuple[int, str]]:
+    text = path.read_text(encoding="utf-8")
+    specs: List[Tuple[int, str]] = []
+    for match in _JS_IMPORT_SCAN_RE.finditer(text):
+        spec = match.group("spec")
+        if not spec:
+            continue
+        imp_start = match.start("imp")
+        if text[imp_start] in ";\n":
+            imp_start += 1
+        line_no = text.count("\n", 0, imp_start) + 1
+        specs.append((line_no, spec))
+    return specs
+
+
+def check_import_boundaries(
+    root: Path,
+    source_cache: Optional[Dict[Path, str]] = None,
+) -> List[str]:
+    errors: List[str] = []
+    pkg_dir = root / "orca_web"
+    if pkg_dir.is_dir():
+        py_files = _iter_repo_files(pkg_dir, ".py")
+        mod_to_rel: Dict[str, str] = {}
+        mod_info: List[Tuple[Path, str, str, bool]] = []
+        for path in py_files:
+            mod, is_pkg = _py_module_name(root, path)
+            rel = path.relative_to(root).as_posix()
+            mod_to_rel[mod] = rel
+            mod_info.append((path, rel, mod, is_pkg))
+        known = set(mod_to_rel.keys())
+        py_graph: Dict[str, Set[str]] = {m: set() for m in known}
+        for path, rel, mod, is_pkg in mod_info:
+            source = source_cache.get(path) if source_cache is not None else None
+            if source is None:
+                source = path.read_text(encoding="utf-8")
+            try:
+                tree = ast.parse(source, filename=rel, feature_version=(3, 8))
+            except SyntaxError:
+                continue
+            imports: List[Tuple[int, str]] = []
+            _collect_runtime_py_imports(tree, mod, is_pkg, known, imports)
+            for lineno, target in imports:
+                py_graph[mod].add(target)
+                if mod == "orca_web.models" and target != "orca_web":
+                    errors.append(
+                        f"[import-boundary] {rel}:{lineno}: leaf module 'orca_web.models' must not import '{target}'"
+                    )
+                if target == "orca_web.server" and mod != "orca_web.server":
+                    errors.append(
+                        f"[import-boundary] {rel}:{lineno}: internal module '{mod}' must not import 'orca_web.server'"
+                    )
+                if mod.startswith("orca_web.chat.") and target in ("orca_web.app", "orca_web.server"):
+                    errors.append(
+                        f"[import-boundary] {rel}:{lineno}: chat module '{mod}' must not import '{target}'"
+                    )
+        for cyc in _find_cycles(py_graph):
+            errors.append(f"[import-cycle] {' -> '.join(cyc)}")
+
+    static_dir = root / "static"
+    if static_dir.is_dir():
+        js_files = _iter_repo_files(static_dir, ".js", exclude_vendor=True)
+        static_resolved = static_dir.resolve()
+        js_graph: Dict[str, Set[str]] = {}
+        for js_path in js_files:
+            rel = js_path.relative_to(root).as_posix()
+            js_graph.setdefault(rel, set())
+            for lineno, spec in _extract_js_imports(js_path):
+                target_path = (js_path.parent / spec).resolve()
+                try:
+                    target_path.relative_to(static_resolved)
+                except ValueError:
+                    continue
+                if target_path.is_file():
+                    target_rel = target_path.relative_to(root.resolve()).as_posix()
+                    if target_rel != rel:
+                        js_graph[rel].add(target_rel)
+                        if target_rel == "static/app.js":
+                            errors.append(
+                                f"[import-boundary] {rel}:{lineno}: module must not import entrypoint 'static/app.js'"
+                            )
+        for cyc in _find_cycles(js_graph):
+            errors.append(f"[import-cycle] {' -> '.join(cyc)}")
+    return errors
+
+
+def check_static_asset_refs(root: Path) -> List[str]:
+    errors: List[str] = []
+    static_dir = root / "static"
+    if not static_dir.is_dir():
+        return errors
+    static_resolved = static_dir.resolve()
+    html_path = static_dir / "index.html"
+    if html_path.is_file():
+        html_text = html_path.read_text(encoding="utf-8")
+        for match in _HTML_ASSET_RE.finditer(html_text):
+            ref = match.group(1)
+            target = (static_dir / ref[2:]).resolve()
+            inside = False
+            try:
+                target.relative_to(static_resolved)
+                inside = True
+            except ValueError:
+                inside = False
+            if not inside or not target.is_file():
+                line_no = html_text.count("\n", 0, match.start()) + 1
+                errors.append(f"[static-ref] static/index.html:{line_no}: missing static asset '{ref}'")
+
+    for js_path in _iter_repo_files(static_dir, ".js", exclude_vendor=True):
+        rel = js_path.relative_to(root).as_posix()
+        for lineno, spec in _extract_js_imports(js_path):
+            target = (js_path.parent / spec).resolve()
+            inside = False
+            try:
+                target.relative_to(static_resolved)
+                inside = True
+            except ValueError:
+                inside = False
+            if not inside or not target.is_file():
+                errors.append(f"[static-ref] {rel}:{lineno}: missing JS import '{spec}'")
+    return errors
+
+
+def check_file_size_budgets(
+    root: Path,
+    source_cache: Optional[Dict[Path, str]] = None,
+) -> List[str]:
+    errors: List[str] = []
+    candidates: List[Tuple[Path, str]] = []
+    pkg_dir = root / "orca_web"
+    if pkg_dir.is_dir():
+        for p in _iter_repo_files(pkg_dir, ".py"):
+            candidates.append((p, "py_prod"))
+    static_dir = root / "static"
+    if static_dir.is_dir():
+        for p in _iter_repo_files(static_dir, ".js", exclude_vendor=True):
+            candidates.append((p, "js"))
+        for p in _iter_repo_files(static_dir, ".css", exclude_vendor=True):
+            candidates.append((p, "css"))
+    tests_dir = root / "tests"
+    if tests_dir.is_dir():
+        for p in _iter_repo_files(tests_dir, ".py"):
+            candidates.append((p, "py_test"))
+
+    for path, kind in candidates:
+        rel = path.relative_to(root).as_posix()
+        text = source_cache.get(path) if source_cache is not None else None
+        if text is None:
+            text = path.read_text(encoding="utf-8")
+        line_count = len(text.splitlines())
+        limit = _FILE_SIZE_RATCHETS.get(rel, _FILE_SIZE_DEFAULTS[kind])
+        if line_count > limit:
+            errors.append(f"[file-size] {rel}: {line_count} lines exceeds budget of {limit}")
     return errors
 
 
@@ -495,6 +808,9 @@ def run_checks(root: Path) -> List[str]:
     errors.extend(check_frontend_constraints(root, js_scan_cache=js_scan_cache))
     errors.extend(check_css_vars(root))
     errors.extend(check_dom_id_parity(root))
+    errors.extend(check_static_asset_refs(root))
+    errors.extend(check_import_boundaries(root, source_cache=source_cache))
+    errors.extend(check_file_size_budgets(root, source_cache=source_cache))
     errors.extend(check_js_syntax(root))
     return errors
 
