@@ -8,10 +8,10 @@ import stat
 import time
 import unittest
 
-from orca_web.app import OrcaApp
-from orca_web.chat.common import _build_tool_metadata, _summarize_codex_item_data
-from orca_web.chat.discovery import _probe_claude_models, _probe_codex_models
-from orca_web.chat.transcripts import discover_native_sessions, load_native_transcript
+from orca_lite.app import OrcaApp
+from orca_lite.chat.common import _build_tool_metadata, _summarize_codex_item_data
+from orca_lite.chat.discovery import _probe_claude_models, _probe_codex_models
+from orca_lite.chat.transcripts import discover_native_sessions, load_native_transcript
 
 from tests.fake_clis import create_mock_claude, write_claude_script, write_codex_script
 from tests.helpers import ChatTestBase, SAMPLE_JPEG, SAMPLE_PNG, SAMPLE_WEBP

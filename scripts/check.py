@@ -130,10 +130,10 @@ def _python_files(root: Path) -> List[Path]:
 
 def _runtime_python_files(root: Path) -> List[Path]:
     files: List[Path] = []
-    pkg_dir = root / "orca_web"
+    pkg_dir = root / "orca_lite"
     if pkg_dir.is_dir():
         files.extend(_iter_repo_files(pkg_dir, ".py"))
-    for rel in ("orca_web.py", "bin/orca-ctl", "scripts/check.py"):
+    for rel in ("orca_lite.py", "bin/orca-ctl", "scripts/check.py"):
         candidate = root / rel
         if candidate.is_file():
             files.append(candidate)
@@ -354,13 +354,13 @@ def check_python_syntax_and_imports(
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".", 1)[0]
-                    if top != "orca_web" and top not in stdlib_names:
+                    if top != "orca_lite" and top not in stdlib_names:
                         errors.append(f"[stdlib-only] {rel}:{node.lineno}: disallowed import '{alias.name}'")
             elif isinstance(node, ast.ImportFrom):
                 if node.level > 0 or not node.module:
                     continue
                 top = node.module.split(".", 1)[0]
-                if top != "orca_web" and top not in stdlib_names:
+                if top != "orca_lite" and top not in stdlib_names:
                     errors.append(f"[stdlib-only] {rel}:{node.lineno}: disallowed import from '{node.module}'")
     return errors
 
@@ -504,7 +504,7 @@ def _resolve_py_import(
     known: Set[str],
 ) -> Optional[str]:
     if level == 0:
-        if not module or not (module == "orca_web" or module.startswith("orca_web.")):
+        if not module or not (module == "orca_lite" or module.startswith("orca_lite.")):
             return None
         target = module
     else:
@@ -546,7 +546,7 @@ def _collect_runtime_py_imports(
         base = _resolve_py_import(importer, is_pkg, node.module, node.level, known)
         if base and base != importer:
             out.append((node.lineno, base))
-        if node.level > 0 or (node.module and (node.module == "orca_web" or node.module.startswith("orca_web."))):
+        if node.level > 0 or (node.module and (node.module == "orca_lite" or node.module.startswith("orca_lite."))):
             for alias in node.names:
                 if alias.name == "*":
                     continue
@@ -609,7 +609,7 @@ def check_import_boundaries(
     source_cache: Optional[Dict[Path, str]] = None,
 ) -> List[str]:
     errors: List[str] = []
-    pkg_dir = root / "orca_web"
+    pkg_dir = root / "orca_lite"
     if pkg_dir.is_dir():
         py_files = _iter_repo_files(pkg_dir, ".py")
         mod_to_rel: Dict[str, str] = {}
@@ -633,15 +633,15 @@ def check_import_boundaries(
             _collect_runtime_py_imports(tree, mod, is_pkg, known, imports)
             for lineno, target in imports:
                 py_graph[mod].add(target)
-                if mod == "orca_web.models" and target != "orca_web":
+                if mod == "orca_lite.models" and target != "orca_lite":
                     errors.append(
-                        f"[import-boundary] {rel}:{lineno}: leaf module 'orca_web.models' must not import '{target}'"
+                        f"[import-boundary] {rel}:{lineno}: leaf module 'orca_lite.models' must not import '{target}'"
                     )
-                if target == "orca_web.server" and mod != "orca_web.server":
+                if target == "orca_lite.server" and mod != "orca_lite.server":
                     errors.append(
-                        f"[import-boundary] {rel}:{lineno}: internal module '{mod}' must not import 'orca_web.server'"
+                        f"[import-boundary] {rel}:{lineno}: internal module '{mod}' must not import 'orca_lite.server'"
                     )
-                if mod.startswith("orca_web.chat.") and target in ("orca_web.app", "orca_web.server"):
+                if mod.startswith("orca_lite.chat.") and target in ("orca_lite.app", "orca_lite.server"):
                     errors.append(
                         f"[import-boundary] {rel}:{lineno}: chat module '{mod}' must not import '{target}'"
                     )
@@ -718,7 +718,7 @@ def check_file_size_budgets(
 ) -> List[str]:
     errors: List[str] = []
     candidates: List[Tuple[Path, str]] = []
-    pkg_dir = root / "orca_web"
+    pkg_dir = root / "orca_lite"
     if pkg_dir.is_dir():
         for p in _iter_repo_files(pkg_dir, ".py"):
             candidates.append((p, "py_prod"))

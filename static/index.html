@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Orca Web — Offline Agentic IDE</title>
+  <title>Orca Lite — Offline Agentic IDE</title>
   <script>
     (function () {
       try {
-        var saved = window.localStorage.getItem("orca_web_theme");
+        var saved = window.localStorage.getItem("orca_lite_theme");
         var theme = saved === "light" ? "light" : "dark";
         document.documentElement.dataset.theme = theme;
       } catch (e) {
@@ -34,7 +34,7 @@
           <div>
             <div class="auth-title-row">
               <h1>Orca</h1>
-              <span class="web-tag">Web</span>
+              <span class="web-tag">Lite</span>
             </div>
             <p class="muted">Offline Agentic IDE · Native Chat &amp; PTY Fleet</p>
           </div>
@@ -51,7 +51,7 @@
           class="text-input"
           type="password"
           autocomplete="off"
-          placeholder="Paste token from orca_web.py output"
+          placeholder="Paste token from orca_lite.py output"
           required
           data-testid="auth-token-input"
         >
@@ -67,7 +67,7 @@
         <div class="brand-row">
           <svg class="orca-mark" width="18" height="18" aria-hidden="true"><use href="./icons.svg#icon-orca"></use></svg>
           <span class="brand-name">Orca</span>
-          <span class="web-tag">Web</span>
+          <span class="web-tag">Lite</span>
           <span id="app-version" class="version-pill">v__ORCA_VERSION__</span>
         </div>
         <div class="sidebar-header-actions">

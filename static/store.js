@@ -1,9 +1,9 @@
 import { STATUS_LABEL, renderIcon } from "./icons.js";
 import { getDocumentTheme, readBoolPref, writeBoolPref } from "./ui_utils.js";
 
-const THEME_STORAGE_KEY = "orca_web_theme";
+const THEME_STORAGE_KEY = "orca_lite_theme";
 const INSPECTOR_WIDTH_STORAGE_KEY = "orca.inspectorWidth";
-const SHOW_ARCHIVED_STORAGE_KEY = "orca_web_show_archived_v1";
+const SHOW_ARCHIVED_STORAGE_KEY = "orca_lite_show_archived_v1";
 const INSPECTOR_MIN_WIDTH = 300;
 const INSPECTOR_MAX_WIDTH = 780;
 

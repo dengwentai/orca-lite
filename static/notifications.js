@@ -3,9 +3,9 @@ import { escapeHtml } from "./markdown.js";
 import { dom, findSessionById, getAllSessions, getVisibleItems, state } from "./store.js";
 import { readBoolPref, readJsonStorage, writeBoolPref, writeJsonStorage } from "./ui_utils.js";
 
-const UNREAD_STORAGE_KEY = "orca_web_unread_v1";
-const WORKING_STRIP_EXPANDED_STORAGE_KEY = "orca_web_working_strip_expanded_v1";
-const BASE_DOCUMENT_TITLE = "Orca Web — Offline Agentic IDE";
+const UNREAD_STORAGE_KEY = "orca_lite_unread_v1";
+const WORKING_STRIP_EXPANDED_STORAGE_KEY = "orca_lite_working_strip_expanded_v1";
+const BASE_DOCUMENT_TITLE = "Orca Lite — Offline Agentic IDE";
 
 const unreadDoneBySession = new Map();
 

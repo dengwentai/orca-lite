@@ -24,7 +24,7 @@ import {
   writeJsonStorage,
 } from "./ui_utils.js";
 
-const SIDEBAR_COLLAPSE_STORAGE_KEY = "orca_web_sidebar_collapse_v1";
+const SIDEBAR_COLLAPSE_STORAGE_KEY = "orca_lite_sidebar_collapse_v1";
 
 const PENCIL_SVG = renderIcon("icon-pencil", { size: 11 });
 const IMPORT_SVG = renderIcon("icon-import", { size: 11 });

@@ -44,10 +44,10 @@ class OrcaCtlClient:
     ) -> None:
         clean_url = base_url.strip().rstrip("/")
         if not clean_url:
-            raise CtlError("ORCA_WEB_URL is not set; pass --url or set ORCA_WEB_URL")
+            raise CtlError("ORCA_LITE_URL is not set; pass --url or set ORCA_LITE_URL")
         parsed_url = urlsplit(clean_url)
         if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
-            raise CtlError(f"Invalid ORCA_WEB_URL: '{clean_url}' (must start with http:// or https://)")
+            raise CtlError(f"Invalid ORCA_LITE_URL: '{clean_url}' (must start with http:// or https://)")
         self.base_url = clean_url
         self.token = (token or "").strip() or None
         self.timeout = timeout
@@ -89,7 +89,7 @@ class OrcaCtlClient:
                     message = err_raw.strip()
             raise CtlError(message, status_code=exc.code) from exc
         except URLError as exc:
-            raise CtlError(f"Failed to connect to Orca Web at {self.base_url}: {exc.reason}") from exc
+            raise CtlError(f"Failed to connect to Orca Lite at {self.base_url}: {exc.reason}") from exc
         except OSError as exc:
             raise CtlError(f"Request to {url} failed: {exc}") from exc
 
@@ -98,7 +98,7 @@ class OrcaCtlClient:
         try:
             parsed = json.loads(raw)
         except ValueError as exc:
-            raise CtlError(f"Invalid JSON response from Orca Web: {raw[:200]}") from exc
+            raise CtlError(f"Invalid JSON response from Orca Lite: {raw[:200]}") from exc
         if not isinstance(parsed, dict):
             return {"data": parsed}
         return parsed
@@ -176,7 +176,7 @@ def _cmd_dispatch(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, 
     payload: Dict[str, Any] = {"prompt": prompt}
     if args.repo:
         payload["repo"] = args.repo
-    source_wt_id = os.environ.get("ORCA_WEB_WORKTREE_ID", "").strip()
+    source_wt_id = os.environ.get("ORCA_LITE_WORKTREE_ID", "").strip()
     if source_wt_id:
         payload["source_worktree_id"] = source_wt_id
     if args.worktree:
@@ -198,7 +198,7 @@ def _cmd_dispatch(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, 
     if args.title:
         payload["title"] = args.title
     if not args.no_parent:
-        parent_sid = os.environ.get("ORCA_WEB_SESSION_ID", "").strip()
+        parent_sid = os.environ.get("ORCA_LITE_SESSION_ID", "").strip()
         if parent_sid:
             payload["parent_session_id"] = parent_sid
     return client.request_json("POST", "/api/dispatch", body=payload)
@@ -293,7 +293,7 @@ def _cmd_send(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]
     sid = quote(args.session_id, safe="")
     endpoint = f"/api/sessions/{sid}/steer" if args.steer else f"/api/sessions/{sid}/messages"
     body: Dict[str, Any] = {"text": prompt}
-    from_sid = os.environ.get("ORCA_WEB_SESSION_ID", "").strip()
+    from_sid = os.environ.get("ORCA_LITE_SESSION_ID", "").strip()
     if from_sid:
         body["from_session_id"] = from_sid
     return client.request_json("POST", endpoint, body=body)
@@ -314,9 +314,9 @@ def _cmd_worktree_create(client: OrcaCtlClient, args: argparse.Namespace) -> Dic
     if repo_arg:
         repo = _resolve_repo_from_list(repos, repo_arg)
     else:
-        wt_id = os.environ.get("ORCA_WEB_WORKTREE_ID", "").strip()
+        wt_id = os.environ.get("ORCA_LITE_WORKTREE_ID", "").strip()
         if not wt_id:
-            raise CtlError("--repo is required when ORCA_WEB_WORKTREE_ID is not set")
+            raise CtlError("--repo is required when ORCA_LITE_WORKTREE_ID is not set")
         found = _resolve_repo_for_worktree_id(repos, wt_id)
         if found is None:
             raise CtlError(f"Could not resolve repository for worktree '{wt_id}'; pass --repo explicitly")
@@ -363,7 +363,7 @@ def _register_dispatch_command(subparsers: Any) -> None:
     p.add_argument("--title", default=None, help="Explicit session title")
     p.add_argument("--prompt", default=None, help="Initial prompt text")
     p.add_argument("--prompt-file", default=None, help="Read initial prompt from file (use '-' for stdin)")
-    p.add_argument("--no-parent", action="store_true", help="Do not link to ORCA_WEB_SESSION_ID parent")
+    p.add_argument("--no-parent", action="store_true", help="Do not link to ORCA_LITE_SESSION_ID parent")
     p.set_defaults(handler=_cmd_dispatch)
 
 
@@ -437,19 +437,19 @@ _COMMAND_REGISTRARS: List[Callable[[Any], None]] = [
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orca-ctl",
-        description="Control plane CLI for a running Orca Web server.",
+        description="Control plane CLI for a running Orca Lite server.",
         epilog=_ROOT_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--url",
         default=None,
-        help="Orca Web server URL (default: ORCA_WEB_URL env)",
+        help="Orca Lite server URL (default: ORCA_LITE_URL env)",
     )
     parser.add_argument(
         "--token",
         default=None,
-        help="Orca Web auth token (default: ORCA_WEB_TOKEN env)",
+        help="Orca Lite auth token (default: ORCA_LITE_TOKEN env)",
     )
     subparsers = parser.add_subparsers(dest="command")
     for registrar in _COMMAND_REGISTRARS:
@@ -465,8 +465,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         help_parser = getattr(args, "_help_parser", parser)
         help_parser.print_help(sys.stderr)
         return 2
-    base_url = args.url if args.url is not None else os.environ.get("ORCA_WEB_URL", "")
-    token = args.token if args.token is not None else os.environ.get("ORCA_WEB_TOKEN", "")
+    base_url = args.url if args.url is not None else os.environ.get("ORCA_LITE_URL", "")
+    token = args.token if args.token is not None else os.environ.get("ORCA_LITE_TOKEN", "")
     try:
         client = OrcaCtlClient(base_url=base_url, token=token)
         result = handler(client, args)

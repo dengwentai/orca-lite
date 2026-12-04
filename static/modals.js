@@ -306,13 +306,13 @@ export function createModalsController({ callbacks }) {
         ? `<div class="confirm-session-alert">This session is currently active and will be stopped immediately.</div>`
         : "";
       dom.closeSessionWarning.innerHTML = `
-        <p>Closing this session will <strong>permanently delete</strong> its chat history and uploaded attachments from Orca Web. This action cannot be undone.</p>
+        <p>Closing this session will <strong>permanently delete</strong> its chat history and uploaded attachments from Orca Lite. This action cannot be undone.</p>
         ${activeWarning}
         <p class="confirm-session-note">Files in your Git worktree and any native CLI transcript on disk are not deleted.</p>
       `;
     } else {
       dom.closeSessionWarning.innerHTML = `
-        <p>Closing this session will <strong>terminate</strong> the running terminal process and permanently remove its session record and scrollback from Orca Web.</p>
+        <p>Closing this session will <strong>terminate</strong> the running terminal process and permanently remove its session record and scrollback from Orca Lite.</p>
         <p class="confirm-session-note">Files in your Git worktree are not affected.</p>
       `;
     }
@@ -434,8 +434,8 @@ export function createModalsController({ callbacks }) {
         title: `Unregister "${repoName}"?`,
         message:
           totalSessions > 0
-            ? `Unregistering this repository will stop and permanently delete ${totalSessions} Orca Web ${sessionWord} (including chat history and attachments) across ${repoWorktrees.length} ${wtWord}.`
-            : `Unregister "${repoName}" from Orca Web?`,
+            ? `Unregistering this repository will stop and permanently delete ${totalSessions} Orca Lite ${sessionWord} (including chat history and attachments) across ${repoWorktrees.length} ${wtWord}.`
+            : `Unregister "${repoName}" from Orca Lite?`,
         alert:
           activeCount > 0
             ? `${activeCount} active ${activeCount === 1 ? "session" : "sessions"} will be stopped immediately.`
@@ -493,8 +493,8 @@ export function createModalsController({ callbacks }) {
         title: `Remove worktree "${branch}"?`,
         message:
           totalSessions > 0
-            ? `Removing this worktree will delete its directory on disk and permanently terminate and delete ${totalSessions} attached ${sessionWord} (including chat history and attachments) from Orca Web.`
-            : "Removing this worktree will delete its directory on disk from Orca Web.",
+            ? `Removing this worktree will delete its directory on disk and permanently terminate and delete ${totalSessions} attached ${sessionWord} (including chat history and attachments) from Orca Lite.`
+            : "Removing this worktree will delete its directory on disk from Orca Lite.",
         alert: alertParts.join(" "),
         detail: `The Git branch "${branch}" and native CLI transcripts on disk are not deleted.`,
         confirmLabel: dirtyCount > 0 ? "Force remove" : "Remove worktree",

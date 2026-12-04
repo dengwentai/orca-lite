@@ -12,9 +12,9 @@ import unittest
 from typing import Dict, List, Optional
 from unittest import mock
 
-from orca_web.app import OrcaApp
-from orca_web.models import ValidationError
-from orca_web.pty_manager import (
+from orca_lite.app import OrcaApp
+from orca_lite.models import ValidationError
+from orca_lite.pty_manager import (
     BRACKETED_PASTE_END,
     BRACKETED_PASTE_START,
     _looks_like_needs_input,
@@ -23,8 +23,8 @@ from orca_web.pty_manager import (
     format_pty_input,
     resolve_command,
 )
-from orca_web.server import OrcaHTTPServer
-from orca_web.websocket import WebSocketConnection
+from orca_lite.server import OrcaHTTPServer
+from orca_lite.websocket import WebSocketConnection
 
 from tests.helpers import OrcaTestBase, RawWSClient, init_git_repo
 
@@ -317,19 +317,19 @@ class TestPtyWebSocket(OrcaTestBase):
         self.app.set_server_url(self.host, self.port)
 
         ctrl_no_parent = self.app.build_agent_control_env("s1", "w1")
-        self.assertEqual(ctrl_no_parent.get("ORCA_WEB_URL"), f"http://{self.host}:{self.port}")
-        self.assertNotIn("ORCA_WEB_PARENT_SESSION_ID", ctrl_no_parent)
+        self.assertEqual(ctrl_no_parent.get("ORCA_LITE_URL"), f"http://{self.host}:{self.port}")
+        self.assertNotIn("ORCA_LITE_PARENT_SESSION_ID", ctrl_no_parent)
         ctrl_with_parent = self.app.build_agent_control_env("s1", "w1", "parent-99")
-        self.assertEqual(ctrl_with_parent.get("ORCA_WEB_PARENT_SESSION_ID"), "parent-99")
+        self.assertEqual(ctrl_with_parent.get("ORCA_LITE_PARENT_SESSION_ID"), "parent-99")
 
-        with mock.patch("orca_web.git_service.get_dirty_count", side_effect=AssertionError("should not run")) as mock_dirty:
+        with mock.patch("orca_lite.git_service.get_dirty_count", side_effect=AssertionError("should not run")) as mock_dirty:
             st_fast, _, fast_repos = self.request("GET", "/api/repos?include_git_status=false")
             self.assertEqual(st_fast, 200)
             self.assertEqual(len(fast_repos["repos"]), 1)
             self.assertEqual(fast_repos["repos"][0]["worktrees"][0]["dirty_count"], 0)
             mock_dirty.assert_not_called()
 
-        with mock.patch("orca_web.git_service.get_dirty_count", return_value=3) as mock_dirty_full:
+        with mock.patch("orca_lite.git_service.get_dirty_count", return_value=3) as mock_dirty_full:
             st_full, _, full_repos = self.request("GET", "/api/repos")
             self.assertEqual(st_full, 200)
             self.assertEqual(full_repos["repos"][0]["worktrees"][0]["dirty_count"], 3)
@@ -348,13 +348,13 @@ class TestPtyWebSocket(OrcaTestBase):
         self.assertEqual(st, 201)
         sid = created["session"]["id"]
         self.assertNotIn("orca_ctl_enabled", created["session"])
-        self.assertNotIn("ORCA_WEB_TOKEN", created["session"]["env_overrides_json"])
+        self.assertNotIn("ORCA_LITE_TOKEN", created["session"]["env_overrides_json"])
         ws = RawWSClient(self.host, self.port, f"/ws/sessions/{sid}?token={self.auth_token}")
         try:
             ws.send_json(
                 {
                     "type": "input",
-                    "data": "printf 'URL=[%s] SID=[%s] TOK=[%s] %s%s\\n' \"$ORCA_WEB_URL\" \"$ORCA_WEB_SESSION_ID\" \"$ORCA_WEB_TOKEN\" \"PTY_\" \"DONE\"\n",
+                    "data": "printf 'URL=[%s] SID=[%s] TOK=[%s] %s%s\\n' \"$ORCA_LITE_URL\" \"$ORCA_LITE_SESSION_ID\" \"$ORCA_LITE_TOKEN\" \"PTY_\" \"DONE\"\n",
                 }
             )
             out = self.collect_output_until(ws, "PTY_DONE", timeout=5.0)

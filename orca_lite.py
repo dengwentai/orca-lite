@@ -8,20 +8,20 @@ import sys
 import threading
 from typing import List, Optional
 
-from orca_web import __version__
-from orca_web.server import OrcaApp, OrcaHTTPServer
+from orca_lite import __version__
+from orca_lite.server import OrcaApp, OrcaHTTPServer
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Orca Web — Offline Web ADE for Native Coding Agents")
+    parser = argparse.ArgumentParser(description="Orca Lite — Offline Web ADE for Native Coding Agents")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
-    parser.add_argument("--token", default=None, help="Auth token (or ORCA_WEB_TOKEN env)")
+    parser.add_argument("--token", default=None, help="Auth token (or ORCA_LITE_TOKEN env)")
     parser.add_argument("--token-file", default=None, help="Path to file containing auth token")
     parser.add_argument("--no-auth", action="store_true", help="Disable token authentication")
     parser.add_argument(
         "--db",
-        default=str(Path.home() / ".orca-web" / "orca.db"),
+        default=str(Path.home() / ".orca-lite" / "orca.db"),
         help="SQLite database path",
     )
     parser.add_argument("--no-tmux", action="store_true", help="Disable tmux session backing")
@@ -34,7 +34,7 @@ def resolve_auth_token(args: argparse.Namespace) -> Optional[str]:
         if not raw:
             raise ValueError(f"Token file is empty: {args.token_file}")
         return raw
-    return args.token or os.environ.get("ORCA_WEB_TOKEN")
+    return args.token or os.environ.get("ORCA_LITE_TOKEN")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -59,7 +59,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     signal.signal(signal.SIGINT, _request_shutdown)
     signal.signal(signal.SIGTERM, _request_shutdown)
 
-    print(f"Orca Web v{__version__} listening on http://{bound_host}:{bound_port}", flush=True)
+    print(f"Orca Lite v{__version__} listening on http://{bound_host}:{bound_port}", flush=True)
     if app.auth_required:
         print(f"Auth token: {app.auth_token}", flush=True)
     else:

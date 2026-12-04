@@ -220,15 +220,15 @@ class OrcaApp:
         if not self.server_url or not self.is_orca_ctl_enabled():
             return {}
         env: Dict[str, str] = {
-            "ORCA_WEB_URL": self.server_url,
-            "ORCA_WEB_SESSION_ID": session_id,
-            "ORCA_WEB_WORKTREE_ID": worktree_id,
+            "ORCA_LITE_URL": self.server_url,
+            "ORCA_LITE_SESSION_ID": session_id,
+            "ORCA_LITE_WORKTREE_ID": worktree_id,
         }
         clean_parent = (parent_session_id or "").strip()
         if clean_parent:
-            env["ORCA_WEB_PARENT_SESSION_ID"] = clean_parent
+            env["ORCA_LITE_PARENT_SESSION_ID"] = clean_parent
         if self.auth_required and self.auth_token:
-            env["ORCA_WEB_TOKEN"] = self.auth_token
+            env["ORCA_LITE_TOKEN"] = self.auth_token
         base_path = os.environ.get("PATH", "")
         path_parts = [p for p in base_path.split(os.pathsep) if p and p != self._bin_dir]
         env["PATH"] = f"{self._bin_dir}{os.pathsep}{os.pathsep.join(path_parts)}" if path_parts else self._bin_dir
