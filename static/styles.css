@@ -2804,7 +2804,7 @@ body.is-resizing-inspector * {
 }
 
 .session-close-btn:hover {
-  color: var(--danger);
+  color: var(--red);
 }
 
 .nested-session-row:hover .session-rename-btn,

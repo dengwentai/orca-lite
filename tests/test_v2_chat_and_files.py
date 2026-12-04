@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import atexit
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -21,8 +23,8 @@ from orca_web.chat import (
     ClaudeStreamAdapter,
     CodexAppServerAdapter,
     CodexExecAdapter,
+    clear_cli_capability_cache,
     derive_session_title,
-    probe_cli_capabilities,
 )
 from orca_web.chat.common import (
     _BaseChatAdapter,
@@ -47,16 +49,59 @@ from orca_web.store import Store
 from tests.test_backend import RawWSClient, _init_git_repo
 
 
+_EXEC_CACHE_DIR: Optional[Path] = None
+_PY_LAUNCHER: Optional[Path] = None
+
+
+def _get_exec_cache_dir() -> Path:
+    global _EXEC_CACHE_DIR
+    if _EXEC_CACHE_DIR is None or not _EXEC_CACHE_DIR.is_dir():
+        _EXEC_CACHE_DIR = Path(tempfile.mkdtemp(prefix="orca_exec_cache_"))
+        atexit.register(shutil.rmtree, _EXEC_CACHE_DIR, True)
+    return _EXEC_CACHE_DIR
+
+
+def _get_py_launcher() -> Path:
+    global _PY_LAUNCHER
+    if _PY_LAUNCHER is None or not _PY_LAUNCHER.is_file():
+        launcher = _get_exec_cache_dir() / "py_launcher"
+        launcher.write_text(
+            "#!/usr/bin/python3\n"
+            "import os, runpy, sys\n"
+            "target = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), '.' + os.path.basename(sys.argv[0]) + '.py')\n"
+            "runpy.run_path(target, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        os.chmod(launcher, 0o755)
+        _PY_LAUNCHER = launcher
+    return _PY_LAUNCHER
+
+
 def _write_executable(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
-    os.chmod(path, 0o755)
+    if content.startswith("#!/usr/bin/python3\n") or content.startswith("#!/usr/bin/env python3\n"):
+        payload_path = path.with_name(f".{path.name}.py")
+        payload_path.write_text(content, encoding="utf-8")
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        path.symlink_to(_get_py_launcher())
+        return
+    cache_dir = _get_exec_cache_dir()
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
+    cached = cache_dir / f"mock_{digest}"
+    if not cached.exists():
+        cached.write_text(content, encoding="utf-8")
+        os.chmod(cached, 0o755)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    path.symlink_to(cached)
 
 
 def _create_mock_claude(bin_dir: Path, log_file: Path) -> Path:
+    (bin_dir / ".claude.logpath").write_text(str(log_file), encoding="utf-8")
     script = f"""#!/usr/bin/python3
 import json, os, sys, time
 
-LOG = {str(log_file)!r}
+LOG = open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), ".claude.logpath"), encoding="utf-8").read().strip()
 args = sys.argv[1:]
 
 def record(entry):
@@ -78,10 +123,11 @@ record({{
 }})
 
 if "--resume" in args and "--input-format" not in args:
+    import select
     idx = args.index("--resume")
     sid = args[idx + 1] if idx + 1 < len(args) else ""
     print(f"CLAUDE_RESUMED:{{sid}}", flush=True)
-    time.sleep(5)
+    select.select([sys.stdin], [], [], 5.0)
     sys.exit(0)
 
 def emit(obj):
@@ -111,7 +157,17 @@ for raw in sys.stdin:
     mtype = msg.get("type")
     if mtype == "control_request":
         req = msg.get("request") or {{}}
-        if req.get("subtype") == "interrupt":
+        if req.get("subtype") == "initialize":
+            emit({{
+                "type": "control_response",
+                "subtype": "success",
+                "response": {{
+                    "subtype": "success",
+                    "request_id": msg.get("request_id", ""),
+                    "response": {{"models": [], "commands": []}},
+                }},
+            }})
+        elif req.get("subtype") == "interrupt":
             emit({{
                 "type": "result",
                 "subtype": "interrupted",
@@ -263,10 +319,11 @@ for raw in sys.stdin:
 
 
 def _create_mock_codex_app_server(bin_dir: Path, log_file: Path) -> Path:
+    (bin_dir / ".codex.logpath").write_text(str(log_file), encoding="utf-8")
     script = f"""#!/usr/bin/python3
 import json, os, sys, time
 
-LOG = {str(log_file)!r}
+LOG = open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), ".codex.logpath"), encoding="utf-8").read().strip()
 args = sys.argv[1:]
 
 def record(entry):
@@ -289,9 +346,10 @@ record({{
 }})
 
 if args and args[0] == "resume":
+    import select
     tid = args[1] if len(args) > 1 else ""
     print(f"CODEX_RESUMED:{{tid}}", flush=True)
-    time.sleep(5)
+    select.select([sys.stdin], [], [], 5.0)
     sys.exit(0)
 
 def emit(obj):
@@ -318,6 +376,8 @@ for raw in sys.stdin:
         emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"serverInfo": {{"name": "codex", "version": "0.172.0"}}}}}})
     elif method == "initialized":
         continue
+    elif method == "model/list":
+        emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"data": []}}}})
     elif method == "thread/start":
         emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"thread": {{"id": thread_id, "model": "gpt-5.4"}}}}}})
     elif method == "thread/resume":
@@ -408,10 +468,11 @@ for raw in sys.stdin:
 
 
 def _create_mock_codex_exec_only(bin_dir: Path, log_file: Path) -> Path:
+    (bin_dir / ".codex_exec.logpath").write_text(str(log_file), encoding="utf-8")
     script = f"""#!/usr/bin/python3
-import json, sys
+import json, os, sys
 
-LOG = {str(log_file)!r}
+LOG = open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), ".codex_exec.logpath"), encoding="utf-8").read().strip()
 args = sys.argv[1:]
 with open(LOG, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"argv": args}}) + "\\n")
@@ -477,7 +538,11 @@ class V2BackendTestBase(unittest.TestCase):
         )
         self.server = OrcaHTTPServer(("127.0.0.1", 0), self.app)
         self.host, self.port = self.server.server_address[:2]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
         self.thread.start()
 
         status, _, reg = self.request("POST", "/api/repos", body={"path": str(self.repo_dir)})
@@ -492,7 +557,7 @@ class V2BackendTestBase(unittest.TestCase):
         self.thread.join(timeout=3.0)
         os.environ.clear()
         os.environ.update(self._old_env)
-        probe_cli_capabilities(force_refresh=True)
+        clear_cli_capability_cache()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def request(
@@ -737,6 +802,7 @@ class TestV2ClaudeChat(V2BackendTestBase):
 class TestV2CodexAppServerAndFallback(V2BackendTestBase):
     def test_codex_app_server_streaming_approval_and_interrupt(self) -> None:
         log_file = self.tmp_dir / "codex_log.jsonl"
+        _create_mock_claude(self.fake_bin, self.tmp_dir / "unused_claude_log.jsonl")
         _create_mock_codex_app_server(self.fake_bin, log_file)
         os.environ["TMUX"] = "/tmp/tmux-1000/default,11,0"
         os.environ["TMUX_PANE"] = "%2"
@@ -1415,7 +1481,7 @@ if args and args[0] == "app-server":
 if args and args[0] == "exec":
     prompt = sys.stdin.read().strip()
     if "SLOW_TURN" in prompt:
-        time.sleep(1.0)
+        time.sleep(0.35)
     else:
         chunk = ("stderr-progress-line-" + ("x" * 100) + "\\n") * 1200
         sys.stderr.write(chunk)
@@ -3286,7 +3352,7 @@ for line in sys.stdin:
             self.assertEqual(st_send, 202)
             self.drain_until(
                 ws_chat,
-                lambda msg, _: msg.get("type") == "message_delta" and "Starting long step" in msg.get("delta", ""),
+                lambda msg, _: msg.get("type") == "message_delta" and "Working on:" in msg.get("delta", ""),
                 timeout=5.0,
             )
 
@@ -6669,7 +6735,7 @@ for raw in sys.stdin:
         emit({{"jsonrpc": "2.0", "id": rpc_id, "result": {{"turn": {{"id": turn_id}}}}}})
         emit({{"jsonrpc": "2.0", "method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": turn_id}}}}}})
         if "HOLD_STEER" in prompt_text:
-            time.sleep(0.6)
+            time.sleep(0.25)
         emit({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": tid, "item": {{"id": f"am_{{turn_n}}", "type": "agentMessage", "text": f"Ack: {{prompt_text}}"}}}}}})
         emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed"}}}}}})
     elif method == "turn/steer":

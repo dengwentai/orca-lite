@@ -1,7 +1,5 @@
 import { buildWsUrl } from "./api.js";
-import { checkWsFailureRecovery, computeWsBackoffMs, getDocumentTheme } from "./ui_utils.js";
-
-const MAX_CONSECUTIVE_FAILED_OPENS = 3;
+import { createWsReconnectController, getDocumentTheme } from "./ui_utils.js";
 
 const DARK_TERM_THEME = {
   background: "#111111",
@@ -85,15 +83,21 @@ class TerminalPane {
     this.sessionStatus = "idle";
     this.disposed = false;
     this.opened = false;
-    this.reconnectAttempt = 0;
-    this.consecutiveFailedOpens = 0;
-    this.reconnectTimer = null;
     this.fitTimer = null;
     this.resetBeforeNextOutput = false;
     this.lastCols = 0;
     this.lastRows = 0;
     this.ws = null;
     this.resizeObserver = null;
+    this.reconnect = createWsReconnectController({
+      sessionId: this.sessionId,
+      isAborted: () => this.disposed,
+      onReconnect: () => this.connect(),
+      onSchedule: () => this.setConnectionState("reconnecting"),
+      onUnauthorized: this.onAuthExpired,
+      onSessionMissing: this.onSessionMissing,
+      onStop: () => this.setConnectionState("closed"),
+    });
 
     this.hostEl = document.createElement("div");
     this.hostEl.className = "xterm-mount";
@@ -214,12 +218,9 @@ class TerminalPane {
     if (this.disposed) {
       return;
     }
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.reconnect.clearTimer();
 
-    const isReconnect = this.reconnectAttempt > 0;
+    const isReconnect = this.reconnect.attempt > 0;
     this.setConnectionState(isReconnect ? "reconnecting" : "connecting");
 
     let didOpen = false;
@@ -233,8 +234,7 @@ class TerminalPane {
       }
       didOpen = true;
       this.resetBeforeNextOutput = isReconnect;
-      this.reconnectAttempt = 0;
-      this.consecutiveFailedOpens = 0;
+      this.reconnect.onOpen();
       this.setConnectionState("connected");
       if (this.opened) {
         this.lastCols = 0;
@@ -293,39 +293,13 @@ class TerminalPane {
         return;
       }
 
-      if (!didOpen && event.code === 1006) {
-        this.consecutiveFailedOpens += 1;
-        if (this.consecutiveFailedOpens >= MAX_CONSECUTIVE_FAILED_OPENS) {
-          this.setConnectionState("closed");
-          checkWsFailureRecovery(
-            this.consecutiveFailedOpens,
-            MAX_CONSECUTIVE_FAILED_OPENS,
-            this.onAuthExpired,
-            {
-              isAborted: () => this.disposed,
-              sessionId: this.sessionId,
-              onSessionMissing: this.onSessionMissing,
-            }
-          );
-          return;
-        }
-      }
-
-      const delay = computeWsBackoffMs(this.reconnectAttempt);
-      this.reconnectAttempt += 1;
-      this.setConnectionState("reconnecting");
-      this.reconnectTimer = window.setTimeout(() => {
-        this.connect();
-      }, delay);
+      this.reconnect.handleClose({ didOpen, code: event.code });
     };
   }
 
   dispose() {
     this.disposed = true;
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.reconnect.dispose();
     if (this.fitTimer) {
       window.clearTimeout(this.fitTimer);
       this.fitTimer = null;

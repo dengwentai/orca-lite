@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 from http import HTTPStatus
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -96,6 +97,22 @@ _MIME_OVERRIDES = {
     ".svg": "image/svg+xml",
     ".map": "application/json; charset=utf-8",
 }
+
+
+def _etag_matches(header_value: Optional[str], current_etag: str) -> bool:
+    if not header_value:
+        return False
+    for raw_tag in header_value.split(","):
+        tag = raw_tag.strip()
+        if not tag:
+            continue
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == current_etag:
+            return True
+    return False
 
 
 def _redact_url_userinfo(value: str) -> str:
@@ -671,7 +688,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             cookie: SimpleCookie = SimpleCookie()
             try:
                 cookie.load(cookie_header)
-            except Exception:
+            except CookieError:
                 cookie = SimpleCookie()
             morsel = cookie.get("orca_session")
             if morsel is not None and morsel.value:
@@ -765,6 +782,16 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def _send_not_modified(self, etag: str, cache_control: str) -> None:
+        if self._has_unread_request_body():
+            self.close_connection = True
+        self.send_response(HTTPStatus.NOT_MODIFIED)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_control)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+
     def _serve_static(self, raw_path: str) -> None:
         static_root = self._app().static_dir
         decoded = unquote(raw_path)
@@ -793,11 +820,18 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             return
 
         content = candidate.read_bytes()
+        if segments == ["index.html"]:
+            content = content.replace(b"__ORCA_VERSION__", __version__.encode("utf-8"))
+        etag = f'"{hashlib.sha256(content).hexdigest()[:32]}"'
+        cache_control = "public, max-age=604800" if (segments and segments[0] == "vendor") else "no-cache"
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
+            self._send_not_modified(etag, cache_control)
+            return
         mime = _MIME_OVERRIDES.get(candidate.suffix.lower())
         if mime is None:
             guessed, _ = mimetypes.guess_type(str(candidate))
             mime = guessed or "application/octet-stream"
-        self._send_bytes(content, mime, "no-cache")
+        self._send_bytes(content, mime, cache_control, extra_headers=[("ETag", etag)])
 
     def _upgrade_ws(self) -> Optional[WebSocketConnection]:
         try:

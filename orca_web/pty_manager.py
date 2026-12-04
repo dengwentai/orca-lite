@@ -581,7 +581,7 @@ class PtyManager:
 
         try:
             master_fd, proc = _spawn_pty_process(exec_argv, cwd, child_env, cols, rows)
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             raise ValidationError(f"Failed to start PTY session: {exc}") from exc
 
         display_title = (title or "").strip() or f"{agent_type}:{os.path.basename(argv[0])}"
@@ -643,7 +643,7 @@ class PtyManager:
                 cols,
                 rows,
             )
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError):
             return None
 
         live = PtySession(record, master_fd, proc, self._on_status_change)

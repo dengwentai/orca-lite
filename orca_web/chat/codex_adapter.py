@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -654,7 +655,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                     meta = dict(existing.metadata)
                     meta["subagent_current_op"] = ""
                     self._session.update_message(msg_id, metadata=meta, status="done")
-            except Exception:
+            except (sqlite3.Error, OSError):
                 pass
 
     @staticmethod
@@ -1309,7 +1310,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                         metadata=entry["metadata"],
                         status="done",
                     )
-                except Exception:
+                except (sqlite3.Error, OSError):
                     pass
             self._finalize_running_subagent_cards()
             exit_code, err_text = _finalize_pipe_process(
@@ -1528,7 +1529,7 @@ class CodexExecAdapter(_BaseChatAdapter):
             for msg_id in list(open_item_ids):
                 try:
                     self._session.update_message(msg_id, status="done")
-                except Exception:
+                except (sqlite3.Error, OSError):
                     pass
             code = (
                 _kill_process_group(proc, timeout=0.5)

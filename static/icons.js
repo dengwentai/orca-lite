@@ -28,7 +28,7 @@ export function renderAgentIcon(agentType, size = 12) {
 
 export function renderStatusGlyph(status, { withDataAttr = false } = {}) {
   const normalized = status || "idle";
-  const attr = withDataAttr ? " data-pane-dot" : "";
+  const attr = withDataAttr ? ` data-pane-dot data-status-key="${escapeHtml(normalized)}"` : "";
   if (normalized === "running") {
     return `<span class="status-glyph status-running" title="Working"${attr}>${renderIcon("icon-spinner", { size: 11 })}</span>`;
   }
