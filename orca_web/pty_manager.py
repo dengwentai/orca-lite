@@ -299,7 +299,8 @@ class PtySession:
                 self._recent_tail.extend(chunk)
                 _trim_utf8_buffer(self._recent_tail, _RECENT_TAIL_LIMIT)
                 self.last_output_at = time.monotonic()
-                if self.status not in (SessionStatus.RUNNING, SessionStatus.EXITED):
+                is_shell = self.record.agent_type == AgentType.SHELL.value
+                if not is_shell and self.status not in (SessionStatus.RUNNING, SessionStatus.EXITED):
                     self.status = SessionStatus.RUNNING
                     status_changed = True
                 exit_code = self.exit_code
