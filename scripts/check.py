@@ -45,18 +45,7 @@ _FILE_SIZE_DEFAULTS = {
     "css": 1600,
     "py_test": 1500,
 }
-_FILE_SIZE_RATCHETS: Dict[str, int] = {
-    "orca_web/server.py": 1924,
-    "orca_web/chat/codex_adapter.py": 1619,
-    "orca_web/chat/common.py": 1316,
-    "orca_web/chat/session.py": 1253,
-    "static/app.js": 3393,
-    "static/chat_view.js": 2840,
-    "static/chat_cards.js": 1497,
-    "static/styles.css": 6169,
-    "tests/test_backend.py": 1938,
-    "tests/test_v2_chat_and_files.py": 7012,
-}
+_FILE_SIZE_RATCHETS: Dict[str, int] = {}
 _CSS_SCAN_RE = re.compile(
     r"""(?P<str>'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*")|(?P<comment>/\*[\s\S]*?(?:\*/|$))"""
 )
