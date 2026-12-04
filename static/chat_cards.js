@@ -1,7 +1,14 @@
-import { isSteeredUserMessage, isSubagentToolMessage } from "./chat_turns.js";
+import {
+  classifyToolCall,
+  getSubagentActionVerb,
+  getToolPairingKey,
+  isSteeredUserMessage,
+  isToolErrorResult,
+  isWriteToolName,
+} from "./chat_turns.js";
 import { CHEVRON_SVG, FILE_ICON_SVG, SPINNER_SVG, renderIcon } from "./icons.js";
 import { escapeHtml, renderMarkdown, renderUserPrompt } from "./markdown.js";
-import { compactModelLabel } from "./ui_utils.js";
+import { formatAgentLabel } from "./ui_utils.js";
 
 const SUBAGENT_ICON_SVG = renderIcon("icon-subagent", { size: 13, cls: "tool-svg subagent-svg" });
 const EDIT_ICON_SVG = renderIcon("icon-pencil", { size: 12, cls: "tool-svg" });
@@ -20,6 +27,8 @@ const DISPATCH_STATUS_LABELS = {
   exited: "Exited",
 };
 
+const SAFE_HTTP_URL_RE = new RegExp("^https?:" + String.fromCharCode(47, 47) + "[^\\s<>\"']+$", "i");
+
 export function getDispatchStatusMeta(status) {
   const raw = String(status || "").trim().toLowerCase();
   if (!raw) {
@@ -32,21 +41,6 @@ export function getDispatchStatusMeta(status) {
   };
 }
 
-function formatDispatchAgentLabel(agentType) {
-  const raw = String(agentType || "").trim();
-  if (!raw) {
-    return "";
-  }
-  const lower = raw.toLowerCase();
-  if (lower === "claude") {
-    return "Claude";
-  }
-  if (lower === "codex") {
-    return "Codex";
-  }
-  return raw;
-}
-
 function formatDurationSeconds(ms) {
   const totalSec = Math.max(0, Math.round(Number(ms || 0) / 1000));
   if (totalSec < 60) {
@@ -57,7 +51,7 @@ function formatDurationSeconds(ms) {
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
-function safeJsonPretty(value) {
+export function safeJsonPretty(value) {
   if (value === null || value === undefined) {
     return "";
   }
@@ -70,8 +64,6 @@ function safeJsonPretty(value) {
     return String(value);
   }
 }
-
-const SAFE_HTTP_URL_RE = new RegExp("^https?:" + String.fromCharCode(47, 47) + "[^\\s<>\"']+$", "i");
 
 function isSafeHttpUrl(raw) {
   if (typeof raw !== "string") {
@@ -105,7 +97,7 @@ function countDiffStats(diffText) {
   return { additions, deletions };
 }
 
-function renderUnifiedDiffHtml(diffText) {
+export function renderUnifiedDiffHtml(diffText) {
   const raw = String(diffText || "");
   if (!raw) {
     return "";
@@ -136,7 +128,7 @@ function renderUnifiedDiffHtml(diffText) {
   return `<div class="chat-diff-view" data-testid="chat-diff-view">${rows}</div>`;
 }
 
-function buildEditPreviewDiff(input) {
+export function buildEditPreviewDiff(input) {
   if (!input || typeof input !== "object") {
     return "";
   }
@@ -189,13 +181,14 @@ function summarizeToolCall(msg) {
   const lower = toolName.toLowerCase();
   const filePath = extractFilePathFromTool(toolName, input, meta);
   const serverName = typeof meta.server === "string" ? meta.server.trim() : "";
+  const category = classifyToolCall(msg);
 
   let verb = toolName;
   let icon = FILE_ICON_SVG;
   let target = filePath || "";
   let isFileLink = Boolean(filePath);
 
-  if (serverName) {
+  if (category === "mcp") {
     let cleanTool = toolName;
     const mcpPrefix = `mcp__${serverName}__`;
     if (cleanTool.toLowerCase().startsWith(mcpPrefix.toLowerCase())) {
@@ -206,54 +199,24 @@ function summarizeToolCall(msg) {
     if (!target) {
       target = String(input.query || input.url || input.command || msg.content || "").trim().split("\n")[0];
     }
-  } else if (lower === "read" || lower === "read_file" || lower.includes("read")) {
-    verb = "Read";
+  } else if (category === "reads") {
+    verb = lower === "imageview" ? toolName : "Read";
     icon = FILE_ICON_SVG;
-  } else if (
-    lower === "edit" ||
-    lower === "multiedit" ||
-    lower === "write" ||
-    lower === "write_file" ||
-    lower === "filechange" ||
-    lower === "file_change" ||
-    lower.includes("edit") ||
-    lower.includes("patch")
-  ) {
-    verb = lower === "write" || lower === "write_file" ? "Wrote" : "Edited";
+  } else if (category === "edits") {
+    verb = isWriteToolName(toolName) ? "Wrote" : "Edited";
     icon = EDIT_ICON_SVG;
-  } else if (
-    lower === "bash" ||
-    lower === "commandexecution" ||
-    lower === "command_execution" ||
-    lower === "shell" ||
-    lower.includes("exec")
-  ) {
+  } else if (category === "commands") {
     verb = "Bash";
     icon = BASH_ICON_SVG;
     isFileLink = false;
     target = String(input.command || meta.command || msg.content || "").trim().split("\n")[0];
-  } else if (lower === "grep" || lower === "glob" || lower.includes("search")) {
+  } else if (category === "searches") {
     verb = toolName;
     icon = SEARCH_ICON_SVG;
     isFileLink = false;
-    target = String(input.pattern || input.query || filePath || msg.content || "").trim();
-  } else if (lower === "collabagenttoolcall") {
-    const act = String(meta.subagent_action || input.tool || "").trim().toLowerCase();
-    if (act === "wait" || act === "wait_agent" || act === "waitagent") {
-      verb = "Wait";
-    } else if (act === "send" || act === "send_input" || act === "sendinput") {
-      verb = "Message agent";
-    } else if (act === "interrupt" || act === "interrupt_agent" || act === "interruptagent") {
-      verb = "Interrupt agent";
-    } else if (act === "close" || act === "close_agent" || act === "closeagent") {
-      verb = "Close agent";
-    } else if (act === "resume" || act === "resume_agent" || act === "resumeagent") {
-      verb = "Resume agent";
-    } else if (act === "list" || act === "list_agents" || act === "listagents") {
-      verb = "List agents";
-    } else {
-      verb = String(meta.subagent_role || "Subagent").trim();
-    }
+    target = String(input.pattern || input.query || input.url || filePath || msg.content || "").trim();
+  } else if (category === "subagent") {
+    verb = getSubagentActionVerb(meta, input);
     icon = SUBAGENT_ICON_SVG;
     isFileLink = false;
     target = String(meta.subagent_title || msg.content || "").trim().split("\n")[0];
@@ -406,365 +369,17 @@ export function renderUserMessageHtml(
   `;
 }
 
-export function renderSubagentBodyHtml(
-  msg,
-  resultByToolUseId,
-  subagentChildrenByParentId,
-  state,
-  { depth = 0 } = {}
-) {
-  const meta = msg.metadata || {};
-  const input = meta.input && typeof meta.input === "object" ? meta.input : {};
-  const key = meta.tool_use_id || meta.item_id;
-  const keyStr = key ? String(key) : "";
-  const pairedResult = keyStr && resultByToolUseId ? resultByToolUseId.get(keyStr) : null;
-  const children =
-    keyStr && subagentChildrenByParentId && depth < 4
-      ? subagentChildrenByParentId.get(keyStr) || []
-      : [];
-
-  const promptText = String(meta.subagent_prompt || input.prompt || "").trim();
-  const lastMessage = String(meta.subagent_last_message || "").trim();
-  const resultText =
-    (pairedResult ? String(pairedResult.content || "").trim() : String(meta.output || "").trim()) ||
-    lastMessage;
-  const states = Array.isArray(meta.subagent_states) ? meta.subagent_states : [];
-  const hasBody = Boolean(promptText || states.length > 0 || children.length > 0 || resultText);
-  if (!hasBody) {
-    return "";
-  }
-
-  const sections = [];
-  if (promptText) {
-    sections.push(`
-      <div class="chat-subagent-section">
-        <div class="chat-tool-section-label">Task</div>
-        <div class="chat-subagent-prompt">${escapeHtml(promptText)}</div>
-      </div>
-    `);
-  }
-  if (states.length > 0) {
-    const stateRows = states
-      .map((st) => {
-        const stStatus = String(st.status || "done");
-        const stMsg = String(st.message || st.thread_id || "").trim();
-        return `
-          <div class="chat-subagent-state-row">
-            <span class="chat-subagent-state-pill status-${escapeHtml(stStatus.toLowerCase())}">${escapeHtml(stStatus)}</span>
-            <span class="chat-subagent-state-msg">${escapeHtml(stMsg)}</span>
-          </div>
-        `;
-      })
-      .join("");
-    sections.push(`
-      <div class="chat-subagent-section">
-        <div class="chat-tool-section-label">Agents</div>
-        <div class="chat-subagent-states">${stateRows}</div>
-      </div>
-    `);
-  }
-  if (children.length > 0) {
-    const childHtml = children
-      .map((child) =>
-        renderMessageItemHtml(child, resultByToolUseId, state, {
-          isIntermediate: true,
-          subagentChildrenByParentId,
-          depth: depth + 1,
-        })
-      )
-      .join("");
-    sections.push(`
-      <div class="chat-subagent-section">
-        <div class="chat-tool-section-label">Steps (${children.length})</div>
-        <div class="chat-subagent-steps" data-testid="chat-subagent-steps">${childHtml}</div>
-      </div>
-    `);
-  }
-  if (resultText) {
-    sections.push(`
-      <div class="chat-subagent-section">
-        <div class="chat-tool-section-label">Result</div>
-        <div class="md-prose chat-subagent-result" data-testid="chat-subagent-result">${renderMarkdown(resultText)}</div>
-      </div>
-    `);
-  }
-  return `<div class="chat-subagent-body" data-testid="chat-subagent-body">${sections.join("")}</div>`;
-}
-
-function renderSubagentCardHtml(
-  msg,
-  resultByToolUseId,
-  subagentChildrenByParentId,
-  state,
-  { depth = 0 } = {}
-) {
-  const meta = msg.metadata || {};
-  const input = meta.input && typeof meta.input === "object" ? meta.input : {};
-  const key = meta.tool_use_id || meta.item_id;
-  const keyStr = key ? String(key) : "";
-  const pairedResult = keyStr && resultByToolUseId ? resultByToolUseId.get(keyStr) : null;
-  const children =
-    keyStr && subagentChildrenByParentId && depth < 4
-      ? subagentChildrenByParentId.get(keyStr) || []
-      : [];
-  const isOpen = state && typeof state.isExpanded === "function" ? state.isExpanded(msg.id, false) : false;
-  if (!isOpen && state && typeof state.onHiddenMessage === "function") {
-    for (const child of children) {
-      state.onHiddenMessage(child, subagentChildrenByParentId, depth + 1);
-    }
-  }
-
-  const rawRole = String(
-    meta.subagent_role ||
-      input.subagent_type ||
-      input.role ||
-      input.name ||
-      meta.subagent_action ||
-      "Subagent"
-  ).trim();
-  const rawTitle = String(
-    meta.subagent_title || input.description || input.title || msg.content || "Subagent task"
-  ).trim();
-  const cleanTitle =
-    rawRole && rawTitle.toLowerCase().startsWith(`${rawRole.toLowerCase()}:`)
-      ? rawTitle.slice(rawRole.length + 1).trim() || rawTitle
-      : rawTitle;
-  const roleMatchesTitle = rawRole && rawRole.toLowerCase() === cleanTitle.toLowerCase();
-  const badgeLabel = roleMatchesTitle ? "Subagent" : rawRole || "Subagent";
-  const displayTitle =
-    roleMatchesTitle && cleanTitle.toLowerCase() === "subagent" ? "Subagent task" : cleanTitle;
-  const subagentAction = String(meta.subagent_action || (input && input.tool) || "spawn").trim();
-  const modelLabel = compactModelLabel(meta.subagent_model || input.model || "");
-  const effortLabel = String(
-    meta.subagent_effort || input.reasoning_effort || input.reasoningEffort || ""
-  ).trim();
-  const promptText = String(meta.subagent_prompt || input.prompt || "").trim();
-  const lastMessage = String(meta.subagent_last_message || "").trim();
-  const resultText =
-    (pairedResult ? String(pairedResult.content || "").trim() : String(meta.output || "").trim()) ||
-    lastMessage;
-  const states = Array.isArray(meta.subagent_states) ? meta.subagent_states : [];
-  const activity = String(meta.subagent_activity || "").trim();
-  const currentOp = String(meta.subagent_current_op || "").trim();
-  const isErrorResult = Boolean(
-    (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
-      meta.is_error ||
-      msg.status === "error"
-  );
-  const isRunning = msg.status === "running";
-
-  const stepCount = children.length;
-  const statusParts = [];
-  if (isRunning) {
-    statusParts.push(activity ? activity : "Running");
-  } else if (isErrorResult) {
-    statusParts.push("Failed");
-  } else {
-    statusParts.push("Done");
-  }
-  if (stepCount > 0) {
-    statusParts.push(`${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
-  } else if (states.length > 0) {
-    statusParts.push(`${states.length} ${states.length === 1 ? "agent" : "agents"}`);
-  }
-  const statusText = statusParts.join(" · ");
-  const hasBody = Boolean(promptText || states.length > 0 || children.length > 0 || resultText);
-  const bodyHtml =
-    isOpen && hasBody
-      ? renderSubagentBodyHtml(msg, resultByToolUseId, subagentChildrenByParentId, state, { depth })
-      : "";
-  const liveOpHtml =
-    isRunning && currentOp
-      ? `<div class="chat-subagent-live-op" data-testid="chat-subagent-live-op" title="${escapeHtml(currentOp)}">${escapeHtml(currentOp)}</div>`
-      : "";
-  const previewText = !isRunning && lastMessage ? lastMessage.replace(/\s+/g, " ").trim().slice(0, 180) : "";
-  const previewHtml = previewText
-    ? `<div class="chat-subagent-preview" data-testid="chat-subagent-preview" title="${escapeHtml(previewText)}">${escapeHtml(previewText)}</div>`
-    : "";
-
-  return `
-    <div
-      class="chat-subagent-card${isOpen ? " open" : ""}${isRunning ? " is-running" : ""}${isErrorResult ? " tool-error" : ""}"
-      data-msg-id="${escapeHtml(msg.id)}"
-      data-subagent-depth="${depth}"
-      data-subagent-action="${escapeHtml(subagentAction)}"
-      data-testid="chat-subagent-card"
-    >
-      <button
-        type="button"
-        class="chat-subagent-row"
-        data-action="toggle-collapse"
-        data-collapse-id="${escapeHtml(msg.id)}"
-        data-testid="chat-subagent-toggle"
-        aria-expanded="${isOpen ? "true" : "false"}"
-      >
-        <span class="chat-subagent-main">
-          ${SUBAGENT_ICON_SVG}
-          <span class="chat-subagent-badge">${escapeHtml(badgeLabel)}</span>
-          <span class="chat-subagent-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
-          ${modelLabel ? `<span class="chat-subagent-model">${escapeHtml(modelLabel)}</span>` : ""}
-          ${effortLabel ? `<span class="chat-subagent-effort-pill" data-testid="chat-subagent-effort">${escapeHtml(effortLabel)}</span>` : ""}
-        </span>
-        <span class="chat-subagent-right">
-          ${isRunning ? SPINNER_SVG : ""}
-          <span class="chat-subagent-status${isRunning ? " is-running" : ""}${isErrorResult ? " is-error" : ""}">${escapeHtml(statusText)}</span>
-          ${hasBody ? CHEVRON_SVG : ""}
-        </span>
-      </button>
-      ${liveOpHtml}
-      ${previewHtml}
-      ${bodyHtml}
-    </div>
-  `;
-}
-
-function renderSubagentGroupHtml(
-  items,
-  groupId,
-  resultByToolUseId,
-  state = {},
-  { subagentChildrenByParentId = null, depth = 0 } = {}
-) {
-  const list = Array.isArray(items) ? items : [];
-  const total = list.length;
-  let runningCount = 0;
-  let errorCount = 0;
-
-  for (const item of list) {
-    if (!item) {
-      continue;
-    }
-    const meta = item.metadata || {};
-    const key = meta.tool_use_id || meta.item_id;
-    const pairedResult = key && resultByToolUseId ? resultByToolUseId.get(String(key)) : null;
-    if (item.status === "running") {
-      runningCount += 1;
-    }
-    const isErr = Boolean(
-      (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
-        meta.is_error ||
-        item.status === "error"
-    );
-    if (isErr) {
-      errorCount += 1;
-    }
-  }
-
-  const doneCount = total - runningCount;
-  const defaultOpen = runningCount > 0;
-  const isOpen =
-    state && typeof state.isExpanded === "function"
-      ? state.isExpanded(groupId, defaultOpen)
-      : defaultOpen;
-  const label =
-    runningCount > 0
-      ? `Kicked off ${total} subagents · ${runningCount} running${doneCount ? ` · ${doneCount} done` : ""}`
-      : `Ran ${total} subagents · ${errorCount ? `${errorCount} ${errorCount === 1 ? "error" : "errors"}` : "Completed"}`;
-  const cardsHtml = list
-    .map((item) =>
-      renderMessageItemHtml(item, resultByToolUseId, state, {
-        isIntermediate: true,
-        subagentChildrenByParentId,
-        depth,
-      })
-    )
-    .join("");
-
-  return `
-    <div
-      class="chat-subagent-group${isOpen ? " open" : ""}${runningCount > 0 ? " is-running" : ""}${errorCount > 0 ? " has-error" : ""}"
-      data-group-id="${escapeHtml(groupId)}"
-      data-testid="chat-subagent-group"
-    >
-      <button
-        type="button"
-        class="chat-subagent-group-header"
-        data-action="toggle-collapse"
-        data-collapse-id="${escapeHtml(groupId)}"
-        data-default-open="${defaultOpen ? "1" : "0"}"
-        data-testid="chat-subagent-group-toggle"
-        aria-expanded="${isOpen ? "true" : "false"}"
-      >
-        <span class="chat-subagent-group-main">
-          ${SUBAGENT_ICON_SVG}
-          <span class="chat-subagent-group-label">${escapeHtml(label)}</span>
-        </span>
-        <span class="chat-subagent-group-right">
-          ${runningCount > 0 ? SPINNER_SVG : ""}
-          ${CHEVRON_SVG}
-        </span>
-      </button>
-      <div class="chat-subagent-group-body${isOpen ? "" : " hidden"}" data-testid="chat-subagent-group-body">
-        ${cardsHtml}
-      </div>
-    </div>
-  `;
-}
-
-export function renderGroupedIntermediateItemsHtml(
-  items,
-  resultByToolUseId,
-  state = {},
-  { subagentChildrenByParentId = null, groupPrefix = "" } = {}
-) {
-  const list = Array.isArray(items) ? items : [];
-  const htmlParts = [];
-  let idx = 0;
-
-  while (idx < list.length) {
-    const item = list[idx];
-    if (isSubagentToolMessage(item)) {
-      const run = [item];
-      let nextIdx = idx + 1;
-      while (nextIdx < list.length && isSubagentToolMessage(list[nextIdx])) {
-        run.push(list[nextIdx]);
-        nextIdx += 1;
-      }
-      if (run.length === 1) {
-        htmlParts.push(
-          renderMessageItemHtml(run[0], resultByToolUseId, state, {
-            isIntermediate: true,
-            subagentChildrenByParentId,
-          })
-        );
-      } else {
-        const groupId = `${groupPrefix ? `${groupPrefix}:` : ""}subagent-group:${run[0].id}`;
-        htmlParts.push(
-          renderSubagentGroupHtml(run, groupId, resultByToolUseId, state, {
-            subagentChildrenByParentId,
-          })
-        );
-      }
-      idx = nextIdx;
-    } else {
-      htmlParts.push(
-        renderMessageItemHtml(item, resultByToolUseId, state, {
-          isIntermediate: true,
-          subagentChildrenByParentId,
-        })
-      );
-      idx += 1;
-    }
-  }
-
-  return htmlParts.join("");
-}
-
 export function renderMessageItemHtml(
   msg,
   resultByToolUseId,
   state = {},
-  { isIntermediate = false, subagentChildrenByParentId = null, depth = 0 } = {}
+  { isIntermediate = false } = {}
 ) {
   const isExpanded =
     state && typeof state.isExpanded === "function" ? state.isExpanded : () => false;
 
   if (msg.role === "user" && msg.kind === "text") {
     return renderUserMessageHtml(msg, state.userCtx || {});
-  }
-
-  if (isSubagentToolMessage(msg) && depth < 4) {
-    return renderSubagentCardHtml(msg, resultByToolUseId, subagentChildrenByParentId, state, { depth });
   }
 
   if (msg.kind === "thinking") {
@@ -826,7 +441,7 @@ export function renderMessageItemHtml(
     const repoName = String(meta.repo_name || "").trim();
     const worktreeName = String(meta.worktree_name || "").trim();
     const branch = String(meta.branch || "").trim();
-    const agentLabel = formatDispatchAgentLabel(meta.agent_type);
+    const agentLabel = formatAgentLabel(meta.agent_type);
     const title = String(meta.title || msg.content || "").trim();
     const targetSuffix = worktreeName || branch;
     const targetPath =
@@ -929,8 +544,8 @@ export function renderMessageItemHtml(
   if (msg.kind === "tool_use") {
     const summary = summarizeToolCall(msg);
     const meta = msg.metadata || {};
-    const key = meta.tool_use_id || meta.item_id;
-    const pairedResult = key && resultByToolUseId ? resultByToolUseId.get(String(key)) : null;
+    const keyStr = getToolPairingKey(meta);
+    const pairedResult = keyStr && resultByToolUseId ? resultByToolUseId.get(keyStr) : null;
     const isOpen = isExpanded(msg.id, false);
     const targetHtml = summary.isFileLink
       ? `<button type="button" class="chat-tool-file-btn" data-action="open-file" data-path="${escapeHtml(summary.filePath)}">${escapeHtml(summary.target)}</button>`
@@ -953,12 +568,7 @@ export function renderMessageItemHtml(
     const safeSearchResults = rawSearchResults.filter((item) => item && isSafeHttpUrl(item.url));
     const isRunning = msg.status === "running";
     const hasDetail = Boolean(diffText || inputText || resultText || safeSearchResults.length > 0 || isRunning);
-    const isErrorResult = Boolean(
-      (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
-        meta.is_error ||
-        msg.status === "error" ||
-        (summary.exitCode !== null && summary.exitCode !== 0)
-    );
+    const isErrorResult = isToolErrorResult(msg, pairedResult, { exitCode: summary.exitCode });
 
     const detailSections = [];
     if (diffText) {
@@ -1064,365 +674,6 @@ export function renderMessageItemHtml(
   }
 
   return "";
-}
-
-function renderApprovalCardHtml(ap, { busy = false, feedbackText = "" } = {}) {
-  const reqId = ap.request_id;
-  const disabledAttr = busy ? " disabled" : "";
-  const input = ap.input && typeof ap.input === "object" ? ap.input : {};
-  const diffSource =
-    (typeof ap.diff === "string" && ap.diff.trim() ? ap.diff : "") ||
-    (typeof input.diff === "string" && input.diff.trim() ? input.diff : "") ||
-    buildEditPreviewDiff(input);
-  const cmdSource =
-    (typeof ap.command === "string" && ap.command.trim() ? ap.command.trim() : "") ||
-    (typeof input.command === "string" && input.command.trim() ? input.command.trim() : "");
-
-  let previewHtml = "";
-  if (diffSource) {
-    previewHtml = renderUnifiedDiffHtml(diffSource);
-  } else if (cmdSource) {
-    previewHtml = `<pre class="chat-approval-preview chat-approval-cmd">$ ${escapeHtml(cmdSource)}</pre>`;
-  } else {
-    const detailPreview = safeJsonPretty(ap.input);
-    if (detailPreview) {
-      previewHtml = `<pre class="chat-approval-preview">${escapeHtml(detailPreview)}</pre>`;
-    }
-  }
-
-  const allowSessionBtnHtml =
-    ap.allow_session_supported !== false
-      ? `<button
-          type="button"
-          class="btn btn-secondary btn-xs"
-          data-action="resolve-approval"
-          data-request-id="${escapeHtml(reqId)}"
-          data-decision="allow_session"
-          data-testid="approval-allow-session-btn"
-          ${disabledAttr}
-        >Allow for session</button>`
-      : "";
-
-  return `
-    <div class="chat-approval-card" data-request-id="${escapeHtml(reqId)}" data-testid="approval-card-${escapeHtml(reqId)}">
-      <div class="chat-approval-top">
-        <div class="chat-approval-title-row">
-          <span class="status-dot status-needs_input"></span>
-          <span class="chat-approval-badge">Needs You</span>
-          <strong class="chat-approval-title">${escapeHtml(ap.title || ap.tool_name || "Approval Required")}</strong>
-        </div>
-        ${ap.tool_name ? `<span class="chat-approval-tool">${escapeHtml(ap.tool_name)}</span>` : ""}
-      </div>
-      ${ap.summary ? `<div class="chat-approval-summary">${escapeHtml(ap.summary)}</div>` : ""}
-      ${previewHtml}
-      <input
-        type="text"
-        class="chat-approval-feedback-input"
-        data-role="deny-feedback"
-        data-request-id="${escapeHtml(reqId)}"
-        value="${escapeHtml(feedbackText)}"
-        placeholder="Optional reason or instruction if denying..."
-        ${disabledAttr}
-      />
-      <div class="chat-approval-actions">
-        <button
-          type="button"
-          class="btn btn-primary btn-xs"
-          data-action="resolve-approval"
-          data-request-id="${escapeHtml(reqId)}"
-          data-decision="allow"
-          data-testid="approval-allow-btn"
-          ${disabledAttr}
-        >Allow</button>
-        ${allowSessionBtnHtml}
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs chat-deny-btn"
-          data-action="resolve-approval"
-          data-request-id="${escapeHtml(reqId)}"
-          data-decision="deny"
-          data-testid="approval-deny-btn"
-          ${disabledAttr}
-        >Deny</button>
-      </div>
-    </div>
-  `;
-}
-
-function getQuestionKey(q, idx) {
-  if (q && typeof q.id === "string" && q.id.trim()) {
-    return q.id.trim();
-  }
-  if (q && typeof q.question === "string" && q.question.trim()) {
-    return q.question.trim();
-  }
-  return String(idx);
-}
-
-function getQuestionsFromApproval(ap) {
-  if (ap && Array.isArray(ap.questions)) {
-    return ap.questions;
-  }
-  if (ap && ap.input && Array.isArray(ap.input.questions)) {
-    return ap.input.questions;
-  }
-  return [];
-}
-
-export function buildQuestionAnswers(ap, draft = {}) {
-  const questions = getQuestionsFromApproval(ap);
-  const safeDraft = draft && typeof draft === "object" ? draft : {};
-  const answers = {};
-  let hasAnyAnswer = questions.length === 0;
-
-  for (let idx = 0; idx < questions.length; idx += 1) {
-    const q = questions[idx];
-    const qKey = getQuestionKey(q, idx);
-    const entry = safeDraft[qKey] || { selected: [], otherSelected: false, otherText: "" };
-    const multi = Boolean(q.multi_select ?? q.multiSelect);
-    const options = Array.isArray(q.options) ? q.options : [];
-    const otherText = String(entry.otherText || "").trim();
-    let value = "";
-    if (multi) {
-      const chosen = Array.isArray(entry.selected) ? [...entry.selected] : [];
-      if (entry.otherSelected && otherText) {
-        chosen.push(otherText);
-      }
-      answers[qKey] = chosen;
-      if (chosen.length > 0) {
-        hasAnyAnswer = true;
-      }
-      continue;
-    } else if (options.length === 0 || entry.otherSelected) {
-      value = otherText;
-    } else {
-      value = (entry.selected && entry.selected[0]) || "";
-    }
-    answers[qKey] = value;
-    if (value) {
-      hasAnyAnswer = true;
-    }
-  }
-
-  return { answers, hasAnyAnswer };
-}
-
-function renderQuestionCardHtml(ap, draftState = {}, { busy = false } = {}) {
-  const reqId = ap.request_id;
-  const disabledAttr = busy ? " disabled" : "";
-  const questions = getQuestionsFromApproval(ap);
-  const draft = draftState && typeof draftState === "object" ? draftState : {};
-
-  const questionsHtml = questions
-    .map((q, qIdx) => {
-      const qKey = getQuestionKey(q, qIdx);
-      const entry = draft[qKey] || { selected: [], otherSelected: false, otherText: "" };
-      const selectedSet = new Set(Array.isArray(entry.selected) ? entry.selected : []);
-      const multiSelect = Boolean(q.multi_select ?? q.multiSelect);
-      const inputType = multiSelect ? "checkbox" : "radio";
-      const options = Array.isArray(q.options) ? q.options : [];
-      const allowOther = options.length === 0 || (q.allow_other !== false && q.isOther !== false);
-      const isSecret = Boolean(q.is_secret ?? q.isSecret);
-      const header = String(q.header || "").trim();
-      const prompt = String(q.question || q.prompt || q.title || "").trim();
-      const groupName = `chat-q-${reqId}-${qIdx}`;
-
-      const optionsHtml = options
-        .map((opt, optIdx) => {
-          const optLabel = String(typeof opt === "string" ? opt : opt.label || opt.value || "").trim();
-          const optDesc = typeof opt === "object" && opt ? String(opt.description || "").trim() : "";
-          const checked = selectedSet.has(optLabel);
-          return `
-            <label class="chat-question-option${checked ? " is-selected" : ""}">
-              <input
-                type="${inputType}"
-                name="${escapeHtml(groupName)}"
-                value="${escapeHtml(optLabel)}"
-                data-action="question-option"
-                data-request-id="${escapeHtml(reqId)}"
-                data-question-key="${escapeHtml(qKey)}"
-                data-multi="${multiSelect ? "1" : "0"}"
-                data-option-index="${optIdx}"
-                ${checked ? "checked" : ""}
-                ${disabledAttr}
-              />
-              <span class="chat-question-option-body">
-                <span class="chat-question-option-label">${escapeHtml(optLabel)}</span>
-                ${optDesc ? `<span class="chat-question-option-desc">${escapeHtml(optDesc)}</span>` : ""}
-              </span>
-            </label>
-          `;
-        })
-        .join("");
-
-      let otherHtml = "";
-      if (allowOther && options.length > 0) {
-        const otherChecked = Boolean(entry.otherSelected);
-        otherHtml = `
-          <div class="chat-question-other-row">
-            <label class="chat-question-option${otherChecked ? " is-selected" : ""}">
-              <input
-                type="${inputType}"
-                name="${escapeHtml(groupName)}"
-                value="__other__"
-                data-action="question-option"
-                data-request-id="${escapeHtml(reqId)}"
-                data-question-key="${escapeHtml(qKey)}"
-                data-multi="${multiSelect ? "1" : "0"}"
-                data-is-other="1"
-                ${otherChecked ? "checked" : ""}
-                ${disabledAttr}
-              />
-              <span class="chat-question-option-body">
-                <span class="chat-question-option-label">Other</span>
-              </span>
-            </label>
-            <input
-              type="${isSecret ? "password" : "text"}"
-              class="chat-question-other-input"
-              data-action="question-other-input"
-              data-request-id="${escapeHtml(reqId)}"
-              data-question-key="${escapeHtml(qKey)}"
-              data-multi="${multiSelect ? "1" : "0"}"
-              value="${escapeHtml(entry.otherText || "")}"
-              placeholder="Type a custom answer..."
-              ${disabledAttr}
-            />
-          </div>
-        `;
-      } else if (options.length === 0) {
-        otherHtml = `
-          <input
-            type="${isSecret ? "password" : "text"}"
-            class="chat-question-other-input"
-            data-action="question-other-input"
-            data-request-id="${escapeHtml(reqId)}"
-            data-question-key="${escapeHtml(qKey)}"
-            data-multi="0"
-            value="${escapeHtml(entry.otherText || "")}"
-            placeholder="Type your answer..."
-            ${disabledAttr}
-          />
-        `;
-      }
-
-      return `
-        <div class="chat-question-block" data-question-key="${escapeHtml(qKey)}">
-          ${header ? `<div class="chat-question-header">${escapeHtml(header)}</div>` : ""}
-          ${prompt ? `<div class="chat-question-prompt">${escapeHtml(prompt)}</div>` : ""}
-          ${options.length > 0 ? `<div class="chat-question-options">${optionsHtml}</div>` : ""}
-          ${otherHtml}
-        </div>
-      `;
-    })
-    .join("");
-
-  return `
-    <div
-      class="chat-approval-card chat-question-card"
-      data-request-id="${escapeHtml(reqId)}"
-      data-testid="chat-question-card"
-    >
-      <div class="chat-approval-top">
-        <div class="chat-approval-title-row">
-          <span class="status-dot status-needs_input"></span>
-          <span class="chat-approval-badge">Question</span>
-          <strong class="chat-approval-title">${escapeHtml(ap.title || "Input Needed")}</strong>
-        </div>
-      </div>
-      ${ap.summary ? `<div class="chat-approval-summary">${escapeHtml(ap.summary)}</div>` : ""}
-      <div class="chat-question-list">${questionsHtml}</div>
-      <div class="chat-approval-actions">
-        <button
-          type="button"
-          class="btn btn-primary btn-xs"
-          data-action="submit-question"
-          data-request-id="${escapeHtml(reqId)}"
-          data-testid="question-submit-btn"
-          ${disabledAttr}
-        >Submit</button>
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs chat-deny-btn"
-          data-action="deny-approval"
-          data-request-id="${escapeHtml(reqId)}"
-          data-testid="question-cancel-btn"
-          ${disabledAttr}
-        >Cancel</button>
-      </div>
-    </div>
-  `;
-}
-
-function renderPlanApprovalCardHtml(ap, { busy = false, feedbackText = "" } = {}) {
-  const reqId = ap.request_id;
-  const disabledAttr = busy ? " disabled" : "";
-  const input = ap.input && typeof ap.input === "object" ? ap.input : {};
-  const planText = String(ap.plan_text || input.plan || input.plan_text || ap.summary || "").trim();
-
-  return `
-    <div
-      class="chat-approval-card chat-plan-approval-card"
-      data-request-id="${escapeHtml(reqId)}"
-      data-testid="chat-plan-approval-card"
-    >
-      <div class="chat-approval-top">
-        <div class="chat-approval-title-row">
-          <span class="status-dot status-needs_input"></span>
-          <span class="chat-approval-badge">Plan Approval</span>
-          <strong class="chat-approval-title">${escapeHtml(ap.title || "Approve Execution Plan")}</strong>
-        </div>
-      </div>
-      ${
-        planText
-          ? `<div class="chat-plan-preview md-prose" data-testid="chat-plan-preview">${renderMarkdown(planText)}</div>`
-          : ""
-      }
-      <input
-        type="text"
-        class="chat-approval-feedback-input"
-        data-role="deny-feedback"
-        data-request-id="${escapeHtml(reqId)}"
-        data-testid="plan-feedback-input"
-        value="${escapeHtml(feedbackText)}"
-        placeholder="Optional feedback when requesting changes..."
-        ${disabledAttr}
-      />
-      <div class="chat-approval-actions">
-        <button
-          type="button"
-          class="btn btn-primary btn-xs"
-          data-action="resolve-approval"
-          data-request-id="${escapeHtml(reqId)}"
-          data-decision="allow"
-          data-testid="plan-approve-btn"
-          ${disabledAttr}
-        >Approve &amp; Execute</button>
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs chat-deny-btn"
-          data-action="resolve-approval"
-          data-request-id="${escapeHtml(reqId)}"
-          data-decision="deny"
-          data-testid="plan-deny-btn"
-          ${disabledAttr}
-        >Request Changes</button>
-      </div>
-    </div>
-  `;
-}
-
-export function renderPendingCardHtml(ap, { busy = false, questionDraft = null, feedbackText = "" } = {}) {
-  if (!ap) {
-    return "";
-  }
-  if (ap.kind === "question") {
-    return renderQuestionCardHtml(ap, questionDraft || {}, { busy });
-  }
-  if (ap.kind === "plan") {
-    return renderPlanApprovalCardHtml(ap, { busy, feedbackText });
-  }
-  return renderApprovalCardHtml(ap, { busy, feedbackText });
 }
 
 export function renderTodoDockHtml(todos, expanded = false, explanation = "") {

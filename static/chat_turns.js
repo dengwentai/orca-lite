@@ -1,3 +1,75 @@
+const READ_TOOL_NAMES = new Set(["read", "notebookread", "imageview", "read_file"]);
+const SEARCH_TOOL_NAMES = new Set([
+  "grep",
+  "glob",
+  "search",
+  "websearch",
+  "webfetch",
+  "web_search",
+  "web_fetch",
+]);
+const EDIT_TOOL_NAMES = new Set([
+  "edit",
+  "write",
+  "multiedit",
+  "notebookedit",
+  "filechange",
+  "file_change",
+  "write_file",
+  "apply_patch",
+]);
+const WRITE_TOOL_NAMES = new Set(["write", "write_file"]);
+const COMMAND_TOOL_NAMES = new Set(["bash", "commandexecution", "command_execution", "shell"]);
+const SUBAGENT_ACTION_VERBS = {
+  wait: "Wait",
+  wait_agent: "Wait",
+  waitagent: "Wait",
+  send: "Message agent",
+  send_input: "Message agent",
+  sendinput: "Message agent",
+  interrupt: "Interrupt agent",
+  interrupt_agent: "Interrupt agent",
+  interruptagent: "Interrupt agent",
+  close: "Close agent",
+  close_agent: "Close agent",
+  closeagent: "Close agent",
+  resume: "Resume agent",
+  resume_agent: "Resume agent",
+  resumeagent: "Resume agent",
+  list: "List agents",
+  list_agents: "List agents",
+  listagents: "List agents",
+};
+
+export function getToolPairingKey(meta) {
+  const key = meta && (meta.tool_use_id || meta.item_id);
+  return key ? String(key) : "";
+}
+
+export function isToolErrorResult(msg, pairedResult = null, { exitCode = null } = {}) {
+  const meta = (msg && msg.metadata) || {};
+  return Boolean(
+    (pairedResult && pairedResult.metadata && pairedResult.metadata.is_error) ||
+      meta.is_error ||
+      (msg && msg.status === "error") ||
+      (exitCode !== null && exitCode !== 0)
+  );
+}
+
+export function isWriteToolName(name) {
+  return WRITE_TOOL_NAMES.has(String(name || "").trim().toLowerCase());
+}
+
+export function getSubagentActionVerb(meta, input = {}) {
+  const act = String((meta && meta.subagent_action) || (input && input.tool) || "")
+    .trim()
+    .toLowerCase();
+  if (act && SUBAGENT_ACTION_VERBS[act]) {
+    return SUBAGENT_ACTION_VERBS[act];
+  }
+  return String((meta && meta.subagent_role) || "Subagent").trim();
+}
+
 export function isSteeredUserMessage(msg) {
   return Boolean(
     msg &&
@@ -71,79 +143,65 @@ function extractTurnAnchorLabel(turn) {
   return `Turn ${index}`;
 }
 
-function classifyToolItem(item) {
+export function classifyToolCall(item, { useCommandActions = false } = {}) {
   if (!item || item.kind !== "tool_use") {
     return "otherTools";
   }
   const meta = item.metadata || {};
   const serverName = typeof meta.server === "string" ? meta.server.trim() : "";
   if (serverName) {
-    return "otherTools";
+    return "mcp";
   }
-  const rawActions = Array.isArray(meta.command_actions) ? meta.command_actions : [];
-  if (rawActions.length > 0) {
-    const types = rawActions
-      .map((a) =>
-        String(
-          typeof a === "string" ? a : (a && (a.type || a.kind || a.action)) || ""
+  if (useCommandActions) {
+    const rawActions = Array.isArray(meta.command_actions) ? meta.command_actions : [];
+    if (rawActions.length > 0) {
+      const types = rawActions
+        .map((a) =>
+          String(
+            typeof a === "string" ? a : (a && (a.type || a.kind || a.action)) || ""
+          )
+            .trim()
+            .toLowerCase()
         )
-          .trim()
-          .toLowerCase()
-      )
-      .filter(Boolean);
-    if (types.length > 0) {
-      const allReadOrList = types.every(
-        (t) => t === "read" || t === "listfiles" || t === "list_files"
-      );
-      if (allReadOrList) {
-        return "reads";
-      }
-      const allSearch = types.every((t) => t === "search");
-      if (allSearch) {
-        return "searches";
-      }
-      const allReadOrSearch = types.every(
-        (t) => t === "read" || t === "listfiles" || t === "list_files" || t === "search"
-      );
-      if (allReadOrSearch) {
-        return types.includes("search") ? "searches" : "reads";
+        .filter(Boolean);
+      if (types.length > 0) {
+        const allReadOrList = types.every(
+          (t) => t === "read" || t === "listfiles" || t === "list_files"
+        );
+        if (allReadOrList) {
+          return "reads";
+        }
+        const allSearch = types.every((t) => t === "search");
+        if (allSearch) {
+          return "searches";
+        }
+        const allReadOrSearch = types.every(
+          (t) => t === "read" || t === "listfiles" || t === "list_files" || t === "search"
+        );
+        if (allReadOrSearch) {
+          return types.includes("search") ? "searches" : "reads";
+        }
       }
     }
   }
   const name = String(meta.tool_name || meta.name || "").trim().toLowerCase();
-  if (name === "read" || name === "notebookread" || name === "imageview" || name === "read_file") {
+  if (!useCommandActions && name === "collabagenttoolcall") {
+    return "subagent";
+  }
+  if (READ_TOOL_NAMES.has(name) || (!useCommandActions && name.includes("read"))) {
     return "reads";
   }
   if (
-    name === "grep" ||
-    name === "glob" ||
-    name === "search" ||
-    name === "websearch" ||
-    name === "webfetch" ||
-    name === "web_search" ||
-    name === "web_fetch"
-  ) {
-    return "searches";
-  }
-  if (
-    name === "edit" ||
-    name === "write" ||
-    name === "multiedit" ||
-    name === "notebookedit" ||
-    name === "filechange" ||
-    name === "file_change" ||
-    name === "write_file" ||
-    name === "apply_patch"
+    EDIT_TOOL_NAMES.has(name) ||
+    (!useCommandActions && (name.includes("edit") || name.includes("patch")))
   ) {
     return "edits";
   }
-  if (
-    name === "bash" ||
-    name === "commandexecution" ||
-    name === "command_execution" ||
-    name === "shell"
-  ) {
+  if (COMMAND_TOOL_NAMES.has(name) || (!useCommandActions && name.includes("exec"))) {
     return "commands";
+  }
+  if (SEARCH_TOOL_NAMES.has(name) || (!useCommandActions && name.includes("search"))) {
+    return "searches";
   }
   return "otherTools";
 }
@@ -166,7 +224,7 @@ export function summarizeFoldItems(items, turnSummaries, summarizeTurnFn, { isAc
     if (isSubagentToolMessage(item)) {
       subagents += 1;
     } else if (item.kind === "tool_use" || item.kind === "tool_result") {
-      const cat = classifyToolItem(item);
+      const cat = classifyToolCall(item, { useCommandActions: true });
       if (cat === "reads") {
         reads += 1;
       } else if (cat === "searches") {
@@ -277,23 +335,23 @@ export function groupMessagesIntoTurns(messages, { isActiveSession = false } = {
       continue;
     }
     if (msg.kind === "tool_result") {
-      const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
+      const key = getToolPairingKey(msg.metadata);
       if (key) {
-        resultByToolUseId.set(String(key), msg);
+        resultByToolUseId.set(key, msg);
       }
     } else if (isSubagentToolMessage(msg)) {
-      const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
+      const key = getToolPairingKey(msg.metadata);
       if (key) {
-        toolUseIds.add(String(key));
+        toolUseIds.add(key);
       }
     }
   }
 
   for (const msg of list) {
     if (msg && msg.kind === "tool_use") {
-      const key = msg.metadata && (msg.metadata.tool_use_id || msg.metadata.item_id);
+      const key = getToolPairingKey(msg.metadata);
       if (key) {
-        const paired = resultByToolUseId.get(String(key));
+        const paired = resultByToolUseId.get(key);
         if (paired) {
           pairedResultIds.add(paired.id);
         }
