@@ -7,11 +7,11 @@ import subprocess
 import unittest
 from typing import Any, List, Optional
 
-from orca_web.chat.claude_adapter import ClaudeStreamAdapter
-from orca_web.chat.codex_exec import CodexExecAdapter
-from orca_web.chat.common import _build_tool_metadata, _summarize_codex_item_data
-from orca_web.chat.process import _BaseChatAdapter
-from orca_web.models import ConflictError, SessionStatus
+from orca_lite.chat.claude_adapter import ClaudeStreamAdapter
+from orca_lite.chat.codex_exec import CodexExecAdapter
+from orca_lite.chat.common import _build_tool_metadata, _summarize_codex_item_data
+from orca_lite.chat.process import _BaseChatAdapter
+from orca_lite.models import ConflictError, SessionStatus
 
 from tests.fake_clis import (
     create_mock_claude,
@@ -806,7 +806,7 @@ class TestChatLifecycle(ChatTestBase):
                         "role": "assistant",
                         "content": [
                             {"type": "text", "text": "Alpha done."},
-                            {"type": "tool_use", "id": "toolu_child_read", "name": "Read", "input": {"file_path": "orca_web/server.py"}},
+                            {"type": "tool_use", "id": "toolu_child_read", "name": "Read", "input": {"file_path": "orca_lite/server.py"}},
                         ],
                     },
                 })

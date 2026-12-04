@@ -1,16 +1,16 @@
 ---
-name: verify-orca-web
+name: verify-orca-lite
 description: >-
-  End-to-end verification skill for Orca Web (Python 3 stdlib backend and
-  offline xterm.js 3-pane Web IDE). Use when verifying changes to orca-web
+  End-to-end verification skill for Orca Lite (Python 3 stdlib backend and
+  offline xterm.js 3-pane Web IDE). Use when verifying changes to orca-lite
   against the live running server and browser.
 ---
 
-# Verify Orca Web
+# Verify Orca Lite
 
 ## Launch
 
-Prepare a disposable git repo and start Orca Web against an isolated SQLite DB:
+Prepare a disposable git repo and start Orca Lite against an isolated SQLite DB:
 
 ```bash
 rm -rf /tmp/orca-verify-repo /tmp/.orca-worktrees /tmp/orca-verify.db*
@@ -19,14 +19,14 @@ git init -b main && git config user.name "Tester" && git config user.email "t@co
 printf 'def hello():\n    return "hi"\n' > app.py
 git add . && git commit -m "initial commit"
 
-cd /Users/yanfu/.gemini/antigravity/scratch/orca-web
+cd /Users/yanfu/.gemini/antigravity/scratch/orca-lite
 ANTHROPIC_BASE_URL="http://llm.corp.local/anthropic" \
 ANTHROPIC_AUTH_TOKEN="secret-value" \
 HTTP_PROXY="http://user:pass@proxy.corp.local:8080" \
-python3 orca_web.py --host 127.0.0.1 --port 18765 --token verify-token --db /tmp/orca-verify.db
+python3 orca_lite.py --host 127.0.0.1 --port 18765 --token verify-token --db /tmp/orca-verify.db
 ```
 
-Readiness signal: stdout prints `Orca Web v0.1.0 listening on http://127.0.0.1:18765` and `GET /api/auth/status` returns `200`.
+Readiness signal: stdout prints `Orca Lite v0.1.0 listening on http://127.0.0.1:18765` and `GET /api/auth/status` returns `200`.
 
 ## Doctor
 
@@ -55,4 +55,4 @@ Confirm `auth_required: true`, `ok: true`, `ANTHROPIC_AUTH_TOKEN` is `"***set***
 
 ## Cleanup
 
-Stop only the spawned `orca_web.py` task/PID and remove `/tmp/orca-verify-repo`, `/tmp/.orca-worktrees`, and `/tmp/orca-verify.db*`. Keep proof screenshots in the Brain artifact directory.
+Stop only the spawned `orca_lite.py` task/PID and remove `/tmp/orca-verify-repo`, `/tmp/.orca-worktrees`, and `/tmp/orca-verify.db*`. Keep proof screenshots in the Brain artifact directory.

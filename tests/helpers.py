@@ -19,9 +19,9 @@ import time
 import unittest
 from typing import Any, Dict, List, Optional, Tuple
 
-from orca_web.app import OrcaApp
-from orca_web.chat.discovery import clear_cli_capability_cache
-from orca_web.server import OrcaHTTPServer
+from orca_lite.app import OrcaApp
+from orca_lite.chat.discovery import clear_cli_capability_cache
+from orca_lite.server import OrcaHTTPServer
 
 
 _TEMPLATE_GIT_REPO: Optional[Path] = None
@@ -309,7 +309,7 @@ class OrcaTestBase(unittest.TestCase):
     isolate_cli_env: bool = False
 
     def setUp(self) -> None:
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="orca_web_test_"))
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="orca_lite_test_"))
         self.static_dir = self.tmp_dir / "static"
         self.static_dir.mkdir()
         (self.static_dir / "index.html").write_text("<html><body>Orca</body></html>", encoding="utf-8")

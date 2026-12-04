@@ -5,9 +5,9 @@ import json
 import os
 import unittest
 
-from orca_web.chat.codex_adapter import CodexAppServerAdapter
-from orca_web.chat.codex_exec import CodexExecAdapter
-from orca_web.models import PermissionMode
+from orca_lite.chat.codex_adapter import CodexAppServerAdapter
+from orca_lite.chat.codex_exec import CodexExecAdapter
+from orca_lite.models import PermissionMode
 
 from tests.fake_clis import (
     create_mock_claude,

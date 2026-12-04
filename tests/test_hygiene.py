@@ -30,14 +30,14 @@ class TestEngineeringHygieneGate(unittest.TestCase):
         checker = _load_check_module()
         tmp = Path(tempfile.mkdtemp(prefix="orca_hygiene_test_"))
         try:
-            (tmp / "orca_web").mkdir()
+            (tmp / "orca_lite").mkdir()
             (tmp / "static" / "vendor").mkdir(parents=True)
 
-            (tmp / "orca_web" / "bad_py.py").write_text(
+            (tmp / "orca_lite" / "bad_py.py").write_text(
                 "import requests\n# bad comment\nmatch 1:\n    case 1:\n        pass\n",
                 encoding="utf-8",
             )
-            (tmp / "orca_web" / "bad_import.py").write_text(
+            (tmp / "orca_lite" / "bad_import.py").write_text(
                 'import requests\n# stray comment\nx = """a\\""""  # hidden quote "\n',
                 encoding="utf-8",
             )
@@ -85,10 +85,10 @@ class TestEngineeringHygieneGate(unittest.TestCase):
             errors = checker.run_checks(tmp)
             joined = "\n".join(errors)
 
-            self.assertIn("[py38-syntax] orca_web/bad_py.py", joined)
-            self.assertIn("[stdlib-only] orca_web/bad_import.py:1", joined)
-            self.assertIn("[no-comments] orca_web/bad_import.py:2", joined)
-            self.assertIn("[no-comments] orca_web/bad_import.py:3", joined)
+            self.assertIn("[py38-syntax] orca_lite/bad_py.py", joined)
+            self.assertIn("[stdlib-only] orca_lite/bad_import.py:1", joined)
+            self.assertIn("[no-comments] orca_lite/bad_import.py:2", joined)
+            self.assertIn("[no-comments] orca_lite/bad_import.py:3", joined)
             self.assertIn("[no-comments] static/styles.css:2", joined)
             self.assertIn("[no-comments] static/app.js:16", joined)
             self.assertIn("[no-backdrop-filter] static/styles.css:3", joined)
@@ -136,32 +136,32 @@ class TestEngineeringHygieneGate(unittest.TestCase):
         checker = _load_check_module()
         tmp = Path(tempfile.mkdtemp(prefix="orca_hygiene_struct_"))
         try:
-            (tmp / "orca_web" / "chat").mkdir(parents=True)
+            (tmp / "orca_lite" / "chat").mkdir(parents=True)
             (tmp / "static" / "css").mkdir(parents=True)
 
-            (tmp / "orca_web" / "__init__.py").write_text("from __future__ import annotations\n", encoding="utf-8")
-            (tmp / "orca_web" / "models.py").write_text(
+            (tmp / "orca_lite" / "__init__.py").write_text("from __future__ import annotations\n", encoding="utf-8")
+            (tmp / "orca_lite" / "models.py").write_text(
                 "from __future__ import annotations\nfrom . import store\n",
                 encoding="utf-8",
             )
-            (tmp / "orca_web" / "store.py").write_text(
+            (tmp / "orca_lite" / "store.py").write_text(
                 "from __future__ import annotations\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from . import server\n",
                 encoding="utf-8",
             )
-            (tmp / "orca_web" / "server.py").write_text(
+            (tmp / "orca_lite" / "server.py").write_text(
                 "from __future__ import annotations\nfrom . import store\n",
                 encoding="utf-8",
             )
-            (tmp / "orca_web" / "chat" / "__init__.py").write_text("from __future__ import annotations\n", encoding="utf-8")
-            (tmp / "orca_web" / "chat" / "a.py").write_text(
+            (tmp / "orca_lite" / "chat" / "__init__.py").write_text("from __future__ import annotations\n", encoding="utf-8")
+            (tmp / "orca_lite" / "chat" / "a.py").write_text(
                 "from __future__ import annotations\nfrom . import b\n",
                 encoding="utf-8",
             )
-            (tmp / "orca_web" / "chat" / "b.py").write_text(
+            (tmp / "orca_lite" / "chat" / "b.py").write_text(
                 "from __future__ import annotations\nfrom . import a\n",
                 encoding="utf-8",
             )
-            (tmp / "orca_web" / "chat" / "big.py").write_text("x = 1\n" * 1205, encoding="utf-8")
+            (tmp / "orca_lite" / "chat" / "big.py").write_text("x = 1\n" * 1205, encoding="utf-8")
 
             (tmp / "static" / "index.html").write_text(
                 '<!doctype html><html><head>'
@@ -196,12 +196,12 @@ class TestEngineeringHygieneGate(unittest.TestCase):
             self.assertNotIn("--shared-bg", joined)
             self.assertIn("[static-ref] static/index.html:1: missing static asset './css/missing.css'", joined)
             self.assertIn("[static-ref] static/sub.js:2: missing JS import './ghost.js'", joined)
-            self.assertIn("[import-boundary] orca_web/models.py:2", joined)
-            self.assertIn("[import-cycle] orca_web.chat.a -> orca_web.chat.b -> orca_web.chat.a", joined)
-            self.assertNotIn("orca_web/store.py", joined)
+            self.assertIn("[import-boundary] orca_lite/models.py:2", joined)
+            self.assertIn("[import-cycle] orca_lite.chat.a -> orca_lite.chat.b -> orca_lite.chat.a", joined)
+            self.assertNotIn("orca_lite/store.py", joined)
             self.assertIn("[import-boundary] static/sub.js:1", joined)
             self.assertIn("[import-cycle] static/app.js -> static/sub.js -> static/app.js", joined)
-            self.assertIn("[file-size] orca_web/chat/big.py: 1205 lines exceeds budget of 1200", joined)
+            self.assertIn("[file-size] orca_lite/chat/big.py: 1205 lines exceeds budget of 1200", joined)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

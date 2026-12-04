@@ -290,7 +290,7 @@ def _run_codex_app_server_rpc(
             "id": 1,
             "method": "initialize",
             "params": {
-                "clientInfo": {"name": "orca_web", "title": "Orca Web", "version": __version__},
+                "clientInfo": {"name": "orca_lite", "title": "Orca Lite", "version": __version__},
                 "capabilities": {"experimentalApi": True},
             },
         }

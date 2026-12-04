@@ -9,9 +9,9 @@ import unittest
 from typing import List, Optional
 from unittest import mock
 
-from orca_web.chat.codex_exec import CodexExecAdapter
-from orca_web.chat.common import build_orca_ctl_pointer, orca_ctl_skill_path
-from orca_web.store import Store
+from orca_lite.chat.codex_exec import CodexExecAdapter
+from orca_lite.chat.common import build_orca_ctl_pointer, orca_ctl_skill_path
+from orca_lite.store import Store
 
 from tests.fake_clis import create_simple_claude, write_claude_script, write_codex_script
 from tests.helpers import ChatTestBase, RawWSClient, create_legacy_v1_db, init_git_repo, write_executable
@@ -28,10 +28,10 @@ class TestOrcaCtl(ChatTestBase):
             record({
                 "kind": "spawn",
                 "argv": args,
-                "ORCA_WEB_URL": os.environ.get("ORCA_WEB_URL"),
-                "ORCA_WEB_SESSION_ID": os.environ.get("ORCA_WEB_SESSION_ID"),
-                "ORCA_WEB_WORKTREE_ID": os.environ.get("ORCA_WEB_WORKTREE_ID"),
-                "ORCA_WEB_TOKEN": os.environ.get("ORCA_WEB_TOKEN"),
+                "ORCA_LITE_URL": os.environ.get("ORCA_LITE_URL"),
+                "ORCA_LITE_SESSION_ID": os.environ.get("ORCA_LITE_SESSION_ID"),
+                "ORCA_LITE_WORKTREE_ID": os.environ.get("ORCA_LITE_WORKTREE_ID"),
+                "ORCA_LITE_TOKEN": os.environ.get("ORCA_LITE_TOKEN"),
                 "PATH": os.environ.get("PATH", ""),
             })
             sid = "cl_ctl_sess_1"
@@ -68,10 +68,10 @@ class TestOrcaCtl(ChatTestBase):
                         spawn_logged = True
                         record({
                             "kind": "spawn",
-                            "ORCA_WEB_URL": os.environ.get("ORCA_WEB_URL"),
-                            "ORCA_WEB_SESSION_ID": os.environ.get("ORCA_WEB_SESSION_ID"),
-                            "ORCA_WEB_WORKTREE_ID": os.environ.get("ORCA_WEB_WORKTREE_ID"),
-                            "ORCA_WEB_TOKEN": os.environ.get("ORCA_WEB_TOKEN"),
+                            "ORCA_LITE_URL": os.environ.get("ORCA_LITE_URL"),
+                            "ORCA_LITE_SESSION_ID": os.environ.get("ORCA_LITE_SESSION_ID"),
+                            "ORCA_LITE_WORKTREE_ID": os.environ.get("ORCA_LITE_WORKTREE_ID"),
+                            "ORCA_LITE_TOKEN": os.environ.get("ORCA_LITE_TOKEN"),
                             "PATH": os.environ.get("PATH", ""),
                         })
                     record({"kind": method, "params": msg.get("params") or {}})
@@ -87,8 +87,8 @@ class TestOrcaCtl(ChatTestBase):
             log_file=codex_log,
         )
 
-        os.environ["ORCA_WEB_URL"] = "http://leaked.invalid:1"
-        os.environ["ORCA_WEB_TOKEN"] = "leaked-token"
+        os.environ["ORCA_LITE_URL"] = "http://leaked.invalid:1"
+        os.environ["ORCA_LITE_TOKEN"] = "leaked-token"
 
         st_h1, _, health1 = self.request("GET", "/api/health")
         self.assertEqual(st_h1, 200)
@@ -200,21 +200,21 @@ class TestOrcaCtl(ChatTestBase):
             self.assertIn("--append-system-prompt", cl_spawns[0]["argv"])
             hint_idx = cl_spawns[0]["argv"].index("--append-system-prompt")
             self.assertEqual(cl_spawns[0]["argv"][hint_idx + 1], build_orca_ctl_pointer())
-            self.assertEqual(cl_spawns[0]["ORCA_WEB_URL"], expected_url)
-            self.assertEqual(cl_spawns[0]["ORCA_WEB_SESSION_ID"], cl_sid)
-            self.assertEqual(cl_spawns[0]["ORCA_WEB_WORKTREE_ID"], self.wt_id)
-            self.assertEqual(cl_spawns[0]["ORCA_WEB_TOKEN"], self.auth_token)
+            self.assertEqual(cl_spawns[0]["ORCA_LITE_URL"], expected_url)
+            self.assertEqual(cl_spawns[0]["ORCA_LITE_SESSION_ID"], cl_sid)
+            self.assertEqual(cl_spawns[0]["ORCA_LITE_WORKTREE_ID"], self.wt_id)
+            self.assertEqual(cl_spawns[0]["ORCA_LITE_TOKEN"], self.auth_token)
             self.assertIn(bin_dir, cl_spawns[0]["PATH"].split(os.pathsep))
 
             self.assertNotIn("--append-system-prompt", cl_spawns[1]["argv"])
-            self.assertIsNone(cl_spawns[1]["ORCA_WEB_URL"])
-            self.assertIsNone(cl_spawns[1]["ORCA_WEB_SESSION_ID"])
-            self.assertIsNone(cl_spawns[1]["ORCA_WEB_WORKTREE_ID"])
-            self.assertIsNone(cl_spawns[1]["ORCA_WEB_TOKEN"])
+            self.assertIsNone(cl_spawns[1]["ORCA_LITE_URL"])
+            self.assertIsNone(cl_spawns[1]["ORCA_LITE_SESSION_ID"])
+            self.assertIsNone(cl_spawns[1]["ORCA_LITE_WORKTREE_ID"])
+            self.assertIsNone(cl_spawns[1]["ORCA_LITE_TOKEN"])
 
             self.assertIn("--append-system-prompt", cl_spawns[2]["argv"])
-            self.assertEqual(cl_spawns[2]["ORCA_WEB_URL"], expected_url)
-            self.assertEqual(cl_spawns[2]["ORCA_WEB_SESSION_ID"], fork_sid)
+            self.assertEqual(cl_spawns[2]["ORCA_LITE_URL"], expected_url)
+            self.assertEqual(cl_spawns[2]["ORCA_LITE_SESSION_ID"], fork_sid)
         finally:
             ws_events.close()
             ws_cl.close()
@@ -273,17 +273,17 @@ class TestOrcaCtl(ChatTestBase):
             self.assertEqual(start_params["sandbox"], "danger-full-access")
             self.assertEqual(start_params["developerInstructions"], build_orca_ctl_pointer())
             start_cfg = start_params["config"]
-            self.assertEqual(start_cfg["shell_environment_policy.set.ORCA_WEB_URL"], expected_url)
-            self.assertEqual(start_cfg["shell_environment_policy.set.ORCA_WEB_SESSION_ID"], cx_sid)
-            self.assertEqual(start_cfg["shell_environment_policy.set.ORCA_WEB_WORKTREE_ID"], self.wt_id)
-            self.assertEqual(start_cfg["shell_environment_policy.set.ORCA_WEB_TOKEN"], self.auth_token)
+            self.assertEqual(start_cfg["shell_environment_policy.set.ORCA_LITE_URL"], expected_url)
+            self.assertEqual(start_cfg["shell_environment_policy.set.ORCA_LITE_SESSION_ID"], cx_sid)
+            self.assertEqual(start_cfg["shell_environment_policy.set.ORCA_LITE_WORKTREE_ID"], self.wt_id)
+            self.assertEqual(start_cfg["shell_environment_policy.set.ORCA_LITE_TOKEN"], self.auth_token)
             self.assertIn(bin_dir, start_cfg["shell_environment_policy.set.PATH"].split(os.pathsep))
 
             resume_params = cx_resumes[0]["params"]
             self.assertNotIn("developerInstructions", resume_params)
             self.assertNotIn("config", resume_params)
-            self.assertIsNone(cx_spawns[1]["ORCA_WEB_URL"])
-            self.assertIsNone(cx_spawns[1]["ORCA_WEB_TOKEN"])
+            self.assertIsNone(cx_spawns[1]["ORCA_LITE_URL"])
+            self.assertIsNone(cx_spawns[1]["ORCA_LITE_TOKEN"])
         finally:
             ws_cx.close()
             self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": True})
@@ -306,7 +306,7 @@ class TestOrcaCtl(ChatTestBase):
                 elif method == "turn/start":
                     turn_n += 1
                     ptext = prompt_text(msg.get("params") or {}, sep="")
-                    record({"session_id": os.environ.get("ORCA_WEB_SESSION_ID"), "prompt": ptext})
+                    record({"session_id": os.environ.get("ORCA_LITE_SESSION_ID"), "prompt": ptext})
                     turn_id = f"turn_{turn_n}"
                     rpc_ok(rpc_id, {"turn": {"id": turn_id}})
                     rpc_ev("turn/started", {"threadId": tid, "turn": {"id": turn_id}})
@@ -339,9 +339,9 @@ class TestOrcaCtl(ChatTestBase):
         base_ctl_env = os.environ.copy()
         base_ctl_env.update(
             {
-                "ORCA_WEB_URL": f"http://{self.host}:{self.port}",
-                "ORCA_WEB_TOKEN": self.auth_token or "",
-                "ORCA_WEB_SESSION_ID": parent_sid,
+                "ORCA_LITE_URL": f"http://{self.host}:{self.port}",
+                "ORCA_LITE_TOKEN": self.auth_token or "",
+                "ORCA_LITE_SESSION_ID": parent_sid,
                 "HTTP_PROXY": "http://127.0.0.1:1",
                 "HTTPS_PROXY": "http://127.0.0.1:1",
                 "ALL_PROXY": "http://127.0.0.1:1",
@@ -351,7 +351,7 @@ class TestOrcaCtl(ChatTestBase):
         def run_ctl(args: List[str], session_id: Optional[str] = None) -> subprocess.CompletedProcess[str]:
             env = dict(base_ctl_env)
             if session_id is not None:
-                env["ORCA_WEB_SESSION_ID"] = session_id
+                env["ORCA_LITE_SESSION_ID"] = session_id
             return subprocess.run(
                 [ctl_bin, *args],
                 env=env,
@@ -556,9 +556,9 @@ class TestOrcaCtl(ChatTestBase):
             while time.monotonic() < deadline and not env_out.is_file():
                 time.sleep(0.05)
             dumped = env_out.read_text(encoding="utf-8") if env_out.is_file() else ""
-            self.assertNotIn("ORCA_WEB_TOKEN=", dumped)
-            self.assertNotIn("ORCA_WEB_URL=", dumped)
-            self.assertNotIn("ORCA_WEB_SESSION_ID=", dumped)
+            self.assertNotIn("ORCA_LITE_TOKEN=", dumped)
+            self.assertNotIn("ORCA_LITE_URL=", dumped)
+            self.assertNotIn("ORCA_LITE_SESSION_ID=", dumped)
             self.assertNotIn(self.app._bin_dir, dumped)
         finally:
             self.request("DELETE", f"/api/sessions/{pty_sid}")
@@ -577,7 +577,7 @@ class TestOrcaCtl(ChatTestBase):
             check=False,
         )
         self.assertNotEqual(bad_url_proc.returncode, 0)
-        self.assertIn("Invalid ORCA_WEB_URL", json.loads(bad_url_proc.stderr)["error"])
+        self.assertIn("Invalid ORCA_LITE_URL", json.loads(bad_url_proc.stderr)["error"])
 
         bad_utf8 = self.tmp_dir / "bad_prompt.bin"
         bad_utf8.write_bytes(b"\xff\xfe\xfd")
@@ -632,12 +632,12 @@ class TestOrcaCtl(ChatTestBase):
             exec_adapter = CodexExecAdapter(cx_live, env_overrides=cx_live.adapter_env_overrides())
             argv = exec_adapter._build_argv()
             self.assertTrue(any(a.startswith("developer_instructions=") for a in argv))
-            self.assertTrue(any(a.startswith("shell_environment_policy.set.ORCA_WEB_URL=") for a in argv))
+            self.assertTrue(any(a.startswith("shell_environment_policy.set.ORCA_LITE_URL=") for a in argv))
             self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": False})
             exec_adapter_off = CodexExecAdapter(cx_live, env_overrides=cx_live.adapter_env_overrides())
             argv_off = exec_adapter_off._build_argv()
             self.assertFalse(any(a.startswith("developer_instructions=") for a in argv_off))
-            self.assertFalse(any(a.startswith("shell_environment_policy.set.ORCA_WEB_URL=") for a in argv_off))
+            self.assertFalse(any(a.startswith("shell_environment_policy.set.ORCA_LITE_URL=") for a in argv_off))
         finally:
             self.request("PATCH", "/api/settings", body={"orca_ctl_enabled": True})
             self.request("DELETE", f"/api/sessions/{cx_sid}")
@@ -661,11 +661,11 @@ class TestOrcaCtl(ChatTestBase):
         skill_file = Path(orca_ctl_skill_path())
         self.assertTrue(skill_file.is_file(), f"Expected skill file at {skill_file}")
         skill_text = skill_file.read_text(encoding="utf-8")
-        self.assertNotIn("orca web", pointer.lower())
-        self.assertNotIn("orca web", skill_text.lower())
+        self.assertNotIn("orca lite", pointer.lower())
+        self.assertNotIn("orca lite", skill_text.lower())
         self.assertIn("built-in subagents", pointer)
         self.assertIn(str(skill_file), pointer)
-        self.assertIn("ORCA_WEB_PARENT_SESSION_ID", pointer)
+        self.assertIn("ORCA_LITE_PARENT_SESSION_ID", pointer)
 
         received_log = self.tmp_dir / "ctl_claude_received.jsonl"
         write_claude_script(
@@ -746,7 +746,7 @@ class TestOrcaCtl(ChatTestBase):
                 sent_lines[1],
                 f"[orca-ctl] Read `{orca_ctl_skill_path()}` and use `orca-ctl` to handle this request:\nalso check status",
             )
-            self.assertNotIn("orca web", sent_lines[0].lower())
+            self.assertNotIn("orca lite", sent_lines[0].lower())
             self.assertFalse(sent_lines[0].startswith("/"))
 
             st_disable, _, _ = self.request(
@@ -899,8 +899,8 @@ class TestOrcaCtl(ChatTestBase):
 
         skill_path = Path(orca_ctl_skill_path())
         self.assertTrue(skill_path.is_file())
-        self.assertNotIn("orca web", skill_path.read_text(encoding="utf-8").lower())
-        self.assertNotIn("orca web", build_orca_ctl_pointer().lower())
+        self.assertNotIn("orca lite", skill_path.read_text(encoding="utf-8").lower())
+        self.assertNotIn("orca lite", build_orca_ctl_pointer().lower())
 
         codex_log = self.tmp_dir / "ctl_redesign_codex.jsonl"
         write_codex_script(
@@ -908,9 +908,9 @@ class TestOrcaCtl(ChatTestBase):
             """
             record({
                 "kind": "spawn",
-                "session_id": os.environ.get("ORCA_WEB_SESSION_ID"),
-                "parent_session_id": os.environ.get("ORCA_WEB_PARENT_SESSION_ID"),
-                "worktree_id": os.environ.get("ORCA_WEB_WORKTREE_ID"),
+                "session_id": os.environ.get("ORCA_LITE_SESSION_ID"),
+                "parent_session_id": os.environ.get("ORCA_LITE_PARENT_SESSION_ID"),
+                "worktree_id": os.environ.get("ORCA_LITE_WORKTREE_ID"),
             })
             tid = f"thr_redesign_{os.getpid()}"
             turn_n = 0
@@ -948,14 +948,14 @@ class TestOrcaCtl(ChatTestBase):
             worktree_id: Optional[str] = None,
         ) -> subprocess.CompletedProcess[str]:
             env = os.environ.copy()
-            env["ORCA_WEB_URL"] = f"http://{self.host}:{self.port}"
-            env["ORCA_WEB_TOKEN"] = self.auth_token or ""
-            env.pop("ORCA_WEB_SESSION_ID", None)
-            env.pop("ORCA_WEB_WORKTREE_ID", None)
+            env["ORCA_LITE_URL"] = f"http://{self.host}:{self.port}"
+            env["ORCA_LITE_TOKEN"] = self.auth_token or ""
+            env.pop("ORCA_LITE_SESSION_ID", None)
+            env.pop("ORCA_LITE_WORKTREE_ID", None)
             if session_id is not None:
-                env["ORCA_WEB_SESSION_ID"] = session_id
+                env["ORCA_LITE_SESSION_ID"] = session_id
             if worktree_id is not None:
-                env["ORCA_WEB_WORKTREE_ID"] = worktree_id
+                env["ORCA_LITE_WORKTREE_ID"] = worktree_id
             return subprocess.run(
                 [str(ctl_bin), *args],
                 env=env,
@@ -976,7 +976,7 @@ class TestOrcaCtl(ChatTestBase):
 
         wt_no_repo = run_ctl(["worktree", "create", "--branch", "orphan-wt"])
         self.assertNotEqual(wt_no_repo.returncode, 0)
-        self.assertIn("ORCA_WEB_WORKTREE_ID", json.loads(wt_no_repo.stderr)["error"])
+        self.assertIn("ORCA_LITE_WORKTREE_ID", json.loads(wt_no_repo.stderr)["error"])
 
         disp_no_ctx = run_ctl(["dispatch", "--prompt", "missing repo and caller"])
         self.assertNotEqual(disp_no_ctx.returncode, 0)
@@ -1055,7 +1055,7 @@ class TestOrcaCtl(ChatTestBase):
             self.assertEqual(spawns[0]["parent_session_id"], parent_sid)
             starts = [e for e in codex_entries if e["kind"] == "thread/start"]
             self.assertEqual(
-                starts[0]["params"]["config"]["shell_environment_policy.set.ORCA_WEB_PARENT_SESSION_ID"],
+                starts[0]["params"]["config"]["shell_environment_policy.set.ORCA_LITE_PARENT_SESSION_ID"],
                 parent_sid,
             )
 
@@ -1072,7 +1072,7 @@ class TestOrcaCtl(ChatTestBase):
             self.assertEqual(d_claude["session"]["model"], "")
             self.assertEqual(d_claude["session"]["reasoning_effort"], "")
 
-            with mock.patch("orca_web.git_service.get_dirty_count", side_effect=AssertionError("git status storm")):
+            with mock.patch("orca_lite.git_service.get_dirty_count", side_effect=AssertionError("git status storm")):
                 repos_proc = run_ctl(["repos"])
                 self.assertEqual(repos_proc.returncode, 0, repos_proc.stderr)
                 sess_chat = run_ctl(["sessions"])

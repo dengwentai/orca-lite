@@ -292,7 +292,7 @@ export function createWorkspaceStageController({
       dom.terminalEmpty.classList.remove("hidden");
 
       if (!ctx) {
-        dom.emptyStateTitle.textContent = "Welcome to Orca Web";
+        dom.emptyStateTitle.textContent = "Welcome to Orca Lite";
         dom.emptyStateDesc.textContent =
           "Register a local Git repository to spin up parallel worktrees with Native Claude Code & Codex Chat, Code Viewer tabs, and companion PTY terminals.";
         dom.emptyActions.innerHTML = `

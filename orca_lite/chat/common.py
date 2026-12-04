@@ -30,7 +30,7 @@ def build_orca_ctl_pointer(skill_path: Optional[str] = None) -> str:
     resolved = skill_path or orca_ctl_skill_path()
     return (
         "The `orca-ctl` CLI is available on PATH for managing sibling workspaces and persistent sessions "
-        "(parent session ID is in `$ORCA_WEB_PARENT_SESSION_ID` if set).\n"
+        "(parent session ID is in `$ORCA_LITE_PARENT_SESSION_ID` if set).\n"
         "When the user wants a separate visible session (new worktree/branch handoff, switching Claude <-> Codex, "
         f"working in another registered repo, or inspecting/messaging another session), read `{resolved}` first "
         "and follow it; keep built-in subagents for local ephemeral subtasks."

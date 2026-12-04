@@ -30,9 +30,9 @@ Prefer `orca-ctl` over raw `claude`, `codex`, or `git worktree` shell commands w
    - Pass `--new-worktree <slug>` when the user wants an isolated branch/worktree for parallel edits.
    - Omit `--permission` to use `full` (default); pass `--permission read_only` only if the user explicitly asks for read-only analysis/planning.
 3. **`dispatch` is fire-and-forget — NEVER poll**: Do not run `sleep` loops or repeated `orca-ctl status` checks waiting for a dispatched session to finish. Summarize what you dispatched (target repo/worktree, agent, session ID) and end your turn.
-4. **Pulling parent context (when you ARE a dispatched session)**: If `$ORCA_WEB_PARENT_SESSION_ID` is set in your environment and the handoff prompt lacks background details you need, run:
+4. **Pulling parent context (when you ARE a dispatched session)**: If `$ORCA_LITE_PARENT_SESSION_ID` is set in your environment and the handoff prompt lacks background details you need, run:
    ```
-   orca-ctl status "$ORCA_WEB_PARENT_SESSION_ID"
+   orca-ctl status "$ORCA_LITE_PARENT_SESSION_ID"
    ```
    This returns the parent session's recent conversation turns cleanly (filtering out raw tool noise). Pass `--tail 30` or `--include-tools` only if you need deeper history.
 

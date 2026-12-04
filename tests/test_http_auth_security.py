@@ -13,10 +13,10 @@ import time
 import unittest
 from unittest import mock
 
-from orca_web import __version__
-from orca_web.models import SessionRecord
-from orca_web.server import OrcaRequestHandler
-from orca_web.store import Store
+from orca_lite import __version__
+from orca_lite.models import SessionRecord
+from orca_lite.server import OrcaRequestHandler
+from orca_lite.store import Store
 
 from tests.fake_clis import create_mock_claude
 from tests.helpers import ChatTestBase, OrcaTestBase, RawWSClient, init_git_repo
@@ -415,8 +415,8 @@ class TestSecurityAndHardening(OrcaTestBase):
         self.assertIn("bar=2", logged)
 
     def test_cli_token_file_and_legacy_token(self) -> None:
-        cli_path = Path(__file__).resolve().parent.parent / "orca_web.py"
-        spec = importlib.util.spec_from_file_location("orca_web_cli_mod", str(cli_path))
+        cli_path = Path(__file__).resolve().parent.parent / "orca_lite.py"
+        spec = importlib.util.spec_from_file_location("orca_lite_cli_mod", str(cli_path))
         assert spec is not None and spec.loader is not None
         cli_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cli_mod)

@@ -2,7 +2,7 @@ import { api } from "./api.js";
 import { escapeHtml } from "./markdown.js";
 import { compactModelLabel, readJsonStorage, writeJsonStorage } from "./ui_utils.js";
 
-const CUSTOM_MODELS_STORAGE_KEY = "orca_web_custom_models";
+const CUSTOM_MODELS_STORAGE_KEY = "orca_lite_custom_models";
 
 export async function patchSessionField({
   getSession,

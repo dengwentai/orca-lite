@@ -8,12 +8,12 @@ import unittest
 from typing import List
 from unittest import mock
 
-from orca_web import file_service, git_service
-from orca_web.app import OrcaApp
-from orca_web.chat.common import derive_session_title
-from orca_web.models import ValidationError
-from orca_web.server import OrcaHTTPServer
-from orca_web.store import Store
+from orca_lite import file_service, git_service
+from orca_lite.app import OrcaApp
+from orca_lite.chat.common import derive_session_title
+from orca_lite.models import ValidationError
+from orca_lite.server import OrcaHTTPServer
+from orca_lite.store import Store
 
 from tests.helpers import OrcaTestBase, RawWSClient, create_legacy_v1_db, init_git_repo
 
@@ -317,7 +317,7 @@ class TestReposWorktreesAndGit(OrcaTestBase):
                 file_service.read_file(str(repo_dir), "sample.txt")
         self.assertEqual(read_ctx.exception.status_code, 400)
 
-        with mock.patch("orca_web.file_service.tempfile.NamedTemporaryFile", side_effect=PermissionError("ro")):
+        with mock.patch("orca_lite.file_service.tempfile.NamedTemporaryFile", side_effect=PermissionError("ro")):
             with self.assertRaises(ValidationError) as write_ctx:
                 file_service.write_file(str(repo_dir), "sample.txt", "updated")
         self.assertEqual(write_ctx.exception.status_code, 400)

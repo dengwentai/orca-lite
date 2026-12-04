@@ -5,9 +5,9 @@ import json
 import os
 import unittest
 
-from orca_web import __version__
-from orca_web.chat.common import _truncate_tool_output
-from orca_web.chat.discovery import discover_available_models, discover_slash_commands
+from orca_lite import __version__
+from orca_lite.chat.common import _truncate_tool_output
+from orca_lite.chat.discovery import discover_available_models, discover_slash_commands
 
 from tests.fake_clis import create_mock_claude, write_claude_script
 from tests.helpers import ChatTestBase, RawWSClient, SAMPLE_GIF, SAMPLE_PNG
@@ -530,7 +530,7 @@ class TestClaudeChat(ChatTestBase):
                                 "type": "tool_use",
                                 "id": "toolu_mcp_1",
                                 "name": "mcp__github__list_issues",
-                                "input": {"repo": "orca-web"},
+                                "input": {"repo": "orca-lite"},
                             },
                         ],
                     },
