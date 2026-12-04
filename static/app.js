@@ -511,17 +511,38 @@ function getArchiveButtonMeta(session) {
   };
 }
 
+function getDisplaySessionStatus(session) {
+  const raw = (session && session.status) || "idle";
+  if (session && session.agent_type === "shell" && raw !== "exited") {
+    return "idle";
+  }
+  return raw;
+}
+
+function getPaneStatusLabel(session, status) {
+  if (status === "exited") {
+    return session && session.exit_code !== null && session.exit_code !== undefined
+      ? `Exited (${session.exit_code})`
+      : STATUS_LABEL.exited;
+  }
+  if (session && session.agent_type === "shell") {
+    return "";
+  }
+  return STATUS_LABEL[status] || status;
+}
+
 function resolveWorktreeStatus(sessions) {
   if (!sessions || sessions.length === 0) {
     return "empty";
   }
-  if (sessions.some((s) => s.status === "needs_input")) {
+  const statuses = sessions.map((s) => getDisplaySessionStatus(s));
+  if (statuses.includes("needs_input")) {
     return "needs_input";
   }
-  if (sessions.some((s) => s.status === "running")) {
+  if (statuses.includes("running")) {
     return "running";
   }
-  if (sessions.some((s) => s.status === "idle")) {
+  if (statuses.includes("idle")) {
     return "idle";
   }
   return "exited";
@@ -1051,7 +1072,7 @@ function renderSidebarRepos() {
                       ${sessions
                         .map((s) => {
                           const isActiveSession = isActiveWt && s.id === state.activeItemId;
-                          const sStatus = s.status || "idle";
+                          const sStatus = getDisplaySessionStatus(s);
                           const archiveMeta = getArchiveButtonMeta(s);
                           const isArchived = archiveMeta.isArchived;
                           const isUnreadDone =
@@ -1303,9 +1324,10 @@ function renderSessionTabs() {
       }
 
       const s = item.session;
+      const tabStatus = getDisplaySessionStatus(s);
       const isArchived = Boolean(s.archived);
       const isUnreadDone =
-        !isArchived && s.mode === "chat" && state.unreadDoneBySession.has(s.id) && (s.status || "idle") !== "needs_input";
+        !isArchived && s.mode === "chat" && state.unreadDoneBySession.has(s.id) && tabStatus !== "needs_input";
       const isRenaming =
         state.renaming &&
         state.renaming.sessionId === s.id &&
@@ -1333,7 +1355,7 @@ function renderSessionTabs() {
           data-item-id="${escapeHtml(s.id)}"
           data-testid="session-tab-${escapeHtml(s.id)}"
         >
-          ${isUnreadDone ? `<span class="unread-dot" title="Finished (unread)"></span>` : renderStatusGlyph(s.status || "idle")}
+          ${isUnreadDone ? `<span class="unread-dot" title="Finished (unread)"></span>` : renderStatusGlyph(tabStatus)}
           ${renderAgentIcon(s.agent_type, 12)}
           ${titleHtml}
           <button
@@ -1459,7 +1481,8 @@ function updatePaneMetadataInPlace(visibleItems) {
     }
     const dot = paneEl.querySelector("[data-pane-dot]");
     const label = paneEl.querySelector("[data-pane-status]");
-    const status = session.status || "idle";
+    const status = getDisplaySessionStatus(session);
+    const statusText = getPaneStatusLabel(session, status);
     if (dot) {
       const holder = document.createElement("span");
       holder.innerHTML = renderStatusGlyph(status, { withDataAttr: true });
@@ -1468,11 +1491,8 @@ function updatePaneMetadataInPlace(visibleItems) {
       }
     }
     if (label) {
-      label.className = `pane-status-text status-text-${status}`;
-      label.textContent =
-        status === "exited" && session.exit_code !== null && session.exit_code !== undefined
-          ? `Exited (${session.exit_code})`
-          : STATUS_LABEL[status] || status;
+      label.className = `pane-status-text status-text-${status}${statusText ? "" : " hidden"}`;
+      label.textContent = statusText;
     }
     const archivedPill = paneEl.querySelector("[data-pane-archived]");
     if (archivedPill) {
@@ -1613,11 +1633,8 @@ function renderTerminalStage() {
       paneEl.dataset.sessionId = session.id;
       paneEl.dataset.testid =
         item.kind === "chat" ? `chat-pane-${session.id}` : `terminal-pane-${session.id}`;
-      const status = session.status || "idle";
-      const statusText =
-        status === "exited" && session.exit_code !== null && session.exit_code !== undefined
-          ? `Exited (${session.exit_code})`
-          : STATUS_LABEL[status] || status;
+      const status = getDisplaySessionStatus(session);
+      const statusText = getPaneStatusLabel(session, status);
       const shortModel = compactModelLabel(session.model || session.resolved_model, { maxLen: 14, slug: true });
       const modePill = item.kind === "chat" ? `<span class="pane-mode-pill">Chat</span>` : `<span class="pane-mode-pill">PTY</span>`;
       const archiveMeta = getArchiveButtonMeta(session);
@@ -1631,7 +1648,7 @@ function renderTerminalStage() {
             ${modePill}
             <span class="archived-tag${archiveMeta.isArchived ? "" : " hidden"}" data-pane-archived>Archived</span>
             <span class="pane-model-pill${shortModel ? "" : " hidden"}" data-pane-model>${escapeHtml(shortModel)}</span>
-            <span class="pane-status-text status-text-${escapeHtml(status)}" data-pane-status>${escapeHtml(statusText)}</span>
+            <span class="pane-status-text status-text-${escapeHtml(status)}${statusText ? "" : " hidden"}" data-pane-status>${escapeHtml(statusText)}</span>
             <span class="pane-status-text" data-pane-conn></span>
           </div>
           <div class="pane-header-actions">

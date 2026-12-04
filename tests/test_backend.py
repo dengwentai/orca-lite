@@ -724,10 +724,20 @@ class TestPtyWebSocket(BackendTestBase):
             self.assertEqual(st, 201)
             sid_shell = created["session"]["id"]
 
+            self.assertEqual(created["session"]["status"], "idle")
+
+            ws_shell = RawWSClient(self.host, self.port, f"/ws/sessions/{sid_shell}?token={self.auth_token}")
+            self.assertEqual(ws_shell.status_code, 101)
+            try:
+                out = self._collect_output_until(ws_shell, "Continue? [Y/n]", timeout=3.0)
+                self.assertIn("Continue? [Y/n]", out)
+            finally:
+                ws_shell.close()
+
             statuses: List[str] = []
-            deadline = time.monotonic() + 4.0
-            while time.monotonic() < deadline and "idle" not in statuses:
-                remaining = max(0.05, min(0.5, deadline - time.monotonic()))
+            deadline = time.monotonic() + 1.8
+            while time.monotonic() < deadline:
+                remaining = max(0.05, min(0.25, deadline - time.monotonic()))
                 try:
                     ev = ws_events.recv_json(timeout=remaining)
                 except socket.timeout:
@@ -735,8 +745,17 @@ class TestPtyWebSocket(BackendTestBase):
                 if ev.get("type") == "session_status" and ev.get("session_id") == sid_shell:
                     statuses.append(ev["status"])
 
-            self.assertIn("idle", statuses)
+            self.assertNotIn("running", statuses)
             self.assertNotIn("needs_input", statuses)
+            _, _, repos_after = self.request("GET", "/api/repos")
+            shell_sess = next(
+                s
+                for r in repos_after["repos"]
+                for w in r["worktrees"]
+                for s in w["sessions"]
+                if s["id"] == sid_shell
+            )
+            self.assertEqual(shell_sess["status"], "idle")
         finally:
             ws_events.close()
             if sid_shell:
