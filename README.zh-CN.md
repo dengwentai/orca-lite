@@ -1,8 +1,22 @@
-# Orca Lite
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.svg" />
+    <img src="docs/logo-light.svg" alt="Orca Lite logo" width="64" height="64" />
+  </picture>
+</p>
 
-[English](README.md) | 简体中文
+<h1 align="center">Orca Lite</h1>
 
-离线、零外部依赖的 Web Agent IDE，用于在隔离内网 Linux、WSL 和 macOS 环境中并行驱动原生 Claude Code 与 Codex CLI 会话，并集成 Git Worktree、Diff 审阅、代码浏览与伴生 Shell 终端。后端仅使用 Python 3.8+ 标准库，前端采用免构建的原生 ES 模块。灵感来自 [stablyai/orca](https://github.com/stablyai/orca)。
+<p align="center">
+  <strong>离线、零依赖的原生 Claude Code 与 Codex CLI Web Agent IDE。</strong>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> | 简体中文
+</p>
+
+用于在隔离内网 Linux、WSL 和 macOS 环境中并行驱动原生 Claude Code 与 Codex CLI 会话，并集成 Git Worktree、Diff 审阅、代码浏览与伴生 Shell 终端。后端仅使用 Python 3.8+ 标准库，前端采用免构建的原生 ES 模块。灵感来自 [stablyai/orca](https://github.com/stablyai/orca)。
 
 | 暗色主题（Dark） | 亮色主题（Light） |
 | :---: | :---: |

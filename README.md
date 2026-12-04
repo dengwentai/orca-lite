@@ -1,8 +1,22 @@
-# Orca Lite
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.svg" />
+    <img src="docs/logo-light.svg" alt="Orca Lite logo" width="64" height="64" />
+  </picture>
+</p>
 
-English | [简体中文](README.zh-CN.md)
+<h1 align="center">Orca Lite</h1>
 
-Offline, zero-dependency web IDE for running native Claude Code and Codex CLI sessions side by side with Git worktrees, unified diffs, code browsing, and companion shell terminals. Built for air-gapped Linux, WSL, and macOS hosts with Python 3.8+ standard library on the backend and build-free ES modules on the frontend. Inspired by [stablyai/orca](https://github.com/stablyai/orca).
+<p align="center">
+  <strong>Offline, zero-dependency web IDE for native Claude Code and Codex CLI sessions.</strong>
+</p>
+
+<p align="center">
+  English | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+Run native Claude Code and Codex CLI sessions side by side with Git worktrees, unified diffs, code browsing, and companion shell terminals. Built for air-gapped Linux, WSL, and macOS hosts with Python 3.8+ standard library on the backend and build-free ES modules on the frontend. Inspired by [stablyai/orca](https://github.com/stablyai/orca).
 
 | Dark theme | Light theme |
 | :---: | :---: |
