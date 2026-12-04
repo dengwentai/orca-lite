@@ -940,8 +940,8 @@ export function renderMessageItemHtml(
         ? `<span class="chat-tool-stats">${summary.additions > 0 ? `<span class="stat-add">+${summary.additions}</span>` : ""}${summary.deletions > 0 ? `<span class="stat-del">-${summary.deletions}</span>` : ""}</span>`
         : "";
     const exitBadgeHtml =
-      summary.exitCode !== null
-        ? `<span class="chat-exit-badge ${summary.exitCode === 0 ? "is-ok" : "is-err"}" data-testid="chat-exit-badge">exit ${summary.exitCode}</span>`
+      summary.exitCode !== null && summary.exitCode !== 0
+        ? `<span class="chat-exit-badge is-err" data-testid="chat-exit-badge">exit ${summary.exitCode}</span>`
         : "";
 
     const diffText = typeof meta.diff === "string" && meta.diff.trim() ? meta.diff : "";
