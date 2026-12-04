@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from .models import (
     Attachment,
@@ -15,10 +15,14 @@ from .models import (
     Repo,
     SessionMode,
     SessionRecord,
+    ValidationError,
     Worktree,
     new_id as _new_id,
+    normalize_permission_mode,
     utc_now_iso,
 )
+
+_T = TypeVar("_T")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -159,12 +163,10 @@ def _row_to_worktree(row: sqlite3.Row) -> Worktree:
 
 def _row_to_session(row: sqlite3.Row) -> SessionRecord:
     created_at = row["created_at"]
-    raw_perm = row["permission_mode"]
-    permission_mode = (
-        PermissionMode.READ_ONLY.value
-        if raw_perm in (PermissionMode.READ_ONLY.value, "plan")
-        else PermissionMode.FULL.value
-    )
+    try:
+        permission_mode = normalize_permission_mode(row["permission_mode"])
+    except ValidationError:
+        permission_mode = PermissionMode.FULL.value
     return SessionRecord(
         id=row["id"],
         worktree_id=row["worktree_id"],
@@ -295,6 +297,32 @@ class Store:
         with self._lock:
             self._conn.close()
 
+    def _fetch_one(
+        self,
+        sql: str,
+        params: Tuple[Any, ...],
+        mapper: Callable[[sqlite3.Row], _T],
+    ) -> Optional[_T]:
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            return mapper(row) if row is not None else None
+
+    def _fetch_all(
+        self,
+        sql: str,
+        params: Tuple[Any, ...],
+        mapper: Callable[[sqlite3.Row], _T],
+    ) -> List[_T]:
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [mapper(r) for r in rows]
+
+    def _delete_by_id(self, table: str, record_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(f"DELETE FROM {table} WHERE id = ?", (record_id,))
+            return cur.rowcount > 0
+
     def get_setting(self, key: str, default: str = "") -> str:
         with self._lock:
             row = self._conn.execute(
@@ -339,24 +367,13 @@ class Store:
                 return repo
 
     def list_repos(self) -> List[Repo]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM repos ORDER BY created_at ASC"
-            ).fetchall()
-            return [_row_to_repo(r) for r in rows]
+        return self._fetch_all("SELECT * FROM repos ORDER BY created_at ASC", (), _row_to_repo)
 
     def get_repo(self, repo_id: str) -> Optional[Repo]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM repos WHERE id = ?", (repo_id,)
-            ).fetchone()
-            return _row_to_repo(row) if row is not None else None
+        return self._fetch_one("SELECT * FROM repos WHERE id = ?", (repo_id,), _row_to_repo)
 
     def delete_repo(self, repo_id: str) -> bool:
-        with self._lock:
-            with self._conn:
-                cur = self._conn.execute("DELETE FROM repos WHERE id = ?", (repo_id,))
-            return cur.rowcount > 0
+        return self._delete_by_id("repos", repo_id)
 
     def sync_worktrees(self, repo_id: str, live_worktrees: List[Dict[str, Any]]) -> List[Worktree]:
         with self._lock:
@@ -429,30 +446,23 @@ class Store:
                 return wt
 
     def list_worktrees(self, repo_id: Optional[str] = None) -> List[Worktree]:
-        with self._lock:
-            if repo_id is None:
-                rows = self._conn.execute(
-                    "SELECT * FROM worktrees ORDER BY is_main DESC, created_at ASC"
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM worktrees WHERE repo_id = ? ORDER BY is_main DESC, created_at ASC",
-                    (repo_id,),
-                ).fetchall()
-            return [_row_to_worktree(r) for r in rows]
+        if repo_id is None:
+            return self._fetch_all(
+                "SELECT * FROM worktrees ORDER BY is_main DESC, created_at ASC",
+                (),
+                _row_to_worktree,
+            )
+        return self._fetch_all(
+            "SELECT * FROM worktrees WHERE repo_id = ? ORDER BY is_main DESC, created_at ASC",
+            (repo_id,),
+            _row_to_worktree,
+        )
 
     def get_worktree(self, wt_id: str) -> Optional[Worktree]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM worktrees WHERE id = ?", (wt_id,)
-            ).fetchone()
-            return _row_to_worktree(row) if row is not None else None
+        return self._fetch_one("SELECT * FROM worktrees WHERE id = ?", (wt_id,), _row_to_worktree)
 
     def delete_worktree(self, wt_id: str) -> bool:
-        with self._lock:
-            with self._conn:
-                cur = self._conn.execute("DELETE FROM worktrees WHERE id = ?", (wt_id,))
-            return cur.rowcount > 0
+        return self._delete_by_id("worktrees", wt_id)
 
     def create_session(self, record: SessionRecord) -> SessionRecord:
         updated_at = record.updated_at or record.created_at
@@ -522,53 +532,36 @@ class Store:
             return _row_to_session(row) if row is not None else None
 
     def list_sessions(self, worktree_id: Optional[str] = None) -> List[SessionRecord]:
-        with self._lock:
-            if worktree_id is None:
-                rows = self._conn.execute(
-                    "SELECT * FROM sessions ORDER BY created_at ASC"
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC",
-                    (worktree_id,),
-                ).fetchall()
-            return [_row_to_session(r) for r in rows]
+        if worktree_id is None:
+            return self._fetch_all("SELECT * FROM sessions ORDER BY created_at ASC", (), _row_to_session)
+        return self._fetch_all(
+            "SELECT * FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC",
+            (worktree_id,),
+            _row_to_session,
+        )
 
     def get_session(self, session_id: str) -> Optional[SessionRecord]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM sessions WHERE id = ?", (session_id,)
-            ).fetchone()
-            return _row_to_session(row) if row is not None else None
+        return self._fetch_one("SELECT * FROM sessions WHERE id = ?", (session_id,), _row_to_session)
 
     def delete_session(self, session_id: str) -> bool:
-        with self._lock:
-            with self._conn:
-                cur = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-            return cur.rowcount > 0
+        return self._delete_by_id("sessions", session_id)
 
     def list_chat_messages(self, session_id: str) -> List[ChatMessage]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, created_at ASC",
-                (session_id,),
-            ).fetchall()
-            return [_row_to_chat_message(r) for r in rows]
+        return self._fetch_all(
+            "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, created_at ASC",
+            (session_id,),
+            _row_to_chat_message,
+        )
 
     def get_chat_message(self, msg_id: str) -> Optional[ChatMessage]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM chat_messages WHERE id = ?", (msg_id,)
-            ).fetchone()
-            return _row_to_chat_message(row) if row is not None else None
+        return self._fetch_one("SELECT * FROM chat_messages WHERE id = ?", (msg_id,), _row_to_chat_message)
 
     def get_last_chat_message(self, session_id: str) -> Optional[ChatMessage]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq DESC, created_at DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            return _row_to_chat_message(row) if row is not None else None
+        return self._fetch_one(
+            "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq DESC, created_at DESC LIMIT 1",
+            (session_id,),
+            _row_to_chat_message,
+        )
 
     def append_chat_message(
         self,
@@ -659,10 +652,7 @@ class Store:
             return _row_to_chat_message(row) if row is not None else None
 
     def delete_chat_message(self, msg_id: str) -> bool:
-        with self._lock:
-            with self._conn:
-                cur = self._conn.execute("DELETE FROM chat_messages WHERE id = ?", (msg_id,))
-            return cur.rowcount > 0
+        return self._delete_by_id("chat_messages", msg_id)
 
     def delete_chat_messages_from_seq(self, session_id: str, min_seq: int) -> int:
         now = utc_now_iso()
@@ -698,22 +688,16 @@ class Store:
         return attachment
 
     def get_attachment(self, attachment_id: str) -> Optional[Attachment]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM attachments WHERE id = ?", (attachment_id,)
-            ).fetchone()
-            return _row_to_attachment(row) if row is not None else None
+        return self._fetch_one(
+            "SELECT * FROM attachments WHERE id = ?", (attachment_id,), _row_to_attachment
+        )
 
     def list_attachments_for_session(self, session_id: str) -> List[Attachment]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM attachments WHERE session_id = ? ORDER BY created_at ASC",
-                (session_id,),
-            ).fetchall()
-            return [_row_to_attachment(r) for r in rows]
+        return self._fetch_all(
+            "SELECT * FROM attachments WHERE session_id = ? ORDER BY created_at ASC",
+            (session_id,),
+            _row_to_attachment,
+        )
 
     def delete_attachment(self, attachment_id: str) -> bool:
-        with self._lock:
-            with self._conn:
-                cur = self._conn.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
-            return cur.rowcount > 0
+        return self._delete_by_id("attachments", attachment_id)

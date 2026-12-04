@@ -168,6 +168,21 @@ def validate_reasoning_effort(raw: str) -> str:
     return clean
 
 
+def validate_attachment_ids(raw_ids: Any) -> List[str]:
+    if raw_ids is None:
+        return []
+    if not isinstance(raw_ids, list):
+        raise ValidationError("attachment_ids must be a list")
+    if len(raw_ids) > MAX_ATTACHMENTS_PER_MESSAGE:
+        raise ValidationError(f"At most {MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message")
+    result: List[str] = []
+    for item in raw_ids:
+        if not isinstance(item, str) or not item.strip():
+            raise ValidationError("attachment_ids must contain non-empty strings")
+        result.append(item.strip())
+    return result
+
+
 @dataclass(frozen=True)
 class Repo:
     id: str
