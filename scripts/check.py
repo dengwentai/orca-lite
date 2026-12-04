@@ -39,6 +39,10 @@ _JS_IMPORT_SCAN_RE = re.compile(
     r"""|(?P<str>'(?:\\[\s\S]|[^'\\\n])*'|"(?:\\[\s\S]|[^"\\\n])*")"""
     r"""|(?P<imp>(?:^|[;\n])[ \t]*(?:import|export)\s+(?:[^"'`;]*?\bfrom\s+)?["'](?P<spec>\.[^"'\n]+)["'])"""
 )
+_HARDCODED_PATH_RE = re.compile(
+    r"(?<![\w:/.-])(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|/mnt/[a-z]/[A-Za-z0-9._-]+|[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]+)"
+)
+_TEXT_CHECK_EXTS = frozenset({".py", ".js", ".css", ".html", ".md", ".svg"})
 _FILE_SIZE_DEFAULTS = {
     "py_prod": 1200,
     "js": 1200,
@@ -763,6 +767,34 @@ def check_dom_id_parity(root: Path) -> List[str]:
     return errors
 
 
+def check_no_hardcoded_paths(
+    root: Path,
+    source_cache: Optional[Dict[Path, str]] = None,
+) -> List[str]:
+    errors: List[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(root).parts
+        if any(part in _EXCLUDED_DIRS or part == "vendor" for part in rel_parts):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.suffix not in _TEXT_CHECK_EXTS and rel not in _EXECUTABLE_SCRIPTS:
+            continue
+        if rel == "tests/test_hygiene.py":
+            continue
+        text = source_cache.get(path) if source_cache is not None else None
+        if text is None:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+        for match in _HARDCODED_PATH_RE.finditer(text):
+            line_no = text.count("\n", 0, match.start()) + 1
+            errors.append(f"[hardcoded-path] {rel}:{line_no}: disallowed machine-specific path '{match.group(0)}'")
+    return errors
+
+
 def check_js_syntax(root: Path) -> List[str]:
     node_bin = shutil.which("node")
     if not node_bin:
@@ -800,6 +832,7 @@ def run_checks(root: Path) -> List[str]:
     errors.extend(check_static_asset_refs(root))
     errors.extend(check_import_boundaries(root, source_cache=source_cache))
     errors.extend(check_file_size_budgets(root, source_cache=source_cache))
+    errors.extend(check_no_hardcoded_paths(root, source_cache=source_cache))
     errors.extend(check_js_syntax(root))
     return errors
 

@@ -202,6 +202,19 @@ class TestEngineeringHygieneGate(unittest.TestCase):
             self.assertIn("[import-boundary] static/sub.js:1", joined)
             self.assertIn("[import-cycle] static/app.js -> static/sub.js -> static/app.js", joined)
             self.assertIn("[file-size] orca_lite/chat/big.py: 1205 lines exceeds budget of 1200", joined)
+
+            (tmp / "SKILL.md").write_text(
+                "cd /Users/alice/dev/orca-lite\n"
+                "export PATH=/home/bob/bin:$PATH\n"
+                "open /mnt/c/Users/wt/repo\n"
+                "dir C:\\Users\\wt\\dev\n",
+                encoding="utf-8",
+            )
+            path_errors = "\n".join(checker.check_no_hardcoded_paths(tmp))
+            self.assertIn("[hardcoded-path] SKILL.md:1: disallowed machine-specific path '/Users/alice'", path_errors)
+            self.assertIn("[hardcoded-path] SKILL.md:2: disallowed machine-specific path '/home/bob'", path_errors)
+            self.assertIn("[hardcoded-path] SKILL.md:3: disallowed machine-specific path '/mnt/c/Users'", path_errors)
+            self.assertIn("[hardcoded-path] SKILL.md:4: disallowed machine-specific path 'C:\\Users\\wt'", path_errors)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
