@@ -27,6 +27,40 @@ export function copyTextToClipboard(text) {
   return Promise.resolve();
 }
 
+export function readBoolPref(key, fallback = false) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw === null ? fallback : raw === "1";
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeBoolPref(key, value) {
+  try {
+    window.localStorage.setItem(key, value ? "1" : "0");
+  } catch {}
+}
+
+export function readJsonStorage(key, fallback = null) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) {
+      return fallback;
+    }
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeJsonStorage(key, value) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
 export function getDocumentTheme() {
   return typeof document !== "undefined" && document.documentElement.dataset.theme === "light"
     ? "light"
@@ -47,6 +81,53 @@ export function compactModelLabel(modelId, { maxLen = 22, slug = false } = {}) {
       : `${family.charAt(0).toUpperCase()}${family.slice(1)} ${ver}`;
   }
   return raw.length > maxLen ? `${raw.slice(0, Math.max(1, maxLen - 2))}..` : raw;
+}
+
+export function formatRelativeTime(timestamp) {
+  if (!timestamp) {
+    return "";
+  }
+  let ms = 0;
+  if (typeof timestamp === "number") {
+    ms = timestamp > 1e12 ? timestamp : timestamp * 1000;
+  } else {
+    ms = Date.parse(String(timestamp));
+  }
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return "";
+  }
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) {
+    return "now";
+  }
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) {
+    return `${mins}m`;
+  }
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) {
+    return `${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  return `${days}d`;
+}
+
+export function formatAgentLabel(agentType, { full = false, fallback = "" } = {}) {
+  const raw = String(agentType || "").trim();
+  if (!raw) {
+    return fallback;
+  }
+  const lower = raw.toLowerCase();
+  if (lower === "claude") {
+    return full ? "Claude Code" : "Claude";
+  }
+  if (lower === "codex") {
+    return "Codex";
+  }
+  if (lower === "shell") {
+    return "Shell";
+  }
+  return raw;
 }
 
 function computeWsBackoffMs(attempt, { baseMs = 1000, maxMs = 15000 } = {}) {
@@ -219,5 +300,172 @@ export function createWsReconnectController({
       }
       scheduleNext(gen);
     },
+  };
+}
+
+export function createManagedWebSocket({
+  buildUrl,
+  onOpen = null,
+  onMessage = null,
+  onClose = null,
+  onStateChange = null,
+  onUnauthorized = null,
+  onGone = null,
+  isDisposed = null,
+  maxFailedOpens = 3,
+  sessionId = "",
+  apiClient = api,
+  baseDelayMs = 1000,
+  maxDelayMs = 15000,
+}) {
+  let ws = null;
+  let disposed = false;
+  let hasOpenedOnce = false;
+
+  const isAborted = () => disposed || (typeof isDisposed === "function" && Boolean(isDisposed()));
+
+  const setState = (nextState) => {
+    if (typeof onStateChange === "function") {
+      onStateChange(nextState);
+    }
+  };
+
+  const reconnect = createWsReconnectController({
+    baseDelayMs,
+    maxDelayMs,
+    probeAfterAttempts: maxFailedOpens,
+    sessionId,
+    apiClient,
+    isAborted,
+    onReconnect: () => connect(),
+    onSchedule: () => setState("reconnecting"),
+    onUnauthorized,
+    onSessionMissing: onGone,
+    onStop: () => setState("closed"),
+  });
+
+  function connect() {
+    if (isAborted()) {
+      return;
+    }
+    reconnect.clearTimer();
+    if (ws && ws.readyState <= WebSocket.OPEN) {
+      return;
+    }
+
+    const isReconnect = reconnect.attempt > 0;
+    setState(isReconnect ? "reconnecting" : "connecting");
+
+    let didOpen = false;
+    const url = typeof buildUrl === "function" ? buildUrl() : String(buildUrl || "");
+    const socket = new WebSocket(url);
+    ws = socket;
+
+    socket.onopen = () => {
+      if (isAborted() || ws !== socket) {
+        socket.close();
+        return;
+      }
+      const wasOpenedOnce = hasOpenedOnce;
+      didOpen = true;
+      hasOpenedOnce = true;
+      reconnect.onOpen();
+      setState("connected");
+      if (typeof onOpen === "function") {
+        onOpen({ isReconnect, wasOpenedOnce });
+      }
+    };
+
+    socket.onmessage = (event) => {
+      if (isAborted() || ws !== socket) {
+        return;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (typeof onMessage === "function") {
+        onMessage(msg);
+      }
+    };
+
+    socket.onerror = () => {};
+
+    socket.onclose = (event) => {
+      if (ws !== socket) {
+        return;
+      }
+      ws = null;
+      if (isAborted()) {
+        return;
+      }
+      if (event.code === 4001 || event.code === 1008) {
+        setState("closed");
+        if (typeof onUnauthorized === "function") {
+          onUnauthorized(event);
+        }
+        return;
+      }
+      if (event.code === 4004) {
+        setState("closed");
+        if (typeof onGone === "function") {
+          onGone(sessionId || event);
+        }
+        return;
+      }
+      if (typeof onClose === "function" && onClose(event, { didOpen }) === false) {
+        setState("closed");
+        return;
+      }
+      reconnect.handleClose({ didOpen, code: event.code });
+    };
+  }
+
+  function sendJson(payload) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }
+
+  function disconnect() {
+    reconnect.reset();
+    hasOpenedOnce = false;
+    if (ws) {
+      const socket = ws;
+      ws = null;
+      try {
+        socket.close(1000);
+      } catch {}
+    }
+  }
+
+  function dispose() {
+    disposed = true;
+    reconnect.dispose();
+    if (ws) {
+      const socket = ws;
+      ws = null;
+      try {
+        socket.close(1000);
+      } catch {}
+    }
+  }
+
+  function reset() {
+    reconnect.reset();
+    hasOpenedOnce = false;
+  }
+
+  return {
+    connect,
+    disconnect,
+    dispose,
+    reset,
+    sendJson,
+    isOpen: () => Boolean(ws && ws.readyState === WebSocket.OPEN),
   };
 }

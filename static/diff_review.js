@@ -1,4 +1,3 @@
-import { renderFileExplorer } from "./file_viewer.js";
 import { renderIcon } from "./icons.js";
 import { escapeHtml } from "./markdown.js";
 
@@ -177,7 +176,7 @@ function renderDiffViewer(state) {
     .join("");
 }
 
-function renderChangesTab(state) {
+export function renderChangesTab(state) {
   const unstagedActive = state.diffMode === "unstaged" ? " active" : "";
   const stagedActive = state.diffMode === "staged" ? " active" : "";
   const wrapActive = state.diffWrap ? " active" : "";
@@ -209,7 +208,7 @@ function renderChangesTab(state) {
   `;
 }
 
-function renderCommitsTab(state) {
+export function renderCommitsTab(state) {
   const commits = (state.gitStatus && state.gitStatus.recent_commits) || [];
   if (commits.length === 0) {
     return `<div class="inspector-empty">No recent commits in this worktree.</div>`;
@@ -232,113 +231,4 @@ function renderCommitsTab(state) {
         .join("")}
     </div>
   `;
-}
-
-export function renderInspectorBody(
-  container,
-  { activeWorktree, inspectorState, fileExplorerState, activeFilePath }
-) {
-  if (!activeWorktree) {
-    container.innerHTML = `<div class="inspector-empty">Select a worktree to browse files, inspect Git diffs, and review commits.</div>`;
-    return;
-  }
-
-  if (inspectorState.tab === "files") {
-    renderFileExplorer(container, {
-      activeWorktree,
-      explorerState: fileExplorerState,
-      activeFilePath,
-    });
-    return;
-  }
-
-  if (inspectorState.tab === "changes") {
-    container.innerHTML = renderChangesTab(inspectorState);
-    return;
-  }
-
-  container.innerHTML = renderCommitsTab(inspectorState);
-}
-
-export function bindInspectorEvents(container, handlers) {
-  container.addEventListener("click", (event) => {
-    const actionEl = event.target.closest("[data-action]");
-    if (!actionEl) {
-      return;
-    }
-
-    const action = actionEl.dataset.action;
-
-    if (action === "mention-file") {
-      event.stopPropagation();
-      if (handlers.onMentionFile) {
-        handlers.onMentionFile(actionEl.dataset.path);
-      }
-      return;
-    }
-    if (action === "open-explorer-file") {
-      event.stopPropagation();
-      if (handlers.onOpenExplorerFile) {
-        handlers.onOpenExplorerFile(actionEl.dataset.path);
-      }
-      return;
-    }
-    if (action === "toggle-dir") {
-      event.stopPropagation();
-      if (handlers.onToggleDir) {
-        handlers.onToggleDir(actionEl.dataset.path);
-      }
-      return;
-    }
-    if (action === "refresh-files") {
-      if (handlers.onRefreshFiles) {
-        handlers.onRefreshFiles();
-      }
-      return;
-    }
-    if (action === "stage-file") {
-      event.stopPropagation();
-      handlers.onStageFile(actionEl.dataset.path);
-      return;
-    }
-    if (action === "unstage-file") {
-      event.stopPropagation();
-      handlers.onUnstageFile(actionEl.dataset.path);
-      return;
-    }
-    if (action === "select-file") {
-      handlers.onSelectFile(actionEl.dataset.path);
-      return;
-    }
-    if (action === "clear-file-filter") {
-      handlers.onSelectFile(null);
-      return;
-    }
-    if (action === "set-diff-mode") {
-      handlers.onSetDiffMode(actionEl.dataset.mode);
-      return;
-    }
-    if (action === "toggle-diff-wrap") {
-      handlers.onToggleDiffWrap();
-      return;
-    }
-    if (action === "toggle-diff-file") {
-      handlers.onToggleDiffFile(actionEl.dataset.path);
-      return;
-    }
-    if (action === "stage-all") {
-      handlers.onStageAll();
-      return;
-    }
-    if (action === "refresh-git") {
-      handlers.onRefreshGit();
-    }
-  });
-
-  container.addEventListener("input", (event) => {
-    const target = event.target;
-    if (target.dataset.action === "file-search-input" && handlers.onFileSearch) {
-      handlers.onFileSearch(target.value);
-    }
-  });
 }

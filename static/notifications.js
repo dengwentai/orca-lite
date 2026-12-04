@@ -1,53 +1,66 @@
 import { renderAgentIcon } from "./icons.js";
 import { escapeHtml } from "./markdown.js";
+import { dom, findSessionById, getAllSessions, getVisibleItems, state } from "./store.js";
+import { readBoolPref, readJsonStorage, writeBoolPref, writeJsonStorage } from "./ui_utils.js";
 
 const UNREAD_STORAGE_KEY = "orca_web_unread_v1";
+const WORKING_STRIP_EXPANDED_STORAGE_KEY = "orca_web_working_strip_expanded_v1";
 const BASE_DOCUMENT_TITLE = "Orca Web — Offline Agentic IDE";
 
-export function createNotificationsController({ state, dom, callbacks }) {
+const unreadDoneBySession = new Map();
+
+export function isSessionUnread(session) {
+  return Boolean(
+    session &&
+      !session.archived &&
+      session.mode === "chat" &&
+      unreadDoneBySession.has(session.id) &&
+      session.status !== "needs_input"
+  );
+}
+
+export function createNotificationsController({ callbacks }) {
   const lastReadBySession = new Map();
+  let unreadPopoverOpen = false;
+  let workingStripExpanded = readBoolPref(WORKING_STRIP_EXPANDED_STORAGE_KEY, false);
 
   function loadUnreadStore() {
-    try {
-      const raw = window.localStorage.getItem(UNREAD_STORAGE_KEY);
-      if (!raw) {
-        return;
-      }
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") {
-        if (parsed.unread && typeof parsed.unread === "object") {
-          for (const [sid, ts] of Object.entries(parsed.unread)) {
-            if (sid && Number.isFinite(Number(ts))) {
-              state.unreadDoneBySession.set(sid, Number(ts));
-            }
-          }
-        }
-        if (parsed.lastRead && typeof parsed.lastRead === "object") {
-          for (const [sid, ts] of Object.entries(parsed.lastRead)) {
-            if (sid && Number.isFinite(Number(ts))) {
-              lastReadBySession.set(sid, Number(ts));
-            }
-          }
+    const parsed = readJsonStorage(UNREAD_STORAGE_KEY);
+    if (!parsed) {
+      return;
+    }
+    if (parsed.unread && typeof parsed.unread === "object") {
+      for (const [sid, ts] of Object.entries(parsed.unread)) {
+        if (sid && Number.isFinite(Number(ts))) {
+          unreadDoneBySession.set(sid, Number(ts));
         }
       }
-    } catch {}
+    }
+    if (parsed.lastRead && typeof parsed.lastRead === "object") {
+      for (const [sid, ts] of Object.entries(parsed.lastRead)) {
+        if (sid && Number.isFinite(Number(ts))) {
+          lastReadBySession.set(sid, Number(ts));
+        }
+      }
+    }
   }
 
   function saveUnreadStore() {
-    try {
-      const payload = {
-        unread: Object.fromEntries(state.unreadDoneBySession.entries()),
-        lastRead: Object.fromEntries(lastReadBySession.entries()),
-      };
-      window.localStorage.setItem(UNREAD_STORAGE_KEY, JSON.stringify(payload));
-    } catch {}
+    writeJsonStorage(UNREAD_STORAGE_KEY, {
+      unread: Object.fromEntries(unreadDoneBySession.entries()),
+      lastRead: Object.fromEntries(lastReadBySession.entries()),
+    });
+  }
+
+  function hasUnreadDone(sessionId) {
+    return unreadDoneBySession.has(sessionId);
   }
 
   function isSessionVisibleOnScreen(sessionId) {
     if (!sessionId || document.hidden) {
       return false;
     }
-    return callbacks.getVisibleItems().some((it) => it.kind === "chat" && it.id === sessionId);
+    return getVisibleItems().some((it) => it.kind === "chat" && it.id === sessionId);
   }
 
   function getSessionUpdatedMs(session) {
@@ -61,8 +74,8 @@ export function createNotificationsController({ state, dom, callbacks }) {
     if (!sessionId) {
       return false;
     }
-    const target = session || callbacks.findSessionById(sessionId);
-    const hadUnread = state.unreadDoneBySession.delete(sessionId);
+    const target = session || findSessionById(sessionId);
+    const hadUnread = unreadDoneBySession.delete(sessionId);
     const prevRead = lastReadBySession.get(sessionId) || 0;
     const nextRead = Math.max(prevRead, timestamp, getSessionUpdatedMs(target));
     const readChanged = nextRead !== prevRead;
@@ -82,11 +95,11 @@ export function createNotificationsController({ state, dom, callbacks }) {
     const now = Date.now();
     let clearedAny = false;
     let dirty = false;
-    for (const item of callbacks.getVisibleItems()) {
+    for (const item of getVisibleItems()) {
       if (item.kind !== "chat") {
         continue;
       }
-      const hadUnread = state.unreadDoneBySession.delete(item.id);
+      const hadUnread = unreadDoneBySession.delete(item.id);
       const prevRead = lastReadBySession.get(item.id) || 0;
       const nextRead = Math.max(prevRead, now, getSessionUpdatedMs(item.session));
       if (hadUnread) {
@@ -111,14 +124,14 @@ export function createNotificationsController({ state, dom, callbacks }) {
 
   function markAllUnreadRead() {
     const now = Date.now();
-    state.unreadDoneBySession.clear();
-    for (const { session } of callbacks.getAllSessions()) {
+    unreadDoneBySession.clear();
+    for (const { session } of getAllSessions()) {
       if (session.mode === "chat") {
         const prevRead = lastReadBySession.get(session.id) || 0;
         lastReadBySession.set(session.id, Math.max(prevRead, now, getSessionUpdatedMs(session)));
       }
     }
-    state.unreadPopoverOpen = false;
+    unreadPopoverOpen = false;
     saveUnreadStore();
     renderNeedsYou();
     callbacks.renderSidebarRepos();
@@ -130,7 +143,7 @@ export function createNotificationsController({ state, dom, callbacks }) {
       return;
     }
     if (nextStatus === "running") {
-      if (state.unreadDoneBySession.delete(session.id)) {
+      if (unreadDoneBySession.delete(session.id)) {
         saveUnreadStore();
       }
       return;
@@ -144,7 +157,7 @@ export function createNotificationsController({ state, dom, callbacks }) {
       markSessionRead(session.id, { persist: true });
       return;
     }
-    state.unreadDoneBySession.set(session.id, Date.now());
+    unreadDoneBySession.set(session.id, Date.now());
     saveUnreadStore();
   }
 
@@ -153,13 +166,13 @@ export function createNotificationsController({ state, dom, callbacks }) {
     const now = Date.now();
     let dirty = false;
 
-    for (const { session } of callbacks.getAllSessions()) {
+    for (const { session } of getAllSessions()) {
       if (session.mode !== "chat") {
         continue;
       }
       validChatIds.add(session.id);
       if (session.archived) {
-        if (state.unreadDoneBySession.delete(session.id)) {
+        if (unreadDoneBySession.delete(session.id)) {
           dirty = true;
         }
         const prevRead = lastReadBySession.get(session.id) || 0;
@@ -182,19 +195,19 @@ export function createNotificationsController({ state, dom, callbacks }) {
         updatedMs > lastReadBySession.get(session.id) + 1500 &&
         !isSessionVisibleOnScreen(session.id)
       ) {
-        if (!state.unreadDoneBySession.has(session.id)) {
-          state.unreadDoneBySession.set(session.id, updatedMs);
+        if (!unreadDoneBySession.has(session.id)) {
+          unreadDoneBySession.set(session.id, updatedMs);
           dirty = true;
         }
       }
-      if (session.status === "running" && state.unreadDoneBySession.delete(session.id)) {
+      if (session.status === "running" && unreadDoneBySession.delete(session.id)) {
         dirty = true;
       }
     }
 
-    for (const sid of Array.from(state.unreadDoneBySession.keys())) {
+    for (const sid of Array.from(unreadDoneBySession.keys())) {
       if (!validChatIds.has(sid)) {
-        state.unreadDoneBySession.delete(sid);
+        unreadDoneBySession.delete(sid);
         dirty = true;
       }
     }
@@ -212,27 +225,20 @@ export function createNotificationsController({ state, dom, callbacks }) {
   }
 
   function getUnreadDoneEntries() {
-    return callbacks
-      .getAllSessions()
-      .filter(
-        ({ session }) =>
-          session.mode === "chat" &&
-          !session.archived &&
-          state.unreadDoneBySession.has(session.id) &&
-          session.status !== "needs_input"
-      )
+    return getAllSessions()
+      .filter(({ session }) => isSessionUnread(session))
       .sort(
         (a, b) =>
-          (state.unreadDoneBySession.get(b.session.id) || 0) -
-          (state.unreadDoneBySession.get(a.session.id) || 0)
+          (unreadDoneBySession.get(b.session.id) || 0) -
+          (unreadDoneBySession.get(a.session.id) || 0)
       );
   }
 
   function closeUnreadPopover() {
-    if (!state.unreadPopoverOpen) {
+    if (!unreadPopoverOpen) {
       return;
     }
-    state.unreadPopoverOpen = false;
+    unreadPopoverOpen = false;
     dom.workspaceUnreadPopover.classList.add("hidden");
     dom.workspaceUnreadPill.setAttribute("aria-expanded", "false");
   }
@@ -284,7 +290,7 @@ export function createNotificationsController({ state, dom, callbacks }) {
   }
 
   function renderNeedsYou() {
-    const allSessions = callbacks.getAllSessions();
+    const allSessions = getAllSessions();
     const needing = allSessions.filter(
       ({ session }) => !session.archived && session.status === "needs_input"
     );
@@ -328,7 +334,7 @@ export function createNotificationsController({ state, dom, callbacks }) {
       dom.workingList.classList.add("hidden");
       dom.workingList.innerHTML = "";
     } else {
-      const expanded = Boolean(state.workingStripExpanded);
+      const expanded = Boolean(workingStripExpanded);
       dom.workingStrip.classList.remove("hidden");
       dom.workingStripToggle.classList.toggle("is-collapsed", !expanded);
       dom.workingStripToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
@@ -342,7 +348,7 @@ export function createNotificationsController({ state, dom, callbacks }) {
     document.title = totalAlerts > 0 ? `(${totalAlerts}) ${BASE_DOCUMENT_TITLE}` : BASE_DOCUMENT_TITLE;
 
     if (totalAlerts === 0) {
-      state.unreadPopoverOpen = false;
+      unreadPopoverOpen = false;
       dom.workspaceUnreadWrap.classList.add("hidden");
       dom.workspaceUnreadPill.innerHTML = "";
       dom.workspaceUnreadPill.setAttribute("aria-expanded", "false");
@@ -367,7 +373,7 @@ export function createNotificationsController({ state, dom, callbacks }) {
       );
     }
     dom.workspaceUnreadPill.innerHTML = pillParts.join(`<span class="workspace-unread-sep">·</span>`);
-    dom.workspaceUnreadPill.setAttribute("aria-expanded", state.unreadPopoverOpen ? "true" : "false");
+    dom.workspaceUnreadPill.setAttribute("aria-expanded", unreadPopoverOpen ? "true" : "false");
 
     const popSections = [];
     if (needing.length > 0) {
@@ -399,11 +405,92 @@ export function createNotificationsController({ state, dom, callbacks }) {
       `);
     }
     dom.workspaceUnreadPopover.innerHTML = popSections.join("");
-    dom.workspaceUnreadPopover.classList.toggle("hidden", !state.unreadPopoverOpen);
+    dom.workspaceUnreadPopover.classList.toggle("hidden", !unreadPopoverOpen);
   }
+
+  function bindEvents() {
+    dom.needsYouList.addEventListener("click", (event) => {
+      const btn = event.target.closest('[data-action="jump-session"]');
+      if (!btn) {
+        return;
+      }
+      callbacks.selectWorktree(btn.dataset.worktreeId, btn.dataset.sessionId);
+    });
+
+    dom.unreadDoneStrip.addEventListener("click", (event) => {
+      const clearBtn = event.target.closest('[data-action="mark-all-read"]');
+      if (clearBtn) {
+        event.stopPropagation();
+        markAllUnreadRead();
+        return;
+      }
+      const btn = event.target.closest('[data-action="jump-session"]');
+      if (btn) {
+        callbacks.selectWorktree(btn.dataset.worktreeId, btn.dataset.sessionId);
+      }
+    });
+
+    dom.workingStrip.addEventListener("click", (event) => {
+      const toggleBtn = event.target.closest('[data-action="toggle-working-strip"]');
+      if (toggleBtn) {
+        workingStripExpanded = !workingStripExpanded;
+        writeBoolPref(WORKING_STRIP_EXPANDED_STORAGE_KEY, workingStripExpanded);
+        renderNeedsYou();
+        return;
+      }
+      const btn = event.target.closest('[data-action="jump-session"]');
+      if (btn) {
+        callbacks.selectWorktree(btn.dataset.worktreeId, btn.dataset.sessionId);
+      }
+    });
+
+    dom.workspaceUnreadWrap.addEventListener("click", (event) => {
+      const clearBtn = event.target.closest('[data-action="mark-all-read"]');
+      if (clearBtn) {
+        event.stopPropagation();
+        markAllUnreadRead();
+        return;
+      }
+      const jumpBtn = event.target.closest('[data-action="jump-session"]');
+      if (jumpBtn) {
+        event.stopPropagation();
+        closeUnreadPopover();
+        callbacks.selectWorktree(jumpBtn.dataset.worktreeId, jumpBtn.dataset.sessionId);
+        return;
+      }
+      const toggleBtn = event.target.closest('[data-action="toggle-unread-popover"]');
+      if (toggleBtn) {
+        event.stopPropagation();
+        unreadPopoverOpen = !unreadPopoverOpen;
+        dom.workspaceUnreadPopover.classList.toggle("hidden", !unreadPopoverOpen);
+        dom.workspaceUnreadPill.setAttribute("aria-expanded", unreadPopoverOpen ? "true" : "false");
+      }
+    });
+
+    document.addEventListener("mousedown", (event) => {
+      if (unreadPopoverOpen && !dom.workspaceUnreadWrap.contains(event.target)) {
+        closeUnreadPopover();
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        markVisibleSessionsRead({ rerender: true });
+      }
+    });
+
+    window.addEventListener("focus", () => {
+      if (!document.hidden) {
+        markVisibleSessionsRead({ rerender: true });
+      }
+    });
+  }
+
+  loadUnreadStore();
 
   return {
     loadUnreadStore,
+    hasUnreadDone,
     markSessionRead,
     markVisibleSessionsRead,
     markAllUnreadRead,
@@ -411,5 +498,6 @@ export function createNotificationsController({ state, dom, callbacks }) {
     syncUnreadWithFleet,
     closeUnreadPopover,
     renderNeedsYou,
+    bindEvents,
   };
 }

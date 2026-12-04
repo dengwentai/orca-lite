@@ -1,5 +1,5 @@
 import { buildWsUrl } from "./api.js";
-import { createWsReconnectController, getDocumentTheme } from "./ui_utils.js";
+import { createManagedWebSocket, getDocumentTheme } from "./ui_utils.js";
 
 const DARK_TERM_THEME = {
   background: "#111111",
@@ -87,17 +87,7 @@ class TerminalPane {
     this.resetBeforeNextOutput = false;
     this.lastCols = 0;
     this.lastRows = 0;
-    this.ws = null;
     this.resizeObserver = null;
-    this.reconnect = createWsReconnectController({
-      sessionId: this.sessionId,
-      isAborted: () => this.disposed,
-      onReconnect: () => this.connect(),
-      onSchedule: () => this.setConnectionState("reconnecting"),
-      onUnauthorized: this.onAuthExpired,
-      onSessionMissing: this.onSessionMissing,
-      onStop: () => this.setConnectionState("closed"),
-    });
 
     this.hostEl = document.createElement("div");
     this.hostEl.className = "xterm-mount";
@@ -125,7 +115,28 @@ class TerminalPane {
       this.sendJson({ type: "input", data });
     });
 
-    this.connect();
+    this.socket = createManagedWebSocket({
+      buildUrl: () => buildWsUrl(`/ws/sessions/${encodeURIComponent(this.sessionId)}`),
+      sessionId: this.sessionId,
+      isDisposed: () => this.disposed,
+      onStateChange: (nextState) => this.setConnectionState(nextState),
+      onUnauthorized: this.onAuthExpired,
+      onGone: this.onSessionMissing,
+      onOpen: ({ isReconnect }) => {
+        this.resetBeforeNextOutput = isReconnect;
+        if (this.opened) {
+          this.lastCols = 0;
+          this.lastRows = 0;
+          this.fit();
+        }
+      },
+      onMessage: (msg) => {
+        this.handleMessage(msg);
+      },
+      onClose: (event) => !(this.sessionStatus === "exited" && event.code === 1000),
+    });
+
+    this.socket.connect();
   }
 
   setTheme(themeName) {
@@ -209,97 +220,35 @@ class TerminalPane {
   }
 
   sendJson(payload) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(payload));
-    }
+    this.socket.sendJson(payload);
   }
 
-  connect() {
-    if (this.disposed) {
+  handleMessage(msg) {
+    if (msg.type === "output" && typeof msg.data === "string") {
+      if (this.resetBeforeNextOutput) {
+        this.term.reset();
+        this.resetBeforeNextOutput = false;
+      }
+      try {
+        const bytes = decodeBase64ToBytes(msg.data);
+        this.term.write(bytes);
+      } catch {
+        this.term.write(msg.data);
+      }
       return;
     }
-    this.reconnect.clearTimer();
 
-    const isReconnect = this.reconnect.attempt > 0;
-    this.setConnectionState(isReconnect ? "reconnecting" : "connecting");
-
-    let didOpen = false;
-    const ws = new WebSocket(buildWsUrl(`/ws/sessions/${encodeURIComponent(this.sessionId)}`));
-    this.ws = ws;
-
-    ws.onopen = () => {
-      if (this.disposed || this.ws !== ws) {
-        ws.close();
-        return;
+    if (msg.type === "status") {
+      this.sessionStatus = msg.status || "idle";
+      if (this.onStatus) {
+        this.onStatus(this.sessionId, this.sessionStatus, msg.exit_code ?? null);
       }
-      didOpen = true;
-      this.resetBeforeNextOutput = isReconnect;
-      this.reconnect.onOpen();
-      this.setConnectionState("connected");
-      if (this.opened) {
-        this.lastCols = 0;
-        this.lastRows = 0;
-        this.fit();
-      }
-    };
-
-    ws.onmessage = (event) => {
-      if (this.disposed || this.ws !== ws) {
-        return;
-      }
-      let msg;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
-      if (msg.type === "output" && typeof msg.data === "string") {
-        if (this.resetBeforeNextOutput) {
-          this.term.reset();
-          this.resetBeforeNextOutput = false;
-        }
-        try {
-          const bytes = decodeBase64ToBytes(msg.data);
-          this.term.write(bytes);
-        } catch {
-          this.term.write(msg.data);
-        }
-        return;
-      }
-
-      if (msg.type === "status") {
-        this.sessionStatus = msg.status || "idle";
-        if (this.onStatus) {
-          this.onStatus(this.sessionId, this.sessionStatus, msg.exit_code ?? null);
-        }
-      }
-    };
-
-    ws.onerror = () => {};
-
-    ws.onclose = (event) => {
-      if (this.disposed || this.ws !== ws) {
-        return;
-      }
-      this.ws = null;
-
-      if (event.code === 4001 || event.code === 4004 || event.code === 1008) {
-        this.setConnectionState("closed");
-        return;
-      }
-      if (this.sessionStatus === "exited" && event.code === 1000) {
-        this.setConnectionState("closed");
-        return;
-      }
-
-      this.reconnect.handleClose({ didOpen, code: event.code });
-    };
+    }
   }
 
   dispose() {
     this.disposed = true;
-    this.reconnect.dispose();
+    this.socket.dispose();
     if (this.fitTimer) {
       window.clearTimeout(this.fitTimer);
       this.fitTimer = null;
@@ -307,12 +256,6 @@ class TerminalPane {
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
-    }
-    if (this.ws) {
-      try {
-        this.ws.close(1000);
-      } catch {}
-      this.ws = null;
     }
     if (this.dataDisposable) {
       this.dataDisposable.dispose();
