@@ -1,21 +1,66 @@
 import { api } from "./api.js";
 import { escapeHtml } from "./markdown.js";
-import { compactModelLabel } from "./ui_utils.js";
+import { compactModelLabel, readJsonStorage, writeJsonStorage } from "./ui_utils.js";
 
 const CUSTOM_MODELS_STORAGE_KEY = "orca_web_custom_models";
 
-function loadSavedCustomModels(agentType) {
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_MODELS_STORAGE_KEY);
-    if (!raw) {
-      return [];
-    }
-    const parsed = JSON.parse(raw);
-    const list = parsed && Array.isArray(parsed[agentType]) ? parsed[agentType] : [];
-    return list.filter((m) => typeof m === "string" && m.trim());
-  } catch {
-    return [];
+export async function patchSessionField({
+  getSession,
+  field,
+  value,
+  fallbackPrev = "",
+  isDisposed = () => false,
+  onSync = null,
+  onSessionUpdated = null,
+  onToast = null,
+  onSuccess = null,
+}) {
+  const session = typeof getSession === "function" ? getSession() : null;
+  if (!session || !session.id) {
+    return false;
   }
+  const prevValue = session[field] || fallbackPrev;
+  if (value === prevValue) {
+    return false;
+  }
+  session[field] = value;
+  if (typeof onSync === "function") {
+    onSync();
+  }
+  try {
+    const res = await api.updateSession(session.id, { [field]: value });
+    if (isDisposed()) {
+      return false;
+    }
+    if (res.session && typeof onSessionUpdated === "function") {
+      onSessionUpdated(res.session);
+    }
+    if (typeof onSuccess === "function") {
+      onSuccess(res);
+    }
+    return true;
+  } catch (err) {
+    if (isDisposed()) {
+      return false;
+    }
+    const latestSession = typeof getSession === "function" ? getSession() : null;
+    if (latestSession) {
+      latestSession[field] = prevValue;
+    }
+    if (typeof onSync === "function") {
+      onSync();
+    }
+    if (typeof onToast === "function") {
+      onToast(err.message, "error");
+    }
+    return false;
+  }
+}
+
+function loadSavedCustomModels(agentType) {
+  const parsed = readJsonStorage(CUSTOM_MODELS_STORAGE_KEY, null);
+  const list = parsed && Array.isArray(parsed[agentType]) ? parsed[agentType] : [];
+  return list.filter((m) => typeof m === "string" && m.trim());
 }
 
 function saveCustomModel(agentType, model) {
@@ -23,15 +68,10 @@ function saveCustomModel(agentType, model) {
   if (!clean) {
     return;
   }
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_MODELS_STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) : {};
-    const store = parsed && typeof parsed === "object" ? parsed : {};
-    const prev = Array.isArray(store[agentType]) ? store[agentType] : [];
-    const next = [clean, ...prev.filter((m) => m !== clean)].slice(0, 12);
-    store[agentType] = next;
-    window.localStorage.setItem(CUSTOM_MODELS_STORAGE_KEY, JSON.stringify(store));
-  } catch {}
+  const store = readJsonStorage(CUSTOM_MODELS_STORAGE_KEY, {}) || {};
+  const prev = Array.isArray(store[agentType]) ? store[agentType] : [];
+  store[agentType] = [clean, ...prev.filter((m) => m !== clean)].slice(0, 12);
+  writeJsonStorage(CUSTOM_MODELS_STORAGE_KEY, store);
 }
 
 export class ChatModelPickerController {
@@ -335,46 +375,32 @@ export class ChatModelPickerController {
     }
     const session = this.getSession();
     const clean = String(nextModel || "").trim();
-    const prevModel = session.model || "";
-    if (clean === prevModel) {
+    if (clean === (session.model || "")) {
       this.close();
       return;
     }
-    session.model = clean;
-    this.onSyncControls();
-    if (this.open) {
-      this.render();
-    }
-    try {
-      const res = await api.updateSession(session.id, { model: clean });
-      if (this.isDisposed()) {
-        return;
-      }
-      if (res.session && this.onSessionUpdated) {
-        this.onSessionUpdated(res.session);
-      }
-      if (this.onToast) {
-        const entry = this.findModelEntry(clean);
-        const label = clean ? (entry && entry.display_name) || clean : "CLI default";
-        this.onToast(`Model switched to ${label}`, "success");
-      }
-      this.close();
-    } catch (err) {
-      if (this.isDisposed()) {
-        return;
-      }
-      const latestSession = this.getSession();
-      if (latestSession) {
-        latestSession.model = prevModel;
-      }
-      this.onSyncControls();
-      if (this.open) {
-        this.render();
-      }
-      if (this.onToast) {
-        this.onToast(err.message, "error");
-      }
-    }
+    await patchSessionField({
+      getSession: this.getSession,
+      field: "model",
+      value: clean,
+      isDisposed: this.isDisposed,
+      onSync: () => {
+        this.onSyncControls();
+        if (this.open) {
+          this.render();
+        }
+      },
+      onSessionUpdated: this.onSessionUpdated,
+      onToast: this.onToast,
+      onSuccess: () => {
+        if (this.onToast) {
+          const entry = this.findModelEntry(clean);
+          const label = clean ? (entry && entry.display_name) || clean : "CLI default";
+          this.onToast(`Model switched to ${label}`, "success");
+        }
+        this.close();
+      },
+    });
   }
 
   async selectReasoningEffort(nextEffort) {
@@ -382,47 +408,29 @@ export class ChatModelPickerController {
       this.close();
       return;
     }
-    const session = this.getSession();
     const clean = String(nextEffort || "").trim();
-    const prevEffort = session.reasoning_effort || "";
-    if (clean === prevEffort) {
-      return;
-    }
-    session.reasoning_effort = clean;
-    this.onSyncControls();
-    if (this.open) {
-      this.render();
-    }
-    try {
-      const res = await api.updateSession(session.id, { reasoning_effort: clean });
-      if (this.isDisposed()) {
-        return;
-      }
-      if (res.session && this.onSessionUpdated) {
-        this.onSessionUpdated(res.session);
-      }
-      if (this.onToast) {
-        this.onToast(
-          clean ? `Reasoning effort set to ${clean}` : "Reasoning effort reset to CLI default",
-          "success"
-        );
-      }
-    } catch (err) {
-      if (this.isDisposed()) {
-        return;
-      }
-      const latestSession = this.getSession();
-      if (latestSession) {
-        latestSession.reasoning_effort = prevEffort;
-      }
-      this.onSyncControls();
-      if (this.open) {
-        this.render();
-      }
-      if (this.onToast) {
-        this.onToast(err.message, "error");
-      }
-    }
+    await patchSessionField({
+      getSession: this.getSession,
+      field: "reasoning_effort",
+      value: clean,
+      isDisposed: this.isDisposed,
+      onSync: () => {
+        this.onSyncControls();
+        if (this.open) {
+          this.render();
+        }
+      },
+      onSessionUpdated: this.onSessionUpdated,
+      onToast: this.onToast,
+      onSuccess: () => {
+        if (this.onToast) {
+          this.onToast(
+            clean ? `Reasoning effort set to ${clean}` : "Reasoning effort reset to CLI default",
+            "success"
+          );
+        }
+      },
+    });
   }
 
   dispose() {
