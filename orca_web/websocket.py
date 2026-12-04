@@ -6,7 +6,7 @@ import json
 import socket
 import struct
 import threading
-from typing import Any, BinaryIO, Optional, Set, Tuple
+from typing import Any, BinaryIO, Iterable, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -294,6 +294,23 @@ class WebSocketConnection:
                 pass
 
 
+def broadcast_json(
+    targets: Iterable[WebSocketConnection], payload: Any, subscribers: Set[WebSocketConnection], lock: threading.Lock
+) -> None:
+    dead = {ws for ws in targets if not ws.send_json(payload)}
+    if dead:
+        with lock:
+            subscribers.difference_update(dead)
+
+
+def close_all_sockets(subscribers: Set[WebSocketConnection], lock: threading.Lock, code: int = 1000) -> None:
+    with lock:
+        targets = list(subscribers)
+        subscribers.clear()
+    for ws in targets:
+        ws.close(code)
+
+
 class EventHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -310,17 +327,7 @@ class EventHub:
     def broadcast(self, payload: Any) -> None:
         with self._lock:
             clients = list(self._clients)
-        dead: Set[WebSocketConnection] = set()
-        for client in clients:
-            if not client.send_json(payload):
-                dead.add(client)
-        if dead:
-            with self._lock:
-                self._clients.difference_update(dead)
+        broadcast_json(clients, payload, self._clients, self._lock)
 
     def close_all(self) -> None:
-        with self._lock:
-            clients = list(self._clients)
-            self._clients.clear()
-        for client in clients:
-            client.close(1001)
+        close_all_sockets(self._clients, self._lock, 1001)

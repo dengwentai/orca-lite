@@ -72,6 +72,12 @@ def _codex_permission_policy(mode: str) -> Tuple[str, str]:
     return "never", "danger-full-access"
 
 
+def _codex_orca_ctl_shell_config(session: ChatSession, env_overrides: Dict[str, str]) -> Optional[Dict[str, str]]:
+    if not (session.is_orca_ctl_enabled() and env_overrides.get("ORCA_WEB_URL")):
+        return None
+    return {f"shell_environment_policy.set.{k}": env_overrides[k] for k in (*ORCA_CTL_ENV_KEYS, "PATH") if env_overrides.get(k)}
+
+
 class CodexAppServerAdapter(_BaseChatAdapter):
     def __init__(
         self,
@@ -123,15 +129,11 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         }
         if rec.model:
             base_params["model"] = rec.model
-        if self._session.is_orca_ctl_enabled() and self._env_overrides.get("ORCA_WEB_URL"):
+        ctl_cfg = _codex_orca_ctl_shell_config(self._session, self._env_overrides)
+        if ctl_cfg is not None:
             base_params["developerInstructions"] = build_orca_ctl_pointer()
-            shell_config: Dict[str, Any] = {}
-            for key in (*ORCA_CTL_ENV_KEYS, "PATH"):
-                val = self._env_overrides.get(key)
-                if val:
-                    shell_config[f"shell_environment_policy.set.{key}"] = val
-            if shell_config:
-                base_params["config"] = shell_config
+            if ctl_cfg:
+                base_params["config"] = ctl_cfg
         return base_params
 
     def _write_json(self, obj: Dict[str, Any]) -> None:
@@ -1365,12 +1367,11 @@ class CodexExecAdapter(_BaseChatAdapter):
             perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
         if rec.reasoning_effort:
             perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
-        if self._session.is_orca_ctl_enabled() and self._env_overrides.get("ORCA_WEB_URL"):
+        ctl_cfg = _codex_orca_ctl_shell_config(self._session, self._env_overrides)
+        if ctl_cfg is not None:
             perm_flags.extend(["-c", f"developer_instructions={json.dumps(build_orca_ctl_pointer())}"])
-            for key in (*ORCA_CTL_ENV_KEYS, "PATH"):
-                val = self._env_overrides.get(key)
-                if val:
-                    perm_flags.extend(["-c", f"shell_environment_policy.set.{key}={json.dumps(val)}"])
+            for cfg_key, cfg_val in ctl_cfg.items():
+                perm_flags.extend(["-c", f"{cfg_key}={json.dumps(cfg_val)}"])
         image_flags: List[str] = []
         for att in attachments or []:
             image_flags.extend(["--image", att.disk_path])

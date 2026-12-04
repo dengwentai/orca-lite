@@ -16,7 +16,7 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
-from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from . import __version__, file_service, git_service
@@ -220,53 +220,50 @@ def _require_session(app: OrcaApp, sid: str) -> SessionRecord:
     return rec
 
 
+_T = TypeVar("_T")
+
+
+def _resolve_unique(
+    items: Sequence[_T], stages: Sequence[Callable[[_T], bool]], ambiguous: str, not_found: str, avail: str
+) -> _T:
+    for predicate in stages:
+        matches = [item for item in items if predicate(item)]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            ids = ", ".join(f"{getattr(m, 'name', '')} ({getattr(m, 'id', '')})" for m in matches)
+            raise ValidationError(f"{ambiguous}: {ids}. Available {avail}")
+    raise ValidationError(f"{not_found}. Available {avail}")
+
+
 def _resolve_dispatch_repo(app: OrcaApp, repo_ref: str) -> Repo:
     repos = app.store.list_repos()
+    low = repo_ref.lower()
     avail = ", ".join(r.name for r in repos) if repos else "(none)"
-    for r in repos:
-        if r.id == repo_ref:
-            return r
-    exact_name = [r for r in repos if r.name == repo_ref]
-    if len(exact_name) == 1:
-        return exact_name[0]
-    if len(exact_name) > 1:
-        ids = ", ".join(f"{r.name} ({r.id})" for r in exact_name)
-        raise ValidationError(f"Ambiguous repository '{repo_ref}': {ids}. Available repos: {avail}")
-    lower_ref = repo_ref.lower()
-    ci_name = [r for r in repos if r.name.lower() == lower_ref]
-    if len(ci_name) == 1:
-        return ci_name[0]
-    if len(ci_name) > 1:
-        ids = ", ".join(f"{r.name} ({r.id})" for r in ci_name)
-        raise ValidationError(f"Ambiguous repository '{repo_ref}': {ids}. Available repos: {avail}")
-    raise ValidationError(f"Repository not found: '{repo_ref}'. Available repos: {avail}")
+    return _resolve_unique(
+        repos,
+        (lambda r: r.id == repo_ref, lambda r: r.name == repo_ref, lambda r: r.name.lower() == low),
+        f"Ambiguous repository '{repo_ref}'",
+        f"Repository not found: '{repo_ref}'",
+        f"repos: {avail}",
+    )
 
 
 def _resolve_dispatch_worktree(worktrees: List[Worktree], repo: Repo, wt_ref: str) -> Worktree:
+    low = wt_ref.lower()
     avail = ", ".join(f"{w.name} ({w.branch})" for w in worktrees) if worktrees else "(none)"
-    for w in worktrees:
-        if w.id == wt_ref:
-            return w
-    exact_name = [w for w in worktrees if w.name == wt_ref]
-    if len(exact_name) == 1:
-        return exact_name[0]
-    if len(exact_name) > 1:
-        ids = ", ".join(f"{w.name} ({w.id})" for w in exact_name)
-        raise ValidationError(f"Ambiguous worktree '{wt_ref}' in '{repo.name}': {ids}. Available worktrees: {avail}")
-    exact_branch = [w for w in worktrees if w.branch == wt_ref]
-    if len(exact_branch) == 1:
-        return exact_branch[0]
-    if len(exact_branch) > 1:
-        ids = ", ".join(f"{w.name} ({w.id})" for w in exact_branch)
-        raise ValidationError(f"Ambiguous worktree '{wt_ref}' in '{repo.name}': {ids}. Available worktrees: {avail}")
-    lower_ref = wt_ref.lower()
-    ci_matches = [w for w in worktrees if w.name.lower() == lower_ref or w.branch.lower() == lower_ref]
-    if len(ci_matches) == 1:
-        return ci_matches[0]
-    if len(ci_matches) > 1:
-        ids = ", ".join(f"{w.name} ({w.id})" for w in ci_matches)
-        raise ValidationError(f"Ambiguous worktree '{wt_ref}' in '{repo.name}': {ids}. Available worktrees: {avail}")
-    raise ValidationError(f"Worktree not found in '{repo.name}': '{wt_ref}'. Available worktrees: {avail}")
+    return _resolve_unique(
+        worktrees,
+        (
+            lambda w: w.id == wt_ref,
+            lambda w: w.name == wt_ref,
+            lambda w: w.branch == wt_ref,
+            lambda w: w.name.lower() == low or w.branch.lower() == low,
+        ),
+        f"Ambiguous worktree '{wt_ref}' in '{repo.name}'",
+        f"Worktree not found in '{repo.name}': '{wt_ref}'",
+        f"worktrees: {avail}",
+    )
 
 
 def _parse_chat_input(
@@ -344,7 +341,7 @@ class OrcaApp:
         self.chat_manager = ChatManager(
             store=self.store,
             on_status_change=self._on_session_status,
-            on_session_updated=self._on_session_updated,
+            on_session_updated=self.broadcast_session_updated,
             control_env_provider=self.build_agent_control_env,
             orca_ctl_enabled_provider=self.is_orca_ctl_enabled,
         )
@@ -418,7 +415,7 @@ class OrcaApp:
             }
         )
 
-    def _on_session_updated(self, summary: Dict[str, Any]) -> None:
+    def broadcast_session_updated(self, summary: Dict[str, Any]) -> None:
         self.event_hub.broadcast({"type": "session_updated", "session": summary})
 
     def broadcast_sessions_changed(self) -> None:
@@ -1404,11 +1401,10 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             if updated is None:
                 raise NotFoundError(f"Session not found: {sid}")
             if pty_live is not None:
-                with pty_live._lock:
-                    pty_live.record = updated
+                pty_live.update_record(updated)
             summary = app.summarize_session(updated)
             if fields:
-                app._on_session_updated(summary)
+                app.broadcast_session_updated(summary)
         self._send_json(HTTPStatus.OK, {"session": summary})
 
     def _handle_sessions_api(self, method: str, parts: List[str], query: Dict[str, List[str]]) -> bool:
