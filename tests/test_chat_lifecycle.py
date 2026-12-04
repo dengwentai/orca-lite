@@ -115,7 +115,7 @@ class TestChatLifecycle(ChatTestBase):
             self.app.chat_manager.terminate_session(session.record.id)
             self.app.store.delete_session(session.record.id)
 
-    def test_terminal_mode_rejection_for_chat_agents_and_opencode_removed(self) -> None:
+    def test_agent_mode_validation_and_unknown_agent_rejection(self) -> None:
         create_mock_claude(self.fake_bin, self.tmp_dir / "cl_rej.jsonl")
         create_mock_codex_exec_only(self.fake_bin, self.tmp_dir / "cx_rej.jsonl")
 
@@ -123,7 +123,6 @@ class TestChatLifecycle(ChatTestBase):
         self.assertEqual(status, 200)
         agent_ids = [a["id"] for a in health["detected_agents"]]
         self.assertEqual(agent_ids, ["claude", "codex", "shell"])
-        self.assertNotIn("opencode", agent_ids)
 
         for chat_agent in ("claude", "codex"):
             st_term, _, err_term = self.request(
@@ -134,12 +133,12 @@ class TestChatLifecycle(ChatTestBase):
             self.assertEqual(st_term, 400)
             self.assertIn("chat mode", err_term["error"].lower())
 
-        st_oc, _, _ = self.request(
+        st_unknown, _, _ = self.request(
             "POST",
             "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "opencode"},
+            body={"worktree_id": self.wt_id, "agent_type": "unknown_agent"},
         )
-        self.assertEqual(st_oc, 400)
+        self.assertEqual(st_unknown, 400)
 
         st_shell_chat, _, _ = self.request(
             "POST",
