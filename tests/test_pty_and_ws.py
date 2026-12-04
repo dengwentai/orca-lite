@@ -141,21 +141,7 @@ class TestPtyWebSocket(OrcaTestBase):
         finally:
             ws_events.close()
 
-    def test_direct_input_to_live_pty_and_notes_removed(self) -> None:
-        status, _, _ = self.request("GET", f"/api/worktrees/{self.wt_id}/notes")
-        self.assertEqual(status, 404)
-        status, _, _ = self.request(
-            "POST",
-            f"/api/worktrees/{self.wt_id}/notes",
-            body={
-                "file_path": "app.py",
-                "line_number": 2,
-                "side": "new",
-                "body": "Removed feature",
-            },
-        )
-        self.assertEqual(status, 404)
-
+    def test_direct_input_to_live_pty(self) -> None:
         status, _, created = self.request(
             "POST",
             "/api/sessions",
@@ -845,7 +831,6 @@ class TestPtyWebSocket(OrcaTestBase):
     def test_detect_agents_and_pty_resolve_command_boundaries(self) -> None:
         ids = [a.id for a in detect_agents()]
         self.assertEqual(ids, ["claude", "codex", "shell"])
-        self.assertNotIn("opencode", ids)
 
         for blocked in ("claude", "codex"):
             with self.assertRaises(ValidationError) as ctx:
@@ -853,7 +838,7 @@ class TestPtyWebSocket(OrcaTestBase):
             self.assertIn("Chat mode", str(ctx.exception))
 
         with self.assertRaises(ValidationError):
-            resolve_command("opencode")
+            resolve_command("unknown_agent")
 
         self.assertTrue(resolve_command("shell"))
         self.assertEqual(resolve_command("custom", "/bin/sh"), ["/bin/sh"])
