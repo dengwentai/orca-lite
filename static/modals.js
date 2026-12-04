@@ -1,5 +1,16 @@
+import { api } from "./api.js";
 import { STATUS_LABEL, renderAgentIcon } from "./icons.js";
 import { escapeHtml } from "./markdown.js";
+import {
+  defaultModeForAgent,
+  dom,
+  findSessionById,
+  getActiveContext,
+  getAllWorktrees,
+  showToast,
+  state,
+} from "./store.js";
+import { formatRelativeTime } from "./ui_utils.js";
 
 const ALL_MODAL_IDS = [
   "add-repo-modal",
@@ -11,7 +22,59 @@ const ALL_MODAL_IDS = [
   "confirm-action-modal",
 ];
 
-export function createModalsController({ state, dom, api, callbacks }) {
+function captureReturnFocus(triggerEl = null) {
+  const sourceEl =
+    triggerEl instanceof HTMLElement
+      ? triggerEl
+      : document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  if (!sourceEl) {
+    return null;
+  }
+  return {
+    el: sourceEl,
+    testId:
+      sourceEl.dataset && typeof sourceEl.dataset.testid === "string"
+        ? sourceEl.dataset.testid
+        : "",
+  };
+}
+
+function restoreReturnFocus(ret) {
+  if (!ret) {
+    return;
+  }
+  let target = ret.el && ret.el.isConnected ? ret.el : null;
+  if (!target && ret.testId) {
+    target = document.querySelector(`[data-testid="${CSS.escape(ret.testId)}"]`);
+  }
+  if (target && typeof target.focus === "function") {
+    target.focus();
+  }
+}
+
+export function trapFocus(event, focusables) {
+  const enabled = focusables.filter((el) => el && !el.disabled);
+  if (enabled.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = enabled[0];
+  const last = enabled[enabled.length - 1];
+  const current = document.activeElement;
+  if (event.shiftKey) {
+    if (current === first || !enabled.includes(current)) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (current === last || !enabled.includes(current)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+export function createModalsController({ callbacks }) {
   let pendingCloseSessionId = null;
   let closingSession = false;
   let closeSessionReturnFocus = null;
@@ -20,19 +83,6 @@ export function createModalsController({ state, dom, api, callbacks }) {
   let importWorktreeId = null;
   const removingRepoIds = new Set();
   const removingWorktreeIds = new Set();
-
-  function restoreReturnFocus(ret) {
-    if (!ret) {
-      return;
-    }
-    let target = ret.el && ret.el.isConnected ? ret.el : null;
-    if (!target && ret.testId) {
-      target = document.querySelector(`[data-testid="${CSS.escape(ret.testId)}"]`);
-    }
-    if (target && typeof target.focus === "function") {
-      target.focus();
-    }
-  }
 
   function openModal(modalId) {
     const el = document.getElementById(modalId);
@@ -77,8 +127,89 @@ export function createModalsController({ state, dom, api, callbacks }) {
     }
   }
 
+  function handleFocusTrap(event) {
+    if (event.key !== "Tab") {
+      return false;
+    }
+    if (!dom.confirmActionModal.classList.contains("hidden")) {
+      trapFocus(event, [
+        dom.confirmActionDismissBtn,
+        dom.confirmActionCancelBtn,
+        dom.confirmActionOkBtn,
+      ]);
+      return true;
+    }
+    if (!dom.closeSessionModal.classList.contains("hidden")) {
+      trapFocus(event, [
+        dom.closeSessionDismissBtn,
+        dom.closeSessionCancelBtn,
+        dom.closeSessionConfirmBtn,
+      ]);
+      return true;
+    }
+    return false;
+  }
+
+  function handleEscape(event) {
+    if (event.key !== "Escape") {
+      return false;
+    }
+    closeAllModals();
+    return true;
+  }
+
+  function openAddRepoModal({ clearInput = false, focus = true } = {}) {
+    if (clearInput) {
+      dom.repoPathInput.value = "";
+    }
+    openModal("add-repo-modal");
+    if (focus) {
+      dom.repoPathInput.focus();
+    }
+  }
+
+  function openNewWorktreeModal(repoId, repoName = "Repository") {
+    dom.wtRepoIdInput.value = repoId;
+    dom.worktreeModalTitle.textContent = "Create worktree";
+    dom.wtRepoNameDisplay.textContent = repoName || "Repository";
+    dom.wtBranchInput.value = "";
+    dom.wtBaseInput.value = "HEAD";
+    dom.wtAgentSelect.value = "";
+    openModal("worktree-modal");
+    dom.wtBranchInput.focus();
+  }
+
+  function openCustomCmdModal() {
+    if (!getActiveContext()) {
+      showToast("Add or select a repository worktree first.", "error");
+      return;
+    }
+    dom.customCmdInput.value = "";
+    dom.customTitleInput.value = "";
+    openModal("custom-cmd-modal");
+    dom.customCmdInput.focus();
+  }
+
+  async function openEnvModal() {
+    let refreshedHealth = null;
+    try {
+      refreshedHealth = await api.getHealth({ refresh: true });
+    } catch (err) {
+      showToast(err.message || "Failed to refresh environment info", "error");
+    }
+    if (refreshedHealth) {
+      state.health = refreshedHealth;
+      if (state.health.settings) {
+        callbacks.applySettings(state.health.settings);
+      }
+      callbacks.renderHealth();
+    }
+    renderEnvModal();
+    openModal("env-modal");
+  }
+
   function reconcilePendingCloseSession() {
-    if (pendingCloseSessionId && !closingSession && !callbacks.findSessionById(pendingCloseSessionId)) {
+    if (pendingCloseSessionId && !closingSession && !findSessionById(pendingCloseSessionId)) {
       closeModal("close-session-modal");
     }
   }
@@ -110,7 +241,7 @@ export function createModalsController({ state, dom, api, callbacks }) {
       }
       dom.importCliList.innerHTML = sessions
         .map((item) => {
-          const rel = callbacks.formatRelativeTime(item.updated_at);
+          const rel = formatRelativeTime(item.updated_at);
           const msgCount = item.message_count ? `${item.message_count} msgs` : "";
           return `
             <div class="import-cli-row" data-testid="native-session-item">
@@ -147,22 +278,13 @@ export function createModalsController({ state, dom, api, callbacks }) {
     if (!sessionId || closingSession) {
       return;
     }
-    const session = callbacks.findSessionById(sessionId);
+    const session = findSessionById(sessionId);
     if (!session) {
       callbacks.refreshFleet().catch(() => {});
       return;
     }
     pendingCloseSessionId = session.id;
-    const focusOrigin = triggerEl || document.activeElement;
-    closeSessionReturnFocus = focusOrigin
-      ? {
-          el: focusOrigin,
-          testId:
-            focusOrigin.dataset && typeof focusOrigin.dataset.testid === "string"
-              ? focusOrigin.dataset.testid
-              : "",
-        }
-      : null;
+    closeSessionReturnFocus = captureReturnFocus(triggerEl);
     const isChat = session.mode === "chat";
     const status = session.status || "idle";
     const isActive = status === "running" || status === "needs_input";
@@ -215,7 +337,7 @@ export function createModalsController({ state, dom, api, callbacks }) {
         await callbacks.refreshFleet().catch(() => {});
         return true;
       }
-      callbacks.showToast(err.message, "error");
+      showToast(err.message, "error");
       return false;
     }
   }
@@ -265,18 +387,7 @@ export function createModalsController({ state, dom, api, callbacks }) {
     if (state.authLocked) {
       return Promise.resolve(false);
     }
-    const sourceEl =
-      triggerEl instanceof HTMLElement
-        ? triggerEl
-        : document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
-    confirmActionReturnFocus = sourceEl
-      ? {
-          el: sourceEl,
-          testId: sourceEl.dataset && sourceEl.dataset.testid ? sourceEl.dataset.testid : "",
-        }
-      : null;
+    confirmActionReturnFocus = captureReturnFocus(triggerEl);
     dom.confirmActionTitle.textContent = title;
     const alertHtml = alert ? `<div class="confirm-session-alert">${escapeHtml(alert)}</div>` : "";
     const detailHtml = detail ? `<p class="confirm-session-note">${escapeHtml(detail)}</p>` : "";
@@ -340,13 +451,13 @@ export function createModalsController({ state, dom, api, callbacks }) {
       }
       await api.removeRepo(repoId);
       await callbacks.refreshFleet({ reloadInspector: true });
-      callbacks.showToast(`Unregistered ${repoName}`, "info");
+      showToast(`Unregistered ${repoName}`, "info");
     } catch (err) {
       if (err && err.status === 404) {
         await callbacks.refreshFleet({ reloadInspector: true }).catch(() => {});
         return;
       }
-      callbacks.showToast(err.message || "Failed to unregister repository", "error");
+      showToast(err.message || "Failed to unregister repository", "error");
     } finally {
       removingRepoIds.delete(repoId);
     }
@@ -356,7 +467,7 @@ export function createModalsController({ state, dom, api, callbacks }) {
     if (!wtId || removingWorktreeIds.has(wtId)) {
       return;
     }
-    const entry = callbacks.getAllWorktrees().find((e) => e.worktree.id === wtId);
+    const entry = getAllWorktrees().find((e) => e.worktree.id === wtId);
     const wt = entry ? entry.worktree : null;
     const branch = (wt && wt.branch) || fallbackBranch || "worktree";
     const wtSessions = (wt && wt.sessions) || [];
@@ -421,13 +532,13 @@ export function createModalsController({ state, dom, api, callbacks }) {
         await api.removeWorktree(wtId, true);
       }
       await callbacks.refreshFleet({ reloadInspector: true });
-      callbacks.showToast(`Removed worktree ${branch}`, "info");
+      showToast(`Removed worktree ${branch}`, "info");
     } catch (err) {
       if (err && err.status === 404) {
         await callbacks.refreshFleet({ reloadInspector: true }).catch(() => {});
         return;
       }
-      callbacks.showToast(err.message || "Failed to remove worktree", "error");
+      showToast(err.message || "Failed to remove worktree", "error");
     } finally {
       removingWorktreeIds.delete(wtId);
     }
@@ -530,9 +641,9 @@ export function createModalsController({ state, dom, api, callbacks }) {
         } else {
           await callbacks.refreshInspectorData();
         }
-        callbacks.showToast(`Registered ${res.repo ? res.repo.name : repoPath}`, "success");
+        showToast(`Registered ${res.repo ? res.repo.name : repoPath}`, "success");
       } catch (err) {
-        callbacks.showToast(err.message, "error");
+        showToast(err.message, "error");
       }
     });
 
@@ -553,13 +664,13 @@ export function createModalsController({ state, dom, api, callbacks }) {
           await callbacks.selectWorktree(res.worktree.id);
           if (selectedAgent) {
             await callbacks.launchAgent(selectedAgent, {
-              mode: callbacks.defaultModeForAgent(selectedAgent),
+              mode: defaultModeForAgent(selectedAgent),
             });
           }
         }
-        callbacks.showToast(`Created worktree ${branch}`, "success");
+        showToast(`Created worktree ${branch}`, "success");
       } catch (err) {
-        callbacks.showToast(err.message, "error");
+        showToast(err.message, "error");
       }
     });
 
@@ -595,11 +706,11 @@ export function createModalsController({ state, dom, api, callbacks }) {
         await callbacks.refreshFleet();
         if (res.session && res.session.id) {
           await callbacks.selectWorktree(wtId, res.session.id);
-          callbacks.showToast(`Imported "${res.session.title || res.session.agent_type}"`, "success");
+          showToast(`Imported "${res.session.title || res.session.agent_type}"`, "success");
         }
       } catch (err) {
         btn.disabled = false;
-        callbacks.showToast(err.message, "error");
+        showToast(err.message, "error");
       }
     });
 
@@ -626,11 +737,17 @@ export function createModalsController({ state, dom, api, callbacks }) {
   return {
     openModal,
     closeAllModals,
+    openAddRepoModal,
+    openNewWorktreeModal,
+    openCustomCmdModal,
+    openEnvModal,
     openImportCliModal,
     requestCloseSession,
     handleRemoveRepoAction,
     handleDeleteWorktreeAction,
     renderEnvModal,
+    handleFocusTrap,
+    handleEscape,
     bindModalEvents,
     reconcilePendingCloseSession,
   };
