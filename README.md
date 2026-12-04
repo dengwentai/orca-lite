@@ -9,14 +9,14 @@
 <h1 align="center">Orca Lite</h1>
 
 <p align="center">
-  <strong>Offline, zero-dependency web IDE for native Claude Code and Codex CLI sessions.</strong>
+  <strong>Offline, zero-dependency web IDE for Claude Code and Codex.</strong>
 </p>
 
 <p align="center">
   English | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-Run native Claude Code and Codex CLI sessions side by side with Git worktrees, unified diffs, code browsing, and companion shell terminals. Built for air-gapped Linux, WSL, and macOS hosts with Python 3.8+ standard library on the backend and build-free ES modules on the frontend. Inspired by [stablyai/orca](https://github.com/stablyai/orca).
+Run structured Claude Code and Codex chat sessions side by side with Git worktrees, unified diffs, code browsing, and companion shell terminals. Built for air-gapped Linux, WSL, and macOS hosts with Python 3.8+ standard library on the backend and build-free ES modules on the frontend. Inspired by [stablyai/orca](https://github.com/stablyai/orca).
 
 | Dark theme | Light theme |
 | :---: | :---: |
@@ -26,7 +26,7 @@ Run native Claude Code and Codex CLI sessions side by side with Git worktrees, u
 
 - **Native agent protocols without prompt wrapping**
   - **Claude Code**: Uses bidirectional stream-json protocol with streaming Markdown, image attachments (paste, drag-and-drop, picker, lightbox), collapsible thinking and turn summaries, expandable tool cards (`Read`, `Edit`, `Bash`), interactive approval and question cards, two-tier permission modes (`Full Access` and `Read Only`), mid-turn steer, confirmed rewind, turn-end fork, and dynamic model and reasoning-effort switching.
-  - **Codex CLI**: Uses `codex app-server` JSON-RPC 2.0 (with fallback to `codex exec --json`) with streaming output, native image attachments, tool and subagent cards, interactive approvals, mid-turn steer, confirmed rewind, turn-end fork, and dynamic model and reasoning-effort switching.
+  - **Codex**: Uses `codex app-server` JSON-RPC 2.0 (with fallback to `codex exec --json`) with streaming output, native image attachments, tool and subagent cards, interactive approvals, mid-turn steer, confirmed rewind, turn-end fork, and dynamic model and reasoning-effort switching.
   - **Companion shell terminals**: Runs `Shell` (`bash`, `zsh`, `fish`) or `+ Custom` commands backed by `tmux` (when installed) or direct PTY alongside Chat and Code Viewer tabs.
 - **Dynamic discovery with zero hardcoded presets**: Queries installed `claude` and `codex` CLIs, local CLI configs, and gateway environment variables for models, reasoning-effort levels, `/` slash commands, and `$` skills. Includes a custom model ID input for internal gateways.
 - **Three-pane worktree IDE**: Manages multiple repositories and Git worktrees, `Single` / `Split 2` / `Grid 4` layouts, scrollable session and file tabs, syntax-highlighted Code Viewer with `@file:L10-L24` chat mentions, inline file editing (with read-only protection for large files), and unified Diff / Stage / Commit inspection.
@@ -104,7 +104,7 @@ Module boundaries, acyclic imports, and runtime constraints are enforced statica
 orca-lite/
 ├── orca_lite.py          # CLI entrypoint
 ├── orca_lite/            # Pure Python 3.8+ stdlib backend (HTTP/WS, SQLite, Git, Files, PTY)
-│   └── chat/             # Native Claude Code and Codex CLI adapters, discovery, transcript import
+│   └── chat/             # Native Claude Code and Codex adapters, discovery, transcript import
 ├── static/               # Build-free offline frontend (ES modules, SVG icon sprite)
 │   ├── css/              # Domain stylesheets
 │   └── vendor/           # Vendored offline xterm.js, KaTeX, Mermaid
