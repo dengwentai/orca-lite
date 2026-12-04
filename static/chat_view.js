@@ -22,13 +22,10 @@ import { groupMessagesIntoTurns, isSteeredUserMessage, summarizeFoldItems } from
 import { CHEVRON_SVG, FORK_ICON_SVG, SPINNER_SVG, renderIcon } from "./icons.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
-  checkWsFailureRecovery,
-  computeWsBackoffMs,
   copyTextToClipboard,
+  createWsReconnectController,
   getDocumentTheme,
 } from "./ui_utils.js";
-
-const MAX_CONSECUTIVE_FAILED_OPENS = 3;
 
 const PERMISSION_OPTIONS = [
   {
@@ -143,12 +140,18 @@ class ChatPane {
     this.armedRewindId = "";
     this.armedRewindTimer = null;
     this.disposed = false;
-    this.reconnectAttempt = 0;
-    this.consecutiveFailedOpens = 0;
-    this.reconnectTimer = null;
     this.ws = null;
     this.pinnedToBottom = true;
     this.permMenuOpen = false;
+    this.reconnect = createWsReconnectController({
+      sessionId: this.sessionId,
+      isAborted: () => this.disposed,
+      onReconnect: () => this.connect(),
+      onSchedule: () => this.setConnectionState("reconnecting"),
+      onUnauthorized: this.callbacks.onAuthExpired,
+      onSessionMissing: this.callbacks.onSessionMissing,
+      onStop: () => this.setConnectionState("closed"),
+    });
 
     this.hostEl = document.createElement("div");
     this.hostEl.className = "chat-pane-root";
@@ -2006,12 +2009,9 @@ class ChatPane {
     if (this.disposed) {
       return;
     }
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.reconnect.clearTimer();
 
-    const isReconnect = this.reconnectAttempt > 0;
+    const isReconnect = this.reconnect.attempt > 0;
     this.setConnectionState(isReconnect ? "reconnecting" : "connecting");
 
     let didOpen = false;
@@ -2024,8 +2024,7 @@ class ChatPane {
         return;
       }
       didOpen = true;
-      this.reconnectAttempt = 0;
-      this.consecutiveFailedOpens = 0;
+      this.reconnect.onOpen();
       this.setConnectionState("connected");
     };
 
@@ -2059,30 +2058,7 @@ class ChatPane {
         return;
       }
 
-      if (!didOpen && event.code === 1006) {
-        this.consecutiveFailedOpens += 1;
-        if (this.consecutiveFailedOpens >= MAX_CONSECUTIVE_FAILED_OPENS) {
-          this.setConnectionState("closed");
-          checkWsFailureRecovery(
-            this.consecutiveFailedOpens,
-            MAX_CONSECUTIVE_FAILED_OPENS,
-            this.callbacks.onAuthExpired,
-            {
-              isAborted: () => this.disposed,
-              sessionId: this.sessionId,
-              onSessionMissing: this.callbacks.onSessionMissing,
-            }
-          );
-          return;
-        }
-      }
-
-      const delay = computeWsBackoffMs(this.reconnectAttempt);
-      this.reconnectAttempt += 1;
-      this.setConnectionState("reconnecting");
-      this.reconnectTimer = window.setTimeout(() => {
-        this.connect();
-      }, delay);
+      this.reconnect.handleClose({ didOpen, code: event.code });
     };
   }
 
@@ -2731,10 +2707,7 @@ class ChatPane {
       document.removeEventListener("keydown", this.boundDocumentKeyDown);
       this.boundDocumentKeyDown = null;
     }
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.reconnect.dispose();
     if (this.ws) {
       try {
         this.ws.close(1000);

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import http.client
@@ -22,11 +23,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 from orca_web import __version__, file_service, git_service
+from orca_web.chat import clear_cli_capability_cache
 from orca_web.models import SessionRecord, ValidationError
 from orca_web.pty_manager import (
     BRACKETED_PASTE_END,
     BRACKETED_PASTE_START,
-    PtyManager,
     _trim_utf8_buffer,
     detect_agents,
     format_pty_input,
@@ -37,14 +38,53 @@ from orca_web.store import Store
 from orca_web.websocket import WebSocketConnection
 
 
+_TEMPLATE_GIT_REPO: Optional[Path] = None
+_STUB_CLI_BIN_DIR: Optional[Path] = None
+
+
+def _get_stub_cli_bin_dir() -> Path:
+    global _STUB_CLI_BIN_DIR
+    if _STUB_CLI_BIN_DIR is None or not _STUB_CLI_BIN_DIR.is_dir():
+        stub_dir = Path(tempfile.mkdtemp(prefix="orca_stub_cli_"))
+        atexit.register(shutil.rmtree, stub_dir, True)
+        claude_stub = stub_dir / "claude"
+        claude_stub.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then echo "2.1.0 (Claude Code)"; exit 0; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(claude_stub, 0o755)
+        codex_stub = stub_dir / "codex"
+        codex_stub.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then echo "codex-cli 0.172.0"; exit 0; fi\n'
+            'if [ "$1" = "app-server" ] && [ "$2" = "--help" ]; then echo "Usage: codex app-server"; exit 0; fi\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        os.chmod(codex_stub, 0o755)
+        _STUB_CLI_BIN_DIR = stub_dir
+    return _STUB_CLI_BIN_DIR
+
+
+def _get_template_git_repo() -> Path:
+    global _TEMPLATE_GIT_REPO
+    if _TEMPLATE_GIT_REPO is None or not (_TEMPLATE_GIT_REPO / ".git").is_dir():
+        tpl = Path(tempfile.mkdtemp(prefix="orca_git_tpl_"))
+        atexit.register(shutil.rmtree, tpl, True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(tpl), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@orca.local"], cwd=str(tpl), check=True)
+        subprocess.run(["git", "config", "user.name", "Orca Tester"], cwd=str(tpl), check=True)
+        (tpl / "app.py").write_text("line1\nline2\nline3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=str(tpl), check=True)
+        subprocess.run(["git", "commit", "-m", "initial commit"], cwd=str(tpl), check=True, capture_output=True)
+        _TEMPLATE_GIT_REPO = tpl
+    return _TEMPLATE_GIT_REPO
+
+
 def _init_git_repo(repo_dir: Path) -> None:
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@orca.local"], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "config", "user.name", "Orca Tester"], cwd=str(repo_dir), check=True)
-    (repo_dir / "app.py").write_text("line1\nline2\nline3\n", encoding="utf-8")
-    subprocess.run(["git", "add", "app.py"], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "commit", "-m", "initial commit"], cwd=str(repo_dir), check=True, capture_output=True)
+    shutil.copytree(_get_template_git_repo(), repo_dir, dirs_exist_ok=True)
 
 
 class RawWSClient:
@@ -163,6 +203,9 @@ class BackendTestBase(unittest.TestCase):
     idle_threshold: float = 0.5
 
     def setUp(self) -> None:
+        self._old_path = os.environ.get("PATH")
+        stub_dir = _get_stub_cli_bin_dir()
+        os.environ["PATH"] = f"{stub_dir}:{self._old_path or ''}"
         self.tmp_dir = Path(tempfile.mkdtemp(prefix="orca_web_test_"))
         self.static_dir = self.tmp_dir / "static"
         self.static_dir.mkdir()
@@ -182,7 +225,11 @@ class BackendTestBase(unittest.TestCase):
         )
         self.server = OrcaHTTPServer(("127.0.0.1", 0), self.app)
         self.host, self.port = self.server.server_address[:2]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
         self.thread.start()
 
     def tearDown(self) -> None:
@@ -190,6 +237,11 @@ class BackendTestBase(unittest.TestCase):
         self.server.server_close()
         self.app.close()
         self.thread.join(timeout=3.0)
+        if self._old_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = self._old_path
+        clear_cli_capability_cache()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def request(
@@ -308,6 +360,76 @@ class TestAuthAndSecurity(BackendTestBase):
         status, _, body = self.request("GET", "/escape.txt", auth=False)
         self.assertEqual(status, 403)
         self.assertNotIn("TOP_SECRET", str(body))
+
+    def test_static_etag_caching_and_version_injection(self) -> None:
+        (self.static_dir / "index.html").write_text(
+            "<html><body>Orca __ORCA_VERSION__</body></html>",
+            encoding="utf-8",
+        )
+        vendor_dir = self.static_dir / "vendor"
+        vendor_dir.mkdir(exist_ok=True)
+        (vendor_dir / "lib.js").write_text("window.ORCA_VENDOR = 1;", encoding="utf-8")
+
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        try:
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn(__version__, body)
+            self.assertNotIn("__ORCA_VERSION__", body)
+            self.assertEqual(resp.getheader("Cache-Control"), "no-cache")
+            etag_idx = resp.getheader("ETag")
+            self.assertIsNotNone(etag_idx)
+            assert etag_idx is not None
+            self.assertTrue(etag_idx.startswith('"') and etag_idx.endswith('"'))
+
+            conn.request("GET", "/", headers={"If-None-Match": etag_idx})
+            resp304 = conn.getresponse()
+            self.assertEqual(resp304.read(), b"")
+            self.assertEqual(resp304.status, 304)
+            self.assertEqual(resp304.getheader("ETag"), etag_idx)
+            self.assertEqual(resp304.getheader("Cache-Control"), "no-cache")
+
+            conn.request("GET", "/", headers={"If-None-Match": f'"other", W/{etag_idx}'})
+            resp_weak = conn.getresponse()
+            self.assertEqual(resp_weak.read(), b"")
+            self.assertEqual(resp_weak.status, 304)
+
+            conn.request("GET", "/", headers={"If-None-Match": "*"})
+            resp_star = conn.getresponse()
+            self.assertEqual(resp_star.read(), b"")
+            self.assertEqual(resp_star.status, 304)
+
+            conn.request("GET", "/app.js")
+            resp_js = conn.getresponse()
+            self.assertEqual(resp_js.status, 200)
+            self.assertEqual(resp_js.read(), b"console.log('ok');")
+            self.assertEqual(resp_js.getheader("Cache-Control"), "no-cache")
+            self.assertIsNotNone(resp_js.getheader("ETag"))
+
+            conn.request("GET", "/vendor/lib.js")
+            resp_v = conn.getresponse()
+            self.assertEqual(resp_v.status, 200)
+            self.assertEqual(resp_v.read(), b"window.ORCA_VENDOR = 1;")
+            self.assertEqual(resp_v.getheader("Cache-Control"), "public, max-age=604800")
+            etag_vendor = resp_v.getheader("ETag")
+            self.assertIsNotNone(etag_vendor)
+            assert etag_vendor is not None
+
+            conn.request("GET", "/vendor/lib.js", headers={"If-None-Match": etag_vendor})
+            resp_v304 = conn.getresponse()
+            self.assertEqual(resp_v304.read(), b"")
+            self.assertEqual(resp_v304.status, 304)
+            self.assertEqual(resp_v304.getheader("ETag"), etag_vendor)
+            self.assertEqual(resp_v304.getheader("Cache-Control"), "public, max-age=604800")
+
+            conn.request("GET", "/vendor/lib.js", headers={"If-None-Match": '"stale"'})
+            resp_v200 = conn.getresponse()
+            self.assertEqual(resp_v200.status, 200)
+            self.assertEqual(resp_v200.read(), b"window.ORCA_VENDOR = 1;")
+        finally:
+            conn.close()
 
 
 class TestNoAuthMode(BackendTestBase):
@@ -735,7 +857,7 @@ class TestPtyWebSocket(BackendTestBase):
                 ws_shell.close()
 
             statuses: List[str] = []
-            deadline = time.monotonic() + 1.8
+            deadline = time.monotonic() + 0.85
             while time.monotonic() < deadline:
                 remaining = max(0.05, min(0.25, deadline - time.monotonic()))
                 try:
@@ -815,6 +937,7 @@ class TestPtyWebSocket(BackendTestBase):
             )
             out = self._collect_output_until(ws, "PTY_DONE", timeout=5.0)
             self.assertIn("URL=[] SID=[] TOK=[] PTY_DONE", out)
+            ws.send_json({"type": "input", "data": "exit\n"})
         finally:
             ws.close()
             self.request("DELETE", f"/api/sessions/{sid}")
@@ -1091,7 +1214,8 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
     def test_ws_idle_survives_io_timeout_and_close_does_not_deadlock(self) -> None:
         s1, s2 = socket.socketpair()
         try:
-            ws = WebSocketConnection(s1, s1.makefile("rb"), io_timeout=0.1)
+            with s1.makefile("rb") as rfile:
+                ws = WebSocketConnection(s1, rfile, io_timeout=0.1)
             received: List[Optional[str]] = []
 
             def reader() -> None:
@@ -1199,7 +1323,7 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
             body={
                 "worktree_id": wt_id,
                 "agent_type": "custom",
-                "command": "/bin/sh",
+                "command": "/usr/bin/python3 -u -c 'import sys\nfor line in sys.stdin:\n    print(line, end=\"\", flush=True)'",
                 "title": "Protected Agent",
             },
         )
@@ -1431,12 +1555,15 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
             ws.send_json({"type": "input", "data": "stty size\r"})
             out_unchanged = self._collect_until(ws, "26 84", timeout=4.0)
             self.assertIn("26 84", out_unchanged)
+            if "$" not in out_unchanged.split("26 84", 1)[1]:
+                self._collect_until(ws, "$", timeout=2.0)
 
             ws.send_json({"type": "resize", "cols": 100, "rows": 33})
             time.sleep(0.1)
             ws.send_json({"type": "input", "data": "stty size\r"})
             out_changed = self._collect_until(ws, "33 100", timeout=4.0)
             self.assertIn("33 100", out_changed)
+            ws.send_json({"type": "input", "data": "exit\r"})
         finally:
             ws.close()
             self.request("DELETE", f"/api/sessions/{sid}")
@@ -1588,7 +1715,7 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
                 quiet=True,
             )
             srv_disabled = OrcaHTTPServer(("127.0.0.1", 0), app_disabled)
-            t_dis = threading.Thread(target=srv_disabled.serve_forever, daemon=True)
+            t_dis = threading.Thread(target=srv_disabled.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t_dis.start()
             try:
                 dh, dp = srv_disabled.server_address[:2]
@@ -1614,7 +1741,7 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
             )
             srv_enabled = OrcaHTTPServer(("127.0.0.1", 0), app_enabled)
             eh, ep = srv_enabled.server_address[:2]
-            t_en = threading.Thread(target=srv_enabled.serve_forever, daemon=True)
+            t_en = threading.Thread(target=srv_enabled.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t_en.start()
 
             conn = http.client.HTTPConnection(eh, ep, timeout=5)
@@ -1662,7 +1789,7 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
             )
             srv_restarted = OrcaHTTPServer(("127.0.0.1", 0), app_restarted)
             rh, rp = srv_restarted.server_address[:2]
-            t_res = threading.Thread(target=srv_restarted.serve_forever, daemon=True)
+            t_res = threading.Thread(target=srv_restarted.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t_res.start()
 
             ws = RawWSClient(rh, rp, f"/ws/sessions/{sid}?token=tok")
@@ -1689,7 +1816,7 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
             )
             srv_orphan = OrcaHTTPServer(("127.0.0.1", 0), app_orphan)
             oh, op = srv_orphan.server_address[:2]
-            t_orp = threading.Thread(target=srv_orphan.serve_forever, daemon=True)
+            t_orp = threading.Thread(target=srv_orphan.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t_orp.start()
             try:
                 self.assertIsNone(app_orphan.pty_manager.get(sid))
@@ -1774,7 +1901,7 @@ class TestWebSocketPtyStoreAndGitFixes(BackendTestBase):
         )
         srv = OrcaHTTPServer(("127.0.0.1", 0), app)
         host, port = srv.server_address[:2]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         try:
             sock = socket.create_connection((host, port), timeout=5)

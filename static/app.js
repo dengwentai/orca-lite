@@ -9,10 +9,9 @@ import { createModalsController } from "./modals.js";
 import { createNotificationsController } from "./notifications.js";
 import { TerminalManager } from "./terminal.js";
 import {
-  checkWsFailureRecovery,
   compactModelLabel,
-  computeWsBackoffMs,
   copyTextToClipboard,
+  createWsReconnectController,
   getDocumentTheme,
 } from "./ui_utils.js";
 
@@ -30,8 +29,6 @@ const LAYOUT_CAPACITY = {
   grid4: 4,
 };
 
-const MAX_EVENTS_FAILED_OPENS = 3;
-
 const PENCIL_SVG = renderIcon("icon-pencil", { size: 11 });
 const ARCHIVE_SVG = renderIcon("icon-archive", { size: 11 });
 const UNARCHIVE_SVG = renderIcon("icon-unarchive", { size: 11 });
@@ -45,7 +42,7 @@ const state = {
   searchQuery: "",
   authLocked: false,
   health: {
-    version: "0.4.4",
+    version: "",
     tmux_available: false,
     detected_agents: [],
     cli_capabilities: {},
@@ -80,14 +77,13 @@ const state = {
     lastChangesRenderKey: null,
   },
   fileExplorer: createFileExplorerState(),
+  fileExplorerSeq: 0,
+  fileExplorerReqSeq: new Map(),
   fileSearchTimer: null,
   fileSearchSeq: 0,
   quickSendOpen: false,
   quickSendPending: false,
   eventsWs: null,
-  eventsReconnectTimer: null,
-  eventsAttempt: 0,
-  eventsFailedOpens: 0,
   eventsHasOpenedOnce: false,
   fleetRefreshTimer: null,
   fleetRefreshSeq: 0,
@@ -841,8 +837,7 @@ function lockAuth(errorMessage = "") {
 
 function unlockAuth() {
   state.authLocked = false;
-  state.eventsAttempt = 0;
-  state.eventsFailedOpens = 0;
+  eventsReconnect.reset();
   state.eventsHasOpenedOnce = false;
   dom.authOverlay.classList.add("hidden");
   dom.authError.classList.add("hidden");
@@ -850,7 +845,9 @@ function unlockAuth() {
 }
 
 function renderHealth() {
-  dom.appVersion.textContent = `v${state.health.version || "0.4.4"}`;
+  if (state.health.version) {
+    dom.appVersion.textContent = `v${state.health.version}`;
+  }
 
   const agents = state.health.detected_agents || [];
   const availabilityById = new Map(agents.map((a) => [a.id, a]));
@@ -1471,7 +1468,9 @@ function updatePaneMetadataInPlace(visibleItems) {
     const session = item.session;
     const titleEl = paneEl.querySelector("[data-pane-title]");
     if (titleEl) {
-      titleEl.textContent = session.title || session.agent_type;
+      const nextTitle = session.title || session.agent_type;
+      titleEl.textContent = nextTitle;
+      titleEl.title = nextTitle;
     }
     const modelEl = paneEl.querySelector("[data-pane-model]");
     if (modelEl) {
@@ -1482,10 +1481,11 @@ function updatePaneMetadataInPlace(visibleItems) {
     const dot = paneEl.querySelector("[data-pane-dot]");
     const label = paneEl.querySelector("[data-pane-status]");
     const status = getDisplaySessionStatus(session);
+    const statusKey = status || "idle";
     const statusText = getPaneStatusLabel(session, status);
-    if (dot) {
+    if (dot && dot.dataset.statusKey !== statusKey) {
       const holder = document.createElement("span");
-      holder.innerHTML = renderStatusGlyph(status, { withDataAttr: true });
+      holder.innerHTML = renderStatusGlyph(statusKey, { withDataAttr: true });
       if (holder.firstElementChild) {
         dot.replaceWith(holder.firstElementChild);
       }
@@ -1995,6 +1995,9 @@ function applySessionStatus(sessionId, status, exitCode) {
     return;
   }
   handleChatCompletionTransition(matched, prevStatus, status);
+  if (matched.mode === "chat") {
+    chatManager.updateSession(matched);
+  }
   renderNeedsYou();
   renderSidebarRepos();
   renderSessionTabs();
@@ -2150,43 +2153,54 @@ function scheduleFleetRefresh() {
   }, 150);
 }
 
-async function loadFileExplorerDir(relDir = "", { force = false } = {}) {
+async function loadFileExplorerDir(relDir = "", { force = false, worktreeId = null } = {}) {
   const ctx = getActiveContext();
   if (!ctx) {
     return;
   }
-  const wtId = ctx.worktree.id;
+  const wtId = worktreeId || ctx.worktree.id;
+  if (state.activeWorktreeId !== wtId) {
+    return;
+  }
   if (state.fileExplorer.worktreeId !== wtId) {
     state.fileExplorer = createFileExplorerState();
     state.fileExplorer.worktreeId = wtId;
   }
-  if (!force && state.fileExplorer.dirEntries.has(relDir)) {
+  const explorer = state.fileExplorer;
+  if (!force && explorer.dirEntries.has(relDir)) {
     return;
   }
+  const reqKey = `${wtId}\0${relDir}`;
+  const reqSeq = ++state.fileExplorerSeq;
+  state.fileExplorerReqSeq.set(reqKey, reqSeq);
   if (relDir === "") {
-    state.fileExplorer.rootLoading = true;
+    explorer.rootLoading = true;
   } else {
-    state.fileExplorer.loadingDirs.add(relDir);
+    explorer.loadingDirs.add(relDir);
   }
   if (state.inspector.tab === "files") {
     renderInspector();
   }
+  const isCurrent = () =>
+    state.activeWorktreeId === wtId &&
+    state.fileExplorer === explorer &&
+    state.fileExplorerReqSeq.get(reqKey) === reqSeq;
   try {
     const res = await api.listWorktreeFiles(wtId, { dir: relDir });
-    if (state.activeWorktreeId !== wtId || state.fileExplorer.worktreeId !== wtId) {
+    if (!isCurrent()) {
       return;
     }
-    state.fileExplorer.dirEntries.set(relDir, res.entries || []);
+    explorer.dirEntries.set(relDir, res.entries || []);
   } catch (err) {
-    if (state.activeWorktreeId === wtId) {
+    if (isCurrent()) {
       showToast(err.message, "error");
     }
   } finally {
-    if (state.activeWorktreeId === wtId && state.fileExplorer.worktreeId === wtId) {
+    if (isCurrent()) {
       if (relDir === "") {
-        state.fileExplorer.rootLoading = false;
+        explorer.rootLoading = false;
       } else {
-        state.fileExplorer.loadingDirs.delete(relDir);
+        explorer.loadingDirs.delete(relDir);
       }
       if (state.inspector.tab === "files") {
         renderInspector();
@@ -2341,7 +2355,10 @@ async function openDispatchedSession(sessionId) {
   if (!entry) {
     try {
       await refreshFleet();
-    } catch {}
+    } catch (err) {
+      showToast(err.message || "Failed to refresh sessions", "error");
+      return;
+    }
     entry = findSessionEntryById(sessionId);
   }
   if (!entry) {
@@ -2441,14 +2458,17 @@ async function toggleArchiveSession(sessionId) {
   }
 }
 
+const eventsReconnect = createWsReconnectController({
+  isAborted: () => state.authLocked,
+  onReconnect: () => connectEventsSocket(),
+  onUnauthorized: () => lockAuth("Session expired. Enter your token to unlock."),
+});
+
 function connectEventsSocket() {
   if (state.authLocked) {
     return;
   }
-  if (state.eventsReconnectTimer) {
-    window.clearTimeout(state.eventsReconnectTimer);
-    state.eventsReconnectTimer = null;
-  }
+  eventsReconnect.clearTimer();
   if (state.eventsWs && state.eventsWs.readyState <= WebSocket.OPEN) {
     return;
   }
@@ -2465,8 +2485,7 @@ function connectEventsSocket() {
     const wasReconnect = state.eventsHasOpenedOnce;
     didOpen = true;
     state.eventsHasOpenedOnce = true;
-    state.eventsAttempt = 0;
-    state.eventsFailedOpens = 0;
+    eventsReconnect.onOpen();
     if (wasReconnect) {
       scheduleFleetRefresh();
     }
@@ -2502,33 +2521,12 @@ function connectEventsSocket() {
     if (state.authLocked || event.code === 4001 || event.code === 1008) {
       return;
     }
-    if (!didOpen && event.code === 1006) {
-      state.eventsFailedOpens += 1;
-      if (state.eventsFailedOpens >= MAX_EVENTS_FAILED_OPENS) {
-        checkWsFailureRecovery(
-          state.eventsFailedOpens,
-          MAX_EVENTS_FAILED_OPENS,
-          () => lockAuth("Session expired. Enter your token to unlock."),
-          { isAborted: () => state.authLocked }
-        );
-        return;
-      }
-    }
-    const delay = computeWsBackoffMs(state.eventsAttempt, { baseMs: 800 });
-    state.eventsAttempt += 1;
-    state.eventsReconnectTimer = window.setTimeout(() => {
-      connectEventsSocket();
-    }, delay);
+    eventsReconnect.handleClose({ didOpen, code: event.code });
   };
 }
 
 function disconnectEventsSocket() {
-  state.eventsAttempt = 0;
-  state.eventsFailedOpens = 0;
-  if (state.eventsReconnectTimer) {
-    window.clearTimeout(state.eventsReconnectTimer);
-    state.eventsReconnectTimer = null;
-  }
+  eventsReconnect.reset();
   if (state.eventsWs) {
     try {
       state.eventsWs.close(1000);
@@ -2545,6 +2543,7 @@ async function bootstrapApp() {
       applySettings(health.settings);
     }
     state.repos = reposRes.repos || [];
+    state.fleetLoaded = true;
     reconcileSelection();
     syncUnreadWithFleet(null);
     renderAll();
@@ -2647,13 +2646,19 @@ function bindSidebarEvents() {
   });
 
   dom.envModalBtn.addEventListener("click", async () => {
+    let refreshedHealth = null;
     try {
-      state.health = await api.getHealth({ refresh: true });
-      if (state.health && state.health.settings) {
+      refreshedHealth = await api.getHealth({ refresh: true });
+    } catch (err) {
+      showToast(err.message || "Failed to refresh environment info", "error");
+    }
+    if (refreshedHealth) {
+      state.health = refreshedHealth;
+      if (state.health.settings) {
         applySettings(state.health.settings);
       }
       renderHealth();
-    } catch {}
+    }
     renderEnvModal();
     openModal("env-modal");
   });
@@ -3117,15 +3122,26 @@ function bindWorkspaceEvents() {
       if (!ctx) {
         return;
       }
+      const targetWorktreeId = ctx.worktree.id;
       const prevExpanded = new Set(state.fileExplorer.expandedDirs);
       const prevQuery = state.fileExplorer.searchQuery;
-      state.fileExplorer = createFileExplorerState();
-      state.fileExplorer.worktreeId = ctx.worktree.id;
-      state.fileExplorer.expandedDirs = prevExpanded;
-      state.fileExplorer.searchQuery = prevQuery;
-      await loadFileExplorerDir("", { force: true });
+      const nextExplorer = createFileExplorerState();
+      nextExplorer.worktreeId = targetWorktreeId;
+      nextExplorer.expandedDirs = prevExpanded;
+      nextExplorer.searchQuery = prevQuery;
+      state.fileExplorer = nextExplorer;
+      await loadFileExplorerDir("", { force: true, worktreeId: targetWorktreeId });
+      if (state.activeWorktreeId !== targetWorktreeId || state.fileExplorer !== nextExplorer) {
+        return;
+      }
       for (const dirPath of prevExpanded) {
-        await loadFileExplorerDir(dirPath, { force: true });
+        if (state.activeWorktreeId !== targetWorktreeId || state.fileExplorer !== nextExplorer) {
+          return;
+        }
+        await loadFileExplorerDir(dirPath, { force: true, worktreeId: targetWorktreeId });
+      }
+      if (state.activeWorktreeId !== targetWorktreeId || state.fileExplorer !== nextExplorer) {
+        return;
       }
       if (prevQuery.trim()) {
         handleFileExplorerSearch(prevQuery);
@@ -3217,8 +3233,13 @@ function bindWorkspaceEvents() {
     },
   });
 
+  let committing = false;
+  const commitSubmitBtn = dom.commitBar.querySelector('button[type="submit"]');
   dom.commitBar.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (committing) {
+      return;
+    }
     const ctx = getActiveContext();
     const message = dom.commitMessageInput.value.trim();
     if (!ctx) {
@@ -3229,14 +3250,26 @@ function bindWorkspaceEvents() {
       showToast("Enter a commit message.", "error");
       return;
     }
+    const targetWorktreeId = ctx.worktree.id;
+    committing = true;
+    if (commitSubmitBtn) {
+      commitSubmitBtn.disabled = true;
+    }
     try {
-      const res = await api.commitChanges(ctx.worktree.id, message);
-      dom.commitMessageInput.value = "";
-      await refreshInspectorData();
+      const res = await api.commitChanges(targetWorktreeId, message);
+      if (state.activeWorktreeId === targetWorktreeId) {
+        dom.commitMessageInput.value = "";
+        await refreshInspectorData();
+      }
       const shortHash = res.commit_hash ? ` (${res.commit_hash.slice(0, 7)})` : "";
       showToast(`Committed changes${shortHash}`, "success");
     } catch (err) {
       showToast(err.message, "error");
+    } finally {
+      committing = false;
+      if (commitSubmitBtn) {
+        commitSubmitBtn.disabled = false;
+      }
     }
   });
 }

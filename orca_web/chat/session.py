@@ -15,6 +15,7 @@ from ..models import (
     ChatMessage,
     ConflictError,
     NotFoundError,
+    OrcaError,
     PendingApproval,
     PermissionMode,
     SessionMode,
@@ -772,7 +773,7 @@ class ChatSession:
             if adapter is not None:
                 try:
                     adapter.resolve_approval(req_id, "deny", message="Interrupted by user")
-                except Exception:
+                except (OrcaError, OSError):
                     pass
             self._broadcast({"type": "approval_resolved", "request_id": req_id, "decision": "deny"})
         if adapter is not None:

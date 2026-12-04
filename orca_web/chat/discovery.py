@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import threading
 import time
@@ -69,6 +70,13 @@ def _run_probe(argv: List[str], timeout: float = 2.0) -> Tuple[int, str]:
     output = (proc.stdout or proc.stderr or "").strip()
     first_line = output.splitlines()[0].strip() if output else ""
     return proc.returncode, first_line
+
+
+def clear_cli_capability_cache() -> None:
+    global _CAPABILITY_CACHE_PATH, _CAPABILITY_CACHE_VAL
+    with _CAPABILITY_CACHE_LOCK:
+        _CAPABILITY_CACHE_PATH = None
+        _CAPABILITY_CACHE_VAL = None
 
 
 def probe_cli_capabilities(force_refresh: bool = False) -> Dict[str, Any]:
@@ -540,7 +548,7 @@ def discover_available_models(
                     _merge_model_id(claude_models, claude_seen, rec.model)
                 elif rec.agent_type == AgentType.CODEX.value:
                     _merge_model_id(codex_models, codex_seen, rec.model)
-        except Exception:
+        except sqlite3.Error:
             pass
 
     return {AgentType.CLAUDE.value: claude_models, AgentType.CODEX.value: codex_models}

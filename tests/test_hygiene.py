@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from typing import Any, List
+from unittest import mock
+
+
+def _load_check_module() -> Any:
+    check_path = Path(__file__).resolve().parent.parent / "scripts" / "check.py"
+    spec = importlib.util.spec_from_file_location("orca_hygiene_check", str(check_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestEngineeringHygieneGate(unittest.TestCase):
+    def test_repo_passes_all_hygiene_checks(self) -> None:
+        checker = _load_check_module()
+        repo_root = Path(__file__).resolve().parent.parent
+        errors = checker.run_checks(repo_root)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_scanners_detect_violations_and_avoid_false_positives(self) -> None:
+        checker = _load_check_module()
+        tmp = Path(tempfile.mkdtemp(prefix="orca_hygiene_test_"))
+        try:
+            (tmp / "orca_web").mkdir()
+            (tmp / "static" / "vendor").mkdir(parents=True)
+
+            (tmp / "orca_web" / "bad_py.py").write_text(
+                "import requests\n# bad comment\nmatch 1:\n    case 1:\n        pass\n",
+                encoding="utf-8",
+            )
+            (tmp / "orca_web" / "bad_import.py").write_text(
+                'import requests\n# stray comment\nx = """a\\""""  # hidden quote "\n',
+                encoding="utf-8",
+            )
+            (tmp / "static" / "index.html").write_text(
+                '<!doctype html><html><body><div id="real-el"></div></body></html>\n',
+                encoding="utf-8",
+            )
+            (tmp / "static" / "styles.css").write_text(
+                ":root { --ok: #fff; }\n"
+                "/* css comment */\n"
+                ".a { color: var(--ok); width: var(--dyn); border: 1px solid var(--danger); backdrop-filter: blur(4px); }\n",
+                encoding="utf-8",
+            )
+            (tmp / "static" / "app.js").write_text(
+                'const urlPrefix = "https://";\n'
+                'const strComment = "// not a comment";\n'
+                'const regex = /https?:\\/\\/foo/g;\n'
+                'const tpl = `/* inside template */ ${1 / 2 / 3}`;\n'
+                'const fakeDialog = "alert(1)";\n'
+                'obj.confirm("method call ok");\n'
+                'confirmAction("ident ok");\n'
+                'const objMethod = { confirm(x) { return x; } };\n'
+                'class Box { alert(x) { return x; } }\n'
+                'function prompt(x) { return x; }\n'
+                'if (cond) /[//]/.test("a") && /[/*]/.test("b");\n'
+                'el.style.setProperty("--dyn", "10px");\n'
+                'document.getElementById("real-el");\n'
+                'document.getElementById("ghost-el");\n'
+                'const badUrl = "https://cdn.example.com/lib.js";\n'
+                '// real js comment\n'
+                'alert("bad");\n'
+                'window.confirm("bad2");\n'
+                'if (confirm("bad3")) { doIt(); }\n',
+                encoding="utf-8",
+            )
+            (tmp / "static" / "icons.svg").write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n',
+                encoding="utf-8",
+            )
+            (tmp / "static" / "vendor" / "lib.js").write_text(
+                '/* vendor comment https://example.com */\nalert("vendor");\n',
+                encoding="utf-8",
+            )
+
+            errors = checker.run_checks(tmp)
+            joined = "\n".join(errors)
+
+            self.assertIn("[py38-syntax] orca_web/bad_py.py", joined)
+            self.assertIn("[stdlib-only] orca_web/bad_import.py:1", joined)
+            self.assertIn("[no-comments] orca_web/bad_import.py:2", joined)
+            self.assertIn("[no-comments] orca_web/bad_import.py:3", joined)
+            self.assertIn("[no-comments] static/styles.css:2", joined)
+            self.assertIn("[no-comments] static/app.js:16", joined)
+            self.assertIn("[no-backdrop-filter] static/styles.css:3", joined)
+            self.assertIn("[offline-only] static/app.js:15", joined)
+            self.assertIn("[no-native-dialog] static/app.js:17", joined)
+            self.assertIn("[no-native-dialog] static/app.js:18", joined)
+            self.assertIn("[no-native-dialog] static/app.js:19", joined)
+            self.assertIn("[css-var] static/styles.css:3: undefined CSS variable '--danger'", joined)
+            self.assertIn("[dom-id] static/app.js:14: element id 'ghost-el'", joined)
+
+            self.assertNotIn("vendor", joined)
+            self.assertNotIn("--dyn", joined)
+            self.assertNotIn("--ok", joined)
+            self.assertNotIn("real-el", joined)
+            self.assertNotIn("icons.svg", joined)
+            for ok_line in range(1, 12):
+                self.assertNotIn(f"static/app.js:{ok_line}:", joined)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_check_js_syntax_uses_es_module_mode(self) -> None:
+        checker = _load_check_module()
+        tmp = Path(tempfile.mkdtemp(prefix="orca_hygiene_node_"))
+        try:
+            (tmp / "static").mkdir()
+            (tmp / "static" / "mod.js").write_text("export const x = 1;\n", encoding="utf-8")
+            calls: List[Any] = []
+
+            def fake_run(cmd: Any, **kwargs: Any) -> Any:
+                calls.append((cmd, kwargs.get("input")))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(checker.shutil, "which", return_value="/usr/local/bin/node"):
+                with mock.patch.object(checker.subprocess, "run", side_effect=fake_run):
+                    errors = checker.check_js_syntax(tmp)
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                calls,
+                [(["/usr/local/bin/node", "--input-type=module", "--check"], "export const x = 1;\n")],
+            )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

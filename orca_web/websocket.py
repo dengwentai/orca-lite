@@ -103,18 +103,44 @@ class WebSocketConnection:
         except OSError:
             pass
         self._send_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._closed = False
+        self._active_io = 0
+        self._close_pending = False
+        self._sock_closed = False
+
+    def _enter_io(self) -> bool:
+        with self._state_lock:
+            if self._closed or self._sock_closed:
+                return False
+            self._active_io += 1
+            return True
+
+    def _leave_io(self) -> None:
+        should_close = False
+        with self._state_lock:
+            self._active_io -= 1
+            if self._active_io == 0 and self._close_pending and not self._sock_closed:
+                self._sock_closed = True
+                should_close = True
+        if should_close:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
 
     def _read_exact(self, length: int) -> bytes:
         if length == 0:
             return b""
         while len(self._recv_buf) < length:
-            if self._closed:
+            if not self._enter_io():
                 raise EOFError("WebSocket connection closed")
             try:
                 chunk = self._sock.recv(max(4096, length - len(self._recv_buf)))
             except socket.timeout:
                 continue
+            finally:
+                self._leave_io()
             if not chunk:
                 raise EOFError("WebSocket connection closed")
             self._recv_buf.extend(chunk)
@@ -151,7 +177,8 @@ class WebSocketConnection:
             try:
                 fin, opcode, payload = self._read_frame()
             except (EOFError, OSError, WebSocketError):
-                self._closed = True
+                with self._state_lock:
+                    self._closed = True
                 return None
 
             if opcode == OP_CLOSE:
@@ -190,8 +217,6 @@ class WebSocketConnection:
 
     def _send_frame(self, opcode: int, payload: bytes) -> bool:
         with self._send_lock:
-            if self._closed:
-                return False
             first = 0x80 | (opcode & 0x0F)
             length = len(payload)
             if length < 126:
@@ -200,12 +225,17 @@ class WebSocketConnection:
                 header = struct.pack("!BBH", first, 126, length)
             else:
                 header = struct.pack("!BBQ", first, 127, length)
+            if not self._enter_io():
+                return False
             try:
                 self._sock.sendall(header + payload)
                 return True
             except OSError:
-                self._closed = True
+                with self._state_lock:
+                    self._closed = True
                 return False
+            finally:
+                self._leave_io()
 
     def send_text(self, text: str) -> bool:
         return self._send_frame(OP_TEXT, text.encode("utf-8"))
@@ -214,30 +244,54 @@ class WebSocketConnection:
         return self.send_text(json.dumps(obj, separators=(",", ":")))
 
     def close(self, code: int = 1000) -> None:
-        was_closed = self._closed
-        self._closed = True
+        with self._state_lock:
+            was_closed = self._closed
+            self._closed = True
         if not was_closed:
             acquired = self._send_lock.acquire(timeout=_CLOSE_LOCK_TIMEOUT)
             try:
                 if acquired:
-                    payload = struct.pack("!H", code)
-                    header = struct.pack("!BB", 0x80 | OP_CLOSE, len(payload))
-                    try:
-                        self._sock.settimeout(_CLOSE_LOCK_TIMEOUT)
-                        self._sock.sendall(header + payload)
-                    except OSError:
-                        pass
+                    entered = False
+                    with self._state_lock:
+                        if not self._sock_closed:
+                            self._active_io += 1
+                            entered = True
+                    if entered:
+                        payload = struct.pack("!H", code)
+                        header = struct.pack("!BB", 0x80 | OP_CLOSE, len(payload))
+                        try:
+                            self._sock.settimeout(_CLOSE_LOCK_TIMEOUT)
+                            self._sock.sendall(header + payload)
+                        except OSError:
+                            pass
+                        finally:
+                            self._leave_io()
             finally:
                 if acquired:
                     self._send_lock.release()
-        try:
-            self._sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            self._sock.close()
-        except OSError:
-            pass
+        shutdown_entered = False
+        with self._state_lock:
+            if not self._sock_closed:
+                self._active_io += 1
+                shutdown_entered = True
+        if shutdown_entered:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            finally:
+                self._leave_io()
+        should_close = False
+        with self._state_lock:
+            self._close_pending = True
+            if self._active_io == 0 and not self._sock_closed:
+                self._sock_closed = True
+                should_close = True
+        if should_close:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
 
 
 class EventHub:
