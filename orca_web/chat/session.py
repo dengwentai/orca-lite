@@ -2,56 +2,104 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import copy
+from dataclasses import replace
 import json
 import os
 import threading
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from ..models import (
-    CHAT_AGENT_TYPES,
-    MAX_ATTACHMENTS_PER_MESSAGE,
-    ORCA_CTL_ENV_KEYS,
-    AgentType,
-    Attachment,
-    ChatMessage,
-    ConflictError,
-    NotFoundError,
-    OrcaError,
-    PendingApproval,
-    PermissionMode,
-    SessionMode,
-    SessionRecord,
-    SessionStatus,
-    ValidationError,
-    Worktree,
-    new_id,
-    normalize_permission_mode,
-    redact_env_overrides,
-    resolve_binary,
-    utc_now_iso,
-    validate_env_overrides,
-    validate_reasoning_effort,
+    CHAT_AGENT_TYPES, ORCA_CTL_ENV_KEYS, AgentType, Attachment, ChatMessage, ConflictError,
+    NotFoundError, OrcaError, PendingApproval, PermissionMode, SessionMode, SessionRecord,
+    SessionStatus, ValidationError, Worktree, new_id, normalize_permission_mode,
+    redact_env_overrides, resolve_binary, utc_now_iso, validate_attachment_ids,
+    validate_env_overrides, validate_reasoning_effort,
 )
 from ..store import Store
 from ..websocket import WebSocketConnection, broadcast_json, close_all_sockets
 from .claude_adapter import ClaudeStreamAdapter
-from .codex_adapter import CodexAppServerAdapter, CodexExecAdapter, fork_codex_thread
+from .codex_adapter import CodexAppServerAdapter
+from .codex_exec import CodexExecAdapter, fork_codex_thread
 from .common import (
-    ControlEnvProvider,
-    _AppServerUnavailableError,
-    _BaseChatAdapter,
-    SessionUpdatedCallback,
-    StatusCallback,
-    derive_session_title,
-    rewrite_ctl_command,
+    ControlEnvProvider, SessionUpdatedCallback, StatusCallback,
+    derive_session_title, rewrite_ctl_command,
 )
-from .discovery import load_native_transcript
+from .process import _AppServerUnavailableError, _BaseChatAdapter
+from .transcripts import load_native_transcript
+
+if TYPE_CHECKING:
+    from ..attachments import AttachmentStore
 
 _CODEX_MID_REWIND_ERROR = (
     "Cannot rewind Codex mid-conversation without a valid turn anchor "
     "(or rewind to the first message to restart)"
 )
 _MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+
+def _format_session_summary(
+    record: SessionRecord, status: SessionStatus, exit_code: Optional[int], pending_count: int
+) -> Dict[str, Any]:
+    data = record.to_dict()
+    data["status"] = status.value
+    data["exit_code"] = exit_code
+    data["pid"] = None
+    data["pending_approval_count"] = pending_count
+    return data
+
+
+def _find_last_assistant_uuid(messages: List[ChatMessage], min_seq: Optional[int] = None) -> Optional[str]:
+    for msg in reversed(messages):
+        if min_seq is not None and msg.seq < min_seq:
+            break
+        if msg.role == "assistant":
+            raw_uuid = msg.metadata.get("provider_uuid")
+            if isinstance(raw_uuid, str) and raw_uuid.strip():
+                return raw_uuid.strip()
+    return None
+
+
+def _is_steered_message(msg: ChatMessage) -> bool:
+    return bool((msg.metadata or {}).get("steered"))
+
+
+def _build_user_msg_meta(
+    extra_metadata: Optional[Dict[str, Any]], attachments: List[Attachment], *, steered: bool = False
+) -> Dict[str, Any]:
+    meta: Dict[str, Any] = dict(extra_metadata) if extra_metadata else {}
+    if steered:
+        meta["steered"] = True
+    if attachments:
+        meta["attachments"] = [att.to_public_dict() for att in attachments]
+    return meta
+
+
+def _clone_message_attachments(
+    meta: Dict[str, Any],
+    target_sid: str,
+    parent_sid: str,
+    clone_fn: Optional[Callable[[str, str, str], Optional[Attachment]]],
+    cache: Dict[str, Dict[str, Any]],
+) -> None:
+    raw_atts = meta.get("attachments")
+    if not isinstance(raw_atts, list) or clone_fn is None:
+        return
+    next_atts: List[Dict[str, Any]] = []
+    for item in raw_atts:
+        if not isinstance(item, dict):
+            continue
+        src_id = str(item.get("id") or "").strip()
+        if not src_id:
+            continue
+        if src_id in cache:
+            next_atts.append(dict(cache[src_id]))
+            continue
+        cloned = clone_fn(src_id, target_sid, parent_sid)
+        if cloned is not None:
+            pub = cloned.to_public_dict()
+            cache[src_id] = pub
+            next_atts.append(dict(pub))
+    meta["attachments"] = next_atts
 
 
 class ChatSession:
@@ -95,18 +143,24 @@ class ChatSession:
 
     def consume_resume_at_uuid(self) -> Optional[str]:
         with self._lock:
-            val = self._resume_at_uuid
-            self._resume_at_uuid = None
+            val, self._resume_at_uuid = self._resume_at_uuid, None
             return val
+
+    def _refresh_record(self) -> None:
+        refreshed = self.store.get_session(self.record.id)
+        if refreshed is not None:
+            with self._lock:
+                self.record = refreshed
+
+    def _assert_idle_locked(self, busy_msg: str) -> None:
+        if self.status == SessionStatus.EXITED:
+            raise ConflictError("Chat session has been terminated")
+        if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
+            raise ConflictError(busy_msg)
 
     def summary(self) -> Dict[str, Any]:
         with self._lock:
-            data = self.record.to_dict()
-            data["status"] = self.status.value
-            data["exit_code"] = self.exit_code
-            data["pid"] = None
-            data["pending_approval_count"] = len(self._pending_approvals)
-            return data
+            return _format_session_summary(self.record, self.status, self.exit_code, len(self._pending_approvals))
 
     def pending_approvals_list(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -122,8 +176,7 @@ class ChatSession:
         clean = [dict(t) for t in todos if isinstance(t, dict)]
         expl = str(explanation).strip() if isinstance(explanation, str) and explanation.strip() else ""
         with self._lock:
-            self.todos = clean
-            self._todos_explanation = expl
+            self.todos, self._todos_explanation = clean, expl
         self._broadcast({"type": "todos_updated", "todos": copy.deepcopy(clean), "explanation": expl})
 
     def context_usage_snapshot(self) -> Optional[Dict[str, Any]]:
@@ -149,10 +202,8 @@ class ChatSession:
     def snapshot_payload(self) -> Dict[str, Any]:
         messages = [m.to_dict() for m in self.store.list_chat_messages(self.record.id)]
         with self._lock:
-            ctx = copy.deepcopy(self.context_usage)
-            todos = copy.deepcopy(self.todos)
-            todos_expl = self._todos_explanation
-            activity = self.activity
+            ctx, todos = copy.deepcopy(self.context_usage), copy.deepcopy(self.todos)
+            todos_expl, activity = self._todos_explanation, self.activity
         return {
             "type": "snapshot",
             "session": self.summary(),
@@ -170,8 +221,7 @@ class ChatSession:
             with self._lock:
                 if self.status != SessionStatus.EXITED:
                     self._subscribers.add(ws)
-            ok = ws.send_json(payload)
-            if not ok:
+            if not ws.send_json(payload):
                 with self._lock:
                     self._subscribers.discard(ws)
 
@@ -189,33 +239,23 @@ class ChatSession:
     def fork_context(self) -> Iterator[Tuple[SessionRecord, Dict[str, str], bool, str]]:
         with self._adapter_lifecycle_lock:
             with self._lock:
-                if self.status == SessionStatus.EXITED:
-                    raise ConflictError("Chat session has been terminated")
-                if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
-                    raise ConflictError("Stop the active turn before forking")
+                self._assert_idle_locked("Stop the active turn before forking")
                 snapshot = (
-                    self.record,
-                    dict(self._env_overrides),
-                    self._use_codex_exec_fallback,
-                    (self._resume_at_uuid or "").strip(),
+                    self.record, dict(self._env_overrides),
+                    self._use_codex_exec_fallback, (self._resume_at_uuid or "").strip(),
                 )
             yield snapshot
 
     def set_status(self, new_status: SessionStatus, exit_code: Optional[int] = None) -> None:
-        changed = False
-        cleared_activity = False
+        changed = cleared_activity = False
         with self._lock:
             if self.status == SessionStatus.EXITED and new_status != SessionStatus.EXITED:
                 return
             if self.status != new_status or self.exit_code != exit_code:
-                self.status = new_status
-                self.exit_code = exit_code
-                changed = True
+                self.status, self.exit_code, changed = new_status, exit_code, True
             if new_status in (SessionStatus.IDLE, SessionStatus.EXITED) and self.activity:
-                self.activity = ""
-                cleared_activity = True
-            sid = self.record.id
-            wt_id = self.record.worktree_id
+                self.activity, cleared_activity = "", True
+            sid, wt_id = self.record.id, self.record.worktree_id
         if cleared_activity:
             self._broadcast({"type": "activity", "activity": ""})
         if changed:
@@ -240,17 +280,13 @@ class ChatSession:
         self.update_record_fields(title=title, title_source=source)
 
     def update_provider_metadata(
-        self,
-        provider_session_id: Optional[str] = None,
-        resolved_model: Optional[str] = None,
+        self, provider_session_id: Optional[str] = None, resolved_model: Optional[str] = None
     ) -> None:
         fields: Dict[str, Any] = {}
         with self._lock:
             if provider_session_id and provider_session_id != self.record.provider_session_id:
                 fields["provider_session_id"] = provider_session_id
-            if provider_session_id and (
-                self.record.pending_fork_session_id or self.record.pending_fork_resume_at
-            ):
+            if provider_session_id and (self.record.pending_fork_session_id or self.record.pending_fork_resume_at):
                 fields["pending_fork_session_id"] = ""
                 fields["pending_fork_resume_at"] = ""
             if resolved_model and resolved_model != self.record.resolved_model:
@@ -259,14 +295,11 @@ class ChatSession:
             self.update_record_fields(**fields)
 
     def is_orca_ctl_enabled(self) -> bool:
-        if self._orca_ctl_enabled_provider is not None:
-            return bool(self._orca_ctl_enabled_provider())
-        return True
+        return bool(self._orca_ctl_enabled_provider()) if self._orca_ctl_enabled_provider is not None else True
 
     def adapter_env_overrides(self) -> Dict[str, str]:
         with self._lock:
-            rec = self.record
-            merged = dict(self._env_overrides)
+            rec, merged = self.record, dict(self._env_overrides)
         for key in ORCA_CTL_ENV_KEYS:
             merged.pop(key, None)
         if not self.is_orca_ctl_enabled() or self._control_env_provider is None:
@@ -274,8 +307,7 @@ class ChatSession:
         control_env = self._control_env_provider(rec.id, rec.worktree_id, rec.parent_session_id)
         if not control_env:
             return merged
-        has_user_path = "PATH" in merged
-        user_path = merged.get("PATH") or ""
+        has_user_path, user_path = "PATH" in merged, merged.get("PATH") or ""
         ctrl_path = control_env.get("PATH")
         for key, val in control_env.items():
             if key != "PATH":
@@ -293,16 +325,12 @@ class ChatSession:
         if not fields:
             return
         with self._lock:
-            if fields.get("archived") is True and self.status in (
-                SessionStatus.RUNNING,
-                SessionStatus.NEEDS_INPUT,
-            ):
+            if fields.get("archived") is True and self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
                 raise ConflictError("Stop the active session before archiving")
             rec = self.record
-            settings_changed = (
-                ("permission_mode" in fields and fields["permission_mode"] != rec.permission_mode)
-                or ("model" in fields and fields["model"] != rec.model)
-                or ("reasoning_effort" in fields and fields["reasoning_effort"] != rec.reasoning_effort)
+            settings_changed = any(
+                key in fields and fields[key] != getattr(rec, key)
+                for key in ("permission_mode", "model", "reasoning_effort")
             )
             is_idle = self.status == SessionStatus.IDLE
         self.update_record_fields(**fields)
@@ -323,56 +351,49 @@ class ChatSession:
             return self.summary()
 
     def append_message(
-        self,
-        role: str,
-        kind: str,
-        content: str,
-        metadata: Optional[Dict[str, Any]] = None,
-        status: str = "done",
+        self, role: str, kind: str, content: str, metadata: Optional[Dict[str, Any]] = None, status: str = "done"
     ) -> ChatMessage:
         msg = self.store.append_chat_message(
-            session_id=self.record.id,
-            role=role,
-            kind=kind,
-            content=content,
-            metadata=metadata,
-            status=status,
+            session_id=self.record.id, role=role, kind=kind, content=content, metadata=metadata, status=status
         )
-        refreshed = self.store.get_session(self.record.id)
-        if refreshed is not None:
-            with self._lock:
-                self.record = refreshed
+        self._refresh_record()
         self._broadcast({"type": "message_added", "message": msg.to_dict()})
         return msg
 
+    def patch_message_metadata(
+        self, msg_id: str, updater: Callable[[Dict[str, Any], ChatMessage], Any],
+        *, content: Optional[str] = None, status: Optional[str] = None, broadcast: bool = True,
+    ) -> Optional[ChatMessage]:
+        existing = self.store.get_chat_message(msg_id)
+        if existing is None:
+            return None
+        meta = dict(existing.metadata)
+        outcome = updater(meta, existing)
+        if outcome is False:
+            return None
+        resolved_status = outcome if isinstance(outcome, str) else status
+        if broadcast:
+            return self.update_message(msg_id, content=content, metadata=meta, status=resolved_status)
+        return self.store.update_chat_message(msg_id, content=content, metadata=meta, status=resolved_status)
+
     def emit_message_delta(
-        self,
-        msg_id: str,
-        field: str,
-        delta: str,
-        full_content: str,
-        *,
-        persist_now: bool = True,
-        output_truncated: Optional[bool] = None,
+        self, msg_id: str, field: str, delta: str, full_content: str,
+        *, persist_now: bool = True, output_truncated: Optional[bool] = None,
     ) -> None:
         if persist_now:
             if field == "output":
-                existing = self.store.get_chat_message(msg_id)
-                if existing is not None:
-                    meta = dict(existing.metadata)
+                def _apply_output(meta: Dict[str, Any], _existing: ChatMessage) -> None:
                     meta["output"] = full_content
                     if output_truncated:
                         meta["output_truncated"] = True
-                    self.store.update_chat_message(msg_id, metadata=meta)
+
+                self.patch_message_metadata(msg_id, _apply_output, broadcast=False)
             else:
                 self.store.update_chat_message(msg_id, content=full_content)
         self._broadcast({"type": "message_delta", "message_id": msg_id, "field": field, "delta": delta})
 
     def update_message(
-        self,
-        msg_id: str,
-        content: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        self, msg_id: str, content: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
         status: Optional[str] = None,
     ) -> Optional[ChatMessage]:
         updated = self.store.update_chat_message(msg_id, content=content, metadata=metadata, status=status)
@@ -397,10 +418,8 @@ class ChatSession:
         with self._lock:
             if self.status == SessionStatus.EXITED:
                 raise ConflictError("Chat session has been terminated")
-            existing = self._adapter
-            agent_type = self.record.agent_type
-            use_fallback = self._use_codex_exec_fallback
-            needs_restart = self._restart_adapter_on_next_turn
+            existing, agent_type = self._adapter, self.record.agent_type
+            use_fallback, needs_restart = self._use_codex_exec_fallback, self._restart_adapter_on_next_turn
             self._restart_adapter_on_next_turn = False
         if existing is not None and existing.is_alive() and not needs_restart:
             return existing
@@ -413,9 +432,8 @@ class ChatSession:
         adapter_env = self.adapter_env_overrides()
         spawned: Optional[_BaseChatAdapter] = None
         if agent_type == AgentType.CLAUDE.value:
-            candidate = ClaudeStreamAdapter(self, env_overrides=adapter_env)
-            candidate.start()
-            spawned = candidate
+            spawned = ClaudeStreamAdapter(self, env_overrides=adapter_env)
+            spawned.start()
         elif agent_type == AgentType.CODEX.value:
             if not use_fallback:
                 primary = CodexAppServerAdapter(self, env_overrides=adapter_env)
@@ -426,17 +444,14 @@ class ChatSession:
                     with self._lock:
                         self._use_codex_exec_fallback = True
             if spawned is None:
-                fallback = CodexExecAdapter(self, env_overrides=adapter_env)
-                fallback.start()
-                spawned = fallback
+                spawned = CodexExecAdapter(self, env_overrides=adapter_env)
+                spawned.start()
         else:
             raise ValidationError(f"Unsupported chat agent_type: {agent_type}")
 
         with self._lock:
-            if self.status == SessionStatus.EXITED:
-                terminated = True
-            else:
-                terminated = False
+            terminated = self.status == SessionStatus.EXITED
+            if not terminated:
                 self._adapter = spawned
         if terminated:
             spawned.stop()
@@ -446,17 +461,11 @@ class ChatSession:
     def _resolve_attachments(self, attachment_ids: Optional[List[str]]) -> List[Attachment]:
         if not attachment_ids:
             return []
-        if not isinstance(attachment_ids, list):
-            raise ValidationError("attachment_ids must be a list")
-        if len(attachment_ids) > MAX_ATTACHMENTS_PER_MESSAGE:
-            raise ValidationError(f"At most {MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message")
+        clean_ids = validate_attachment_ids(attachment_ids)
         resolved: List[Attachment] = []
         seen: Set[str] = set()
         total_bytes = 0
-        for raw_id in attachment_ids:
-            if not isinstance(raw_id, str) or not raw_id.strip():
-                raise ValidationError("attachment_ids must contain non-empty strings")
-            att_id = raw_id.strip()
+        for att_id in clean_ids:
             if att_id in seen:
                 continue
             seen.add(att_id)
@@ -477,47 +486,32 @@ class ChatSession:
             resolved.append(att)
         return resolved
 
+    def _prepare_turn_input(
+        self, text: str, attachment_ids: Optional[List[str]]
+    ) -> Tuple[str, str, List[Attachment]]:
+        adapter_text, title_text, _ = rewrite_ctl_command(text, orca_ctl_enabled=self.is_orca_ctl_enabled())
+        resolved_attachments = self._resolve_attachments(attachment_ids)
+        if not text.strip() and not resolved_attachments:
+            raise ValidationError("Message text or attachments are required")
+        return adapter_text, title_text, resolved_attachments
+
     def send_user_message(
-        self,
-        text: str,
-        attachment_ids: Optional[List[str]] = None,
-        setting_updates: Optional[Dict[str, Any]] = None,
-        extra_metadata: Optional[Dict[str, Any]] = None,
+        self, text: str, attachment_ids: Optional[List[str]] = None,
+        setting_updates: Optional[Dict[str, Any]] = None, extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> ChatMessage:
-        cleaned = text.strip()
-        if not cleaned and not attachment_ids:
+        if not text.strip() and not attachment_ids:
             raise ValidationError("Message text or attachments are required")
         with self._adapter_lifecycle_lock:
             with self._lock:
-                if self.status == SessionStatus.EXITED:
-                    raise ConflictError("Chat session has been terminated")
-                if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
-                    raise ConflictError("A turn is already in progress; steer or stop it first")
-                needs_auto_title = self.record.title_source == "default"
-                was_archived = bool(self.record.archived)
+                self._assert_idle_locked("A turn is already in progress; steer or stop it first")
+                needs_auto_title, was_archived = self.record.title_source == "default", bool(self.record.archived)
 
-            adapter_text, title_text, _ = rewrite_ctl_command(
-                text,
-                orca_ctl_enabled=self.is_orca_ctl_enabled(),
-            )
-            resolved_attachments = self._resolve_attachments(attachment_ids)
-            if not cleaned and not resolved_attachments:
-                raise ValidationError("Message text or attachments are required")
-
+            adapter_text, title_text, resolved_attachments = self._prepare_turn_input(text, attachment_ids)
             if setting_updates:
                 self._apply_settings_unlocked(setting_updates)
-
-            msg_meta: Dict[str, Any] = dict(extra_metadata) if extra_metadata else {}
-            if resolved_attachments:
-                msg_meta["attachments"] = [att.to_public_dict() for att in resolved_attachments]
-
+            msg_meta = _build_user_msg_meta(extra_metadata, resolved_attachments)
             user_msg = self.store.append_chat_message(
-                session_id=self.record.id,
-                role="user",
-                kind="text",
-                content=text,
-                metadata=msg_meta,
-                status="done",
+                session_id=self.record.id, role="user", kind="text", content=text, metadata=msg_meta, status="done"
             )
             if was_archived:
                 self.update_record_fields(archived=False)
@@ -525,11 +519,7 @@ class ChatSession:
             self._broadcast({"type": "message_added", "message": user_msg.to_dict()})
             try:
                 adapter = self._ensure_adapter_unlocked()
-                adapter.send_user_message(
-                    adapter_text,
-                    user_msg_id=user_msg.id,
-                    attachments=resolved_attachments,
-                )
+                adapter.send_user_message(adapter_text, user_msg_id=user_msg.id, attachments=resolved_attachments)
             except Exception:
                 self.store.delete_chat_message(user_msg.id)
                 if was_archived:
@@ -538,22 +528,15 @@ class ChatSession:
                 self._broadcast(self.snapshot_payload())
                 raise
 
-            refreshed = self.store.get_session(self.record.id)
-            if refreshed is not None:
-                with self._lock:
-                    self.record = refreshed
+            self._refresh_record()
             if needs_auto_title:
                 self.update_title(derive_session_title(title_text, resolved_attachments), source="auto")
             return self.store.get_chat_message(user_msg.id) or user_msg
 
     def steer_message(
-        self,
-        text: str,
-        attachment_ids: Optional[List[str]] = None,
-        extra_metadata: Optional[Dict[str, Any]] = None,
+        self, text: str, attachment_ids: Optional[List[str]] = None, extra_metadata: Optional[Dict[str, Any]] = None
     ) -> ChatMessage:
-        cleaned = text.strip()
-        if not cleaned and not attachment_ids:
+        if not text.strip() and not attachment_ids:
             raise ValidationError("Message text or attachments are required")
         with self._adapter_lifecycle_lock:
             with self._lock:
@@ -564,52 +547,35 @@ class ChatSession:
                 adapter = self._adapter
             if adapter is None:
                 raise ConflictError("Session is not running; send a normal message instead")
-            adapter_text, _, _ = rewrite_ctl_command(text, orca_ctl_enabled=self.is_orca_ctl_enabled())
-            resolved_attachments = self._resolve_attachments(attachment_ids)
-            if not cleaned and not resolved_attachments:
-                raise ValidationError("Message text or attachments are required")
+            adapter_text, _, resolved_attachments = self._prepare_turn_input(text, attachment_ids)
             adapter.validate_steer()
-            msg_meta: Dict[str, Any] = dict(extra_metadata) if extra_metadata else {}
-            msg_meta["steered"] = True
-            if resolved_attachments:
-                msg_meta["attachments"] = [att.to_public_dict() for att in resolved_attachments]
+            msg_meta = _build_user_msg_meta(extra_metadata, resolved_attachments, steered=True)
             user_msg = self.store.append_chat_message(
-                session_id=self.record.id,
-                role="user",
-                kind="text",
-                content=text,
-                metadata=msg_meta,
-                status="done",
+                session_id=self.record.id, role="user", kind="text", content=text, metadata=msg_meta, status="done"
             )
             try:
                 adapter.steer(adapter_text, attachments=resolved_attachments)
             except Exception:
                 self.store.delete_chat_message(user_msg.id)
                 raise
-            refreshed = self.store.get_session(self.record.id)
-            if refreshed is not None:
-                with self._lock:
-                    self.record = refreshed
+            self._refresh_record()
             self._broadcast({"type": "message_added", "message": user_msg.to_dict()})
             return user_msg
 
     def _stop_adapter_unlocked(self) -> None:
         with self._lock:
-            adapter = self._adapter
-            self._adapter = None
+            adapter, self._adapter = self._adapter, None
         if adapter is not None:
             adapter.stop()
 
     def _rewind_codex_unlocked(self, target: ChatMessage, is_first_user_turn: bool) -> None:
         target_turn_id = str(target.metadata.get("turn_id") or "").strip()
         with self._lock:
-            existing = self._adapter
-            provider_sid = self.record.provider_session_id
-            use_exec_fallback = self._use_codex_exec_fallback
-
+            existing, provider_sid, use_exec_fallback = (
+                self._adapter, self.record.provider_session_id, self._use_codex_exec_fallback
+            )
         if not is_first_user_turn and (not target_turn_id or use_exec_fallback):
             raise ValidationError(_CODEX_MID_REWIND_ERROR)
-
         reverted = False
         if target_turn_id and not use_exec_fallback:
             if existing is not None and existing.is_alive():
@@ -631,7 +597,6 @@ class ChatSession:
                 except (_AppServerUnavailableError, ValidationError):
                     candidate.stop()
                     reverted = False
-
         if not reverted:
             if not is_first_user_turn:
                 raise ValidationError(_CODEX_MID_REWIND_ERROR)
@@ -639,14 +604,9 @@ class ChatSession:
             if self.record.provider_session_id:
                 self.update_record_fields(broadcast=False, provider_session_id="")
 
-    def _rewind_claude_unlocked(
-        self,
-        is_first_user_turn: bool,
-        prev_assistant_uuid: Optional[str],
-    ) -> None:
+    def _rewind_claude_unlocked(self, is_first_user_turn: bool, prev_assistant_uuid: Optional[str]) -> None:
         with self._lock:
-            adapter = self._adapter
-            self._adapter = None
+            adapter, self._adapter = self._adapter, None
             has_pending_fork = bool(self.record.pending_fork_session_id)
         resume_uuid = None if is_first_user_turn else prev_assistant_uuid
         if adapter is not None:
@@ -657,13 +617,11 @@ class ChatSession:
             self.set_resume_at_uuid(resume_uuid)
         if is_first_user_turn or not prev_assistant_uuid:
             self.set_resume_at_uuid(None)
-            clear_fields: Dict[str, Any] = {}
-            if self.record.provider_session_id:
-                clear_fields["provider_session_id"] = ""
-            if self.record.pending_fork_session_id:
-                clear_fields["pending_fork_session_id"] = ""
-            if self.record.pending_fork_resume_at:
-                clear_fields["pending_fork_resume_at"] = ""
+            clear_fields = {
+                key: ""
+                for key in ("provider_session_id", "pending_fork_session_id", "pending_fork_resume_at")
+                if getattr(self.record, key)
+            }
             if clear_fields:
                 self.update_record_fields(broadcast=False, **clear_fields)
         elif has_pending_fork:
@@ -676,12 +634,8 @@ class ChatSession:
             raise ValidationError("message_id is required")
         with self._adapter_lifecycle_lock:
             with self._lock:
-                if self.status == SessionStatus.EXITED:
-                    raise ConflictError("Chat session has been terminated")
-                if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
-                    raise ConflictError("Stop the active turn before rewinding")
+                self._assert_idle_locked("Stop the active turn before rewinding")
                 agent_type = self.record.agent_type
-
             target = self.store.get_chat_message(clean_id)
             if target is None or target.session_id != self.record.id:
                 raise NotFoundError(f"Message not found: {clean_id}")
@@ -691,27 +645,15 @@ class ChatSession:
             all_msgs = self.store.list_chat_messages(self.record.id)
             prior_msgs = [m for m in all_msgs if m.seq < target.seq]
             is_first_user_turn = not any(m.role == "user" for m in prior_msgs)
-            prev_assistant_uuid: Optional[str] = None
-            for msg in reversed(prior_msgs):
-                if msg.role == "assistant":
-                    raw_uuid = msg.metadata.get("provider_uuid")
-                    if isinstance(raw_uuid, str) and raw_uuid.strip():
-                        prev_assistant_uuid = raw_uuid.strip()
-                        break
-
             if agent_type == AgentType.CODEX.value:
                 self._rewind_codex_unlocked(target, is_first_user_turn)
             else:
-                self._rewind_claude_unlocked(is_first_user_turn, prev_assistant_uuid)
+                self._rewind_claude_unlocked(is_first_user_turn, _find_last_assistant_uuid(prior_msgs))
 
             self.store.delete_chat_messages_from_seq(self.record.id, target.seq)
-            refreshed = self.store.get_session(self.record.id)
+            self._refresh_record()
             with self._lock:
-                if refreshed is not None:
-                    self.record = refreshed
-                self.context_usage = None
-                self.todos = []
-                self._todos_explanation = ""
+                self.context_usage, self.todos, self._todos_explanation = None, [], ""
             self.set_activity("")
             self.clear_pending_approvals()
             self.set_status(SessionStatus.IDLE)
@@ -721,26 +663,17 @@ class ChatSession:
         if self._on_session_updated is not None:
             self._on_session_updated(snap["session"])
         return {
-            "ok": True,
-            "rewound_text": target.content,
-            "session": snap["session"],
-            "messages": snap["messages"],
-            "todos": snap["todos"],
-            "context_usage": snap["context_usage"],
+            "ok": True, "rewound_text": target.content, "session": snap["session"],
+            "messages": snap["messages"], "todos": snap["todos"], "context_usage": snap["context_usage"],
         }
 
     def resolve_approval(
-        self,
-        request_id: str,
-        decision: str,
-        message: str = "",
-        answers: Optional[Dict[str, Any]] = None,
+        self, request_id: str, decision: str, message: str = "", answers: Optional[Dict[str, Any]] = None
     ) -> None:
         if decision not in ("allow", "allow_session", "deny"):
             raise ValidationError("decision must be 'allow', 'allow_session', or 'deny'")
         with self._lock:
-            approval = self._pending_approvals.get(request_id)
-            adapter = self._adapter
+            approval, adapter = self._pending_approvals.get(request_id), self._adapter
             if approval is not None and request_id in self._resolving_approvals:
                 raise ConflictError("Approval is already being resolved")
             if approval is not None and adapter is not None:
@@ -749,7 +682,6 @@ class ChatSession:
             raise NotFoundError(f"Pending approval not found: {request_id}")
         if adapter is None:
             raise ValidationError("Chat adapter is not active")
-
         try:
             adapter.resolve_approval(request_id, decision, message=message, answers=answers)
             with self._lock:
@@ -766,9 +698,7 @@ class ChatSession:
         with self._lock:
             adapter = self._adapter
             pending_ids = [
-                req_id
-                for req_id in list(self._pending_approvals.keys())
-                if req_id not in self._resolving_approvals
+                req_id for req_id in list(self._pending_approvals.keys()) if req_id not in self._resolving_approvals
             ]
             for req_id in pending_ids:
                 self._pending_approvals.pop(req_id, None)
@@ -784,8 +714,7 @@ class ChatSession:
             adapter.interrupt()
         if was_needs_input:
             with self._lock:
-                still_needs_input = self.status == SessionStatus.NEEDS_INPUT
-                has_pending = bool(self._pending_approvals)
+                still_needs_input, has_pending = self.status == SessionStatus.NEEDS_INPUT, bool(self._pending_approvals)
             if still_needs_input:
                 if adapter is None or not adapter.is_alive():
                     self.clear_pending_approvals()
@@ -793,12 +722,7 @@ class ChatSession:
                 elif not has_pending:
                     self.set_status(SessionStatus.RUNNING)
 
-    def on_adapter_exit(
-        self,
-        adapter: _BaseChatAdapter,
-        exit_code: Optional[int],
-        stderr_text: str,
-    ) -> None:
+    def on_adapter_exit(self, adapter: _BaseChatAdapter, exit_code: Optional[int], stderr_text: str) -> None:
         with self._lock:
             if self._adapter is not adapter:
                 return
@@ -814,8 +738,7 @@ class ChatSession:
     def terminate(self, close_code: int = 1000) -> None:
         with self._adapter_lifecycle_lock:
             with self._lock:
-                adapter = self._adapter
-                self._adapter = None
+                adapter, self._adapter = self._adapter, None
             exit_code = adapter.stop() if adapter is not None else None
             self.clear_pending_approvals()
             self.set_status(SessionStatus.EXITED, exit_code=exit_code)
@@ -830,14 +753,26 @@ class ChatManager:
         on_session_updated: Optional[SessionUpdatedCallback] = None,
         control_env_provider: Optional[ControlEnvProvider] = None,
         orca_ctl_enabled_provider: Optional[Callable[[], bool]] = None,
+        attachments: Optional[AttachmentStore] = None,
     ) -> None:
         self._store = store
         self._on_status_change = on_status_change
         self._on_session_updated = on_session_updated
         self._control_env_provider = control_env_provider
         self._orca_ctl_enabled_provider = orca_ctl_enabled_provider
+        self._attachments = attachments
         self._lock = threading.Lock()
         self._sessions: Dict[str, ChatSession] = {}
+
+    def _build_session(
+        self, record: SessionRecord, env_overrides: Optional[Dict[str, str]] = None
+    ) -> ChatSession:
+        return ChatSession(
+            record=record, store=self._store, on_status_change=self._on_status_change,
+            on_session_updated=self._on_session_updated, env_overrides=env_overrides,
+            control_env_provider=self._control_env_provider,
+            orca_ctl_enabled_provider=self._orca_ctl_enabled_provider,
+        )
 
     def create_session(
         self,
@@ -867,39 +802,17 @@ class ChatManager:
         now = utc_now_iso()
         explicit_title = (title or "").strip()
         default_label = "Claude Chat" if agent_type == AgentType.CLAUDE.value else "Codex Chat"
-        resolved_title_source = (
-            title_source
-            if title_source is not None
-            else ("user" if explicit_title else "default")
-        )
+        resolved_title_source = title_source if title_source is not None else ("user" if explicit_title else "default")
         record = SessionRecord(
-            id=new_id(),
-            worktree_id=worktree_id,
-            title=explicit_title or default_label,
-            agent_type=agent_type,
-            command=agent_type,
-            cwd=cwd,
-            tmux_session=None,
+            id=new_id(), worktree_id=worktree_id, title=explicit_title or default_label,
+            agent_type=agent_type, command=agent_type, cwd=cwd, tmux_session=None,
             env_overrides_json=json.dumps(redact_env_overrides(clean_env)),
-            created_at=now,
-            mode=SessionMode.CHAT.value,
-            provider_session_id=provider_session_id.strip(),
-            model=model.strip(),
-            reasoning_effort=clean_effort,
-            permission_mode=permission_mode,
-            title_source=resolved_title_source,
-            updated_at=now,
-            parent_session_id=parent_session_id.strip(),
+            created_at=now, mode=SessionMode.CHAT.value,
+            provider_session_id=provider_session_id.strip(), model=model.strip(),
+            reasoning_effort=clean_effort, permission_mode=permission_mode,
+            title_source=resolved_title_source, updated_at=now, parent_session_id=parent_session_id.strip(),
         )
-        session = ChatSession(
-            record=record,
-            store=self._store,
-            on_status_change=self._on_status_change,
-            on_session_updated=self._on_session_updated,
-            env_overrides=clean_env,
-            control_env_provider=self._control_env_provider,
-            orca_ctl_enabled_provider=self._orca_ctl_enabled_provider,
-        )
+        session = self._build_session(record, env_overrides=clean_env)
         with self._lock:
             self._sessions[record.id] = session
         return session
@@ -917,14 +830,7 @@ class ChatManager:
             raise NotFoundError(f"Session not found: {session_id}")
         if record.mode != SessionMode.CHAT.value:
             raise ValidationError(f"Session {session_id} is not a chat session")
-        session = ChatSession(
-            record=record,
-            store=self._store,
-            on_status_change=self._on_status_change,
-            on_session_updated=self._on_session_updated,
-            control_env_provider=self._control_env_provider,
-            orca_ctl_enabled_provider=self._orca_ctl_enabled_provider,
-        )
+        session = self._build_session(record)
         with self._lock:
             raced = self._sessions.get(session_id)
             if raced is None:
@@ -934,23 +840,11 @@ class ChatManager:
 
     def summarize_record(self, record: SessionRecord) -> Dict[str, Any]:
         live = self.get(record.id)
-        if live is not None:
-            return live.summary()
-        data = record.to_dict()
-        data["status"] = SessionStatus.IDLE.value
-        data["exit_code"] = None
-        data["pid"] = None
-        data["pending_approval_count"] = 0
-        return data
+        return live.summary() if live is not None else _format_session_summary(record, SessionStatus.IDLE, None, 0)
 
     def send_message(
-        self,
-        session_id: str,
-        text: str,
-        permission_mode: Optional[str] = None,
-        model: Optional[str] = None,
-        attachment_ids: Optional[List[str]] = None,
-        extra_metadata: Optional[Dict[str, Any]] = None,
+        self, session_id: str, text: str, permission_mode: Optional[str] = None, model: Optional[str] = None,
+        attachment_ids: Optional[List[str]] = None, extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> Tuple[ChatMessage, Dict[str, Any]]:
         session = self.get_or_load(session_id)
         updates: Dict[str, Any] = {}
@@ -959,31 +853,74 @@ class ChatManager:
         if model is not None:
             updates["model"] = model.strip()
         msg = session.send_user_message(
-            text,
-            attachment_ids=attachment_ids,
-            setting_updates=updates or None,
-            extra_metadata=extra_metadata,
+            text, attachment_ids=attachment_ids, setting_updates=updates or None, extra_metadata=extra_metadata
         )
         return msg, session.summary()
 
     def steer_message(
-        self,
-        session_id: str,
-        text: str,
-        attachment_ids: Optional[List[str]] = None,
+        self, session_id: str, text: str, attachment_ids: Optional[List[str]] = None,
         extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> Tuple[ChatMessage, Dict[str, Any]]:
         session = self.get_or_load(session_id)
-        msg = session.steer_message(
-            text,
-            attachment_ids=attachment_ids,
-            extra_metadata=extra_metadata,
-        )
+        msg = session.steer_message(text, attachment_ids=attachment_ids, extra_metadata=extra_metadata)
         return msg, session.summary()
 
     def rewind_session(self, session_id: str, message_id: str) -> Dict[str, Any]:
-        session = self.get_or_load(session_id)
-        return session.rewind_to_message(message_id)
+        return self.get_or_load(session_id).rewind_to_message(message_id)
+
+    def _select_fork_slice(
+        self, all_msgs: List[ChatMessage], clean_turn_msg_id: str
+    ) -> Tuple[Optional[ChatMessage], bool, List[ChatMessage]]:
+        if clean_turn_msg_id:
+            target = next((m for m in all_msgs if m.id == clean_turn_msg_id), None)
+            if target is None:
+                raise NotFoundError(f"Message not found: {clean_turn_msg_id}")
+            if target.role != "user" or _is_steered_message(target):
+                raise ValidationError("Can only fork after a user turn")
+            next_user_seq = next(
+                (m.seq for m in all_msgs if m.seq > target.seq and m.role == "user" and not _is_steered_message(m)),
+                None,
+            )
+            if next_user_seq is not None:
+                return target, False, [m for m in all_msgs if m.seq < next_user_seq]
+            return target, True, list(all_msgs)
+        last_user = next((m for m in reversed(all_msgs) if m.role == "user" and not _is_steered_message(m)), None)
+        return last_user, True, list(all_msgs)
+
+    def _resolve_fork_provider_state(
+        self, parent_rec: SessionRecord, parent_env: Dict[str, str], use_codex_exec_fallback: bool,
+        parent_resume_at_uuid: str, target_turn_msg: Optional[ChatMessage], is_last_turn: bool,
+        included_msgs: List[ChatMessage],
+    ) -> Tuple[str, str, str]:
+        source_sid = (parent_rec.provider_session_id or parent_rec.pending_fork_session_id or "").strip()
+        if not source_sid:
+            return "", "", ""
+        if parent_rec.agent_type == AgentType.CODEX.value:
+            if use_codex_exec_fallback:
+                raise ValidationError("Codex app-server is required to fork sessions")
+            last_turn_id: Optional[str] = None
+            if not is_last_turn:
+                raw_tid = str(target_turn_msg.metadata.get("turn_id") or "").strip() if target_turn_msg is not None else ""
+                if not raw_tid:
+                    raise ValidationError("Cannot fork Codex from an earlier turn without a turn ID")
+                last_turn_id = raw_tid
+            new_sid = fork_codex_thread(
+                cwd=parent_rec.cwd, source_thread_id=source_sid, permission_mode=parent_rec.permission_mode,
+                model=parent_rec.model, last_turn_id=last_turn_id, env_overrides=parent_env,
+            )
+            return new_sid, "", ""
+        pending_resume_at = ""
+        if not is_last_turn:
+            min_seq = target_turn_msg.seq if target_turn_msg is not None else 0
+            checkpoint = _find_last_assistant_uuid(included_msgs, min_seq=min_seq)
+            if not checkpoint:
+                raise ValidationError("Cannot fork Claude from an earlier turn without a provider checkpoint")
+            pending_resume_at = checkpoint
+        elif parent_resume_at_uuid:
+            pending_resume_at = parent_resume_at_uuid
+        elif parent_rec.pending_fork_resume_at and not parent_rec.provider_session_id:
+            pending_resume_at = parent_rec.pending_fork_resume_at
+        return "", source_sid, pending_resume_at
 
     def fork_session(
         self,
@@ -993,94 +930,21 @@ class ChatManager:
         clone_attachment: Optional[Callable[[str, str, str], Optional[Attachment]]] = None,
         cleanup_attachments: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
+        clone_fn = clone_attachment or (
+            self._attachments.clone_attachment_for_session if self._attachments is not None else None
+        )
+        cleanup_fn = cleanup_attachments or (
+            self._attachments.cleanup_session_attachments if self._attachments is not None else None
+        )
         parent = self.get_or_load(session_id)
         with parent.fork_context() as (parent_rec, parent_env, use_codex_exec_fallback, parent_resume_at_uuid):
-
             all_msgs = self._store.list_chat_messages(parent_rec.id)
             clean_turn_msg_id = turn_message_id.strip() if isinstance(turn_message_id, str) else ""
-
-            def _is_steered(msg: ChatMessage) -> bool:
-                meta = msg.metadata or {}
-                return bool(meta.get("steered"))
-
-            target_turn_msg: Optional[ChatMessage] = None
-            is_last_turn = True
-            included_msgs = list(all_msgs)
-
-            if clean_turn_msg_id:
-                target_turn_msg = next((m for m in all_msgs if m.id == clean_turn_msg_id), None)
-                if target_turn_msg is None:
-                    raise NotFoundError(f"Message not found: {clean_turn_msg_id}")
-                if target_turn_msg.role != "user" or _is_steered(target_turn_msg):
-                    raise ValidationError("Can only fork after a user turn")
-                next_user_seq: Optional[int] = None
-                for msg in all_msgs:
-                    if msg.seq > target_turn_msg.seq and msg.role == "user" and not _is_steered(msg):
-                        next_user_seq = msg.seq
-                        break
-                if next_user_seq is not None:
-                    is_last_turn = False
-                    included_msgs = [m for m in all_msgs if m.seq < next_user_seq]
-            else:
-                for msg in reversed(all_msgs):
-                    if msg.role == "user" and not _is_steered(msg):
-                        target_turn_msg = msg
-                        break
-
-            source_provider_sid = (
-                parent_rec.provider_session_id or parent_rec.pending_fork_session_id or ""
-            ).strip()
-            new_provider_sid = ""
-            pending_fork_sid = ""
-            pending_fork_resume_at = ""
-
-            if source_provider_sid:
-                if parent_rec.agent_type == AgentType.CODEX.value:
-                    if use_codex_exec_fallback:
-                        raise ValidationError("Codex app-server is required to fork sessions")
-                    last_turn_id: Optional[str] = None
-                    if not is_last_turn:
-                        raw_tid = (
-                            str(target_turn_msg.metadata.get("turn_id") or "").strip()
-                            if target_turn_msg is not None
-                            else ""
-                        )
-                        if not raw_tid:
-                            raise ValidationError(
-                                "Cannot fork Codex from an earlier turn without a turn ID"
-                            )
-                        last_turn_id = raw_tid
-                    new_provider_sid = fork_codex_thread(
-                        cwd=parent_rec.cwd,
-                        source_thread_id=source_provider_sid,
-                        permission_mode=parent_rec.permission_mode,
-                        model=parent_rec.model,
-                        last_turn_id=last_turn_id,
-                        env_overrides=parent_env,
-                    )
-                else:
-                    pending_fork_sid = source_provider_sid
-                    if not is_last_turn:
-                        target_turn_seq = target_turn_msg.seq if target_turn_msg is not None else 0
-                        checkpoint_uuid = ""
-                        for msg in reversed(included_msgs):
-                            if msg.seq < target_turn_seq:
-                                break
-                            if msg.role == "assistant":
-                                raw_uuid = msg.metadata.get("provider_uuid")
-                                if isinstance(raw_uuid, str) and raw_uuid.strip():
-                                    checkpoint_uuid = raw_uuid.strip()
-                                    break
-                        if not checkpoint_uuid:
-                            raise ValidationError(
-                                "Cannot fork Claude from an earlier turn without a provider checkpoint"
-                            )
-                        pending_fork_resume_at = checkpoint_uuid
-                    elif parent_resume_at_uuid:
-                        pending_fork_resume_at = parent_resume_at_uuid
-                    elif parent_rec.pending_fork_resume_at and not parent_rec.provider_session_id:
-                        pending_fork_resume_at = parent_rec.pending_fork_resume_at
-
+            target_turn_msg, is_last_turn, included_msgs = self._select_fork_slice(all_msgs, clean_turn_msg_id)
+            new_provider_sid, pending_fork_sid, pending_fork_resume_at = self._resolve_fork_provider_state(
+                parent_rec, parent_env, use_codex_exec_fallback, parent_resume_at_uuid,
+                target_turn_msg, is_last_turn, included_msgs,
+            )
             explicit_title = (title or "").strip()
             if explicit_title:
                 fork_title = explicit_title
@@ -1093,29 +957,14 @@ class ChatManager:
                 fork_title = f"{base_title} (Fork)"
 
             now = utc_now_iso()
-            new_rec = SessionRecord(
-                id=new_id(),
-                worktree_id=parent_rec.worktree_id,
-                title=fork_title,
-                agent_type=parent_rec.agent_type,
-                command=parent_rec.command,
-                cwd=parent_rec.cwd,
-                tmux_session=None,
-                env_overrides_json=parent_rec.env_overrides_json,
-                created_at=now,
-                mode=SessionMode.CHAT.value,
-                provider_session_id=new_provider_sid,
-                model=parent_rec.model,
-                reasoning_effort=parent_rec.reasoning_effort,
-                permission_mode=parent_rec.permission_mode,
-                title_source="user" if explicit_title else "auto",
-                updated_at=now,
-                resolved_model=parent_rec.resolved_model,
-                fork_parent_session_id=parent_rec.id,
-                pending_fork_session_id=pending_fork_sid,
-                pending_fork_resume_at=pending_fork_resume_at,
+            new_rec = replace(
+                parent_rec,
+                id=new_id(), title=fork_title, tmux_session=None, created_at=now,
+                mode=SessionMode.CHAT.value, provider_session_id=new_provider_sid,
+                title_source="user" if explicit_title else "auto", updated_at=now,
+                fork_parent_session_id=parent_rec.id, pending_fork_session_id=pending_fork_sid,
+                pending_fork_resume_at=pending_fork_resume_at, archived=False, parent_session_id="",
             )
-
             created_in_db = False
             try:
                 self._store.create_session(new_rec)
@@ -1123,92 +972,44 @@ class ChatManager:
                 cloned_att_map: Dict[str, Dict[str, Any]] = {}
                 for msg in included_msgs:
                     meta = copy.deepcopy(msg.metadata) if isinstance(msg.metadata, dict) else {}
-                    raw_atts = meta.get("attachments")
-                    if isinstance(raw_atts, list) and clone_attachment is not None:
-                        next_atts: List[Dict[str, Any]] = []
-                        for item in raw_atts:
-                            if not isinstance(item, dict):
-                                continue
-                            src_id = str(item.get("id") or "").strip()
-                            if not src_id:
-                                continue
-                            if src_id in cloned_att_map:
-                                next_atts.append(dict(cloned_att_map[src_id]))
-                                continue
-                            cloned = clone_attachment(src_id, new_rec.id, parent_rec.id)
-                            if cloned is not None:
-                                pub = cloned.to_public_dict()
-                                cloned_att_map[src_id] = pub
-                                next_atts.append(dict(pub))
-                        meta["attachments"] = next_atts
+                    _clone_message_attachments(meta, new_rec.id, parent_rec.id, clone_fn, cloned_att_map)
                     self._store.append_chat_message(
-                        session_id=new_rec.id,
-                        role=msg.role,
-                        kind=msg.kind,
-                        content=msg.content,
-                        metadata=meta,
-                        status=msg.status,
+                        session_id=new_rec.id, role=msg.role, kind=msg.kind,
+                        content=msg.content, metadata=meta, status=msg.status,
                     )
-                forked_session = ChatSession(
-                    record=new_rec,
-                    store=self._store,
-                    on_status_change=self._on_status_change,
-                    on_session_updated=self._on_session_updated,
-                    env_overrides=parent_env,
-                    control_env_provider=self._control_env_provider,
-                    orca_ctl_enabled_provider=self._orca_ctl_enabled_provider,
-                )
+                forked_session = self._build_session(new_rec, env_overrides=parent_env)
                 with self._lock:
                     self._sessions[new_rec.id] = forked_session
                 snap = forked_session.snapshot_payload()
             except Exception:
-                if cleanup_attachments is not None:
-                    cleanup_attachments(new_rec.id)
+                if cleanup_fn is not None:
+                    cleanup_fn(new_rec.id)
                 if created_in_db:
                     self._store.delete_session(new_rec.id)
                 with self._lock:
                     self._sessions.pop(new_rec.id, None)
                 raise
-
         return {"session": snap["session"], "messages": snap["messages"]}
 
     def interrupt(self, session_id: str) -> None:
-        session = self.get_or_load(session_id)
-        session.interrupt()
+        self.get_or_load(session_id).interrupt()
 
     def resolve_approval(
-        self,
-        session_id: str,
-        request_id: str,
-        decision: str,
-        message: str = "",
-        answers: Optional[Dict[str, Any]] = None,
+        self, session_id: str, request_id: str, decision: str, message: str = "", answers: Optional[Dict[str, Any]] = None
     ) -> None:
-        session = self.get_or_load(session_id)
-        session.resolve_approval(request_id, decision, message=message, answers=answers)
+        self.get_or_load(session_id).resolve_approval(request_id, decision, message=message, answers=answers)
 
     def import_native_session(
-        self,
-        worktree: Worktree,
-        agent_type: str,
-        provider_session_id: str,
-        title: Optional[str] = None,
+        self, worktree: Worktree, agent_type: str, provider_session_id: str, title: Optional[str] = None
     ) -> ChatSession:
         derived_title, transcript = load_native_transcript(
-            agent_type=agent_type,
-            provider_session_id=provider_session_id,
-            worktree_path=worktree.path,
+            agent_type=agent_type, provider_session_id=provider_session_id, worktree_path=worktree.path
         )
         explicit_title = (title or "").strip()
-        chosen_title = explicit_title or derived_title
         session = self.create_session(
-            worktree_id=worktree.id,
-            cwd=worktree.path,
-            agent_type=agent_type,
-            title=chosen_title,
-            provider_session_id=provider_session_id,
-            check_binary=False,
-            title_source="user" if explicit_title else "auto",
+            worktree_id=worktree.id, cwd=worktree.path, agent_type=agent_type,
+            title=explicit_title or derived_title, provider_session_id=provider_session_id,
+            check_binary=False, title_source="user" if explicit_title else "auto",
         )
         created_in_db = False
         try:
@@ -1216,13 +1017,9 @@ class ChatManager:
             created_in_db = True
             for item in transcript:
                 self._store.append_chat_message(
-                    session_id=session.record.id,
-                    role=item["role"],
-                    kind=item["kind"],
-                    content=item["content"],
-                    metadata=item.get("metadata"),
-                    status=item.get("status", "done"),
-                    created_at=item.get("created_at"),
+                    session_id=session.record.id, role=item["role"], kind=item["kind"],
+                    content=item["content"], metadata=item.get("metadata"),
+                    status=item.get("status", "done"), created_at=item.get("created_at"),
                 )
         except Exception:
             self.terminate_session(session.record.id)
@@ -1239,9 +1036,7 @@ class ChatManager:
 
     def terminate_for_worktree(self, worktree_id: str) -> None:
         with self._lock:
-            matching_ids = [
-                sid for sid, sess in self._sessions.items() if sess.record.worktree_id == worktree_id
-            ]
+            matching_ids = [sid for sid, sess in self._sessions.items() if sess.record.worktree_id == worktree_id]
         for sid in matching_ids:
             self.terminate_session(sid)
 

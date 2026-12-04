@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from ..models import (
     Attachment,
+    ChatMessage,
     NotFoundError,
     PendingApproval,
     PermissionMode,
@@ -20,24 +21,30 @@ from ..models import (
     utc_now_iso,
 )
 from .common import (
-    _BaseChatAdapter,
     _build_claude_tool_use_meta,
     _build_context_usage,
     _compact_single_line,
-    _drain_stderr_stream,
+    _extract_claude_envelope_meta,
+    _extract_claude_parent_tool_use_id,
     _extract_reasoning_headline,
     _extract_text_blocks,
-    _finalize_pipe_process,
-    _iter_json_stream,
+    _format_turn_summary_content,
     _match_question_answers,
     _normalize_questions,
     _normalize_todos,
-    _spawn_pipe_process,
-    _stop_pipe_process,
+    _sum_claude_usage_tokens,
     _summarize_tool_call,
     _truncate_tool_output,
-    _write_json_line,
     build_orca_ctl_pointer,
+)
+from .process import (
+    _BaseChatAdapter,
+    _drain_stderr_stream,
+    _finalize_pipe_process,
+    _iter_json_stream,
+    _spawn_pipe_process,
+    _stop_pipe_process,
+    _write_json_line,
 )
 
 if TYPE_CHECKING:
@@ -45,11 +52,7 @@ if TYPE_CHECKING:
 
 
 class ClaudeStreamAdapter(_BaseChatAdapter):
-    def __init__(
-        self,
-        session: ChatSession,
-        env_overrides: Optional[Dict[str, str]] = None,
-    ) -> None:
+    def __init__(self, session: ChatSession, env_overrides: Optional[Dict[str, str]] = None) -> None:
         self._session = session
         self._env_overrides = dict(env_overrides or {})
         self._proc: Optional[subprocess.Popen[str]] = None
@@ -73,20 +76,22 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None and not self._stop_event.is_set()
 
+    def _reset_runtime_tracking_unlocked(self) -> None:
+        self._last_primary_usage.clear()
+        self._last_primary_model = ""
+        self._context_window = 0
+        self._task_to_tool_use_id.clear()
+        self._background_tool_use_ids.clear()
+        self._settled_background_tool_use_ids.clear()
+
     def _build_argv(self, resume_at_uuid: Optional[str] = None) -> List[str]:
         claude_bin = resolve_binary("claude")
         if not claude_bin:
             raise ValidationError("Executable not found on PATH: claude")
         rec = self._session.record
         argv = [
-            claude_bin,
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
+            claude_bin, "-p", "--input-format", "stream-json",
+            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         ]
         if rec.permission_mode == PermissionMode.FULL.value:
             argv.append("--dangerously-skip-permissions")
@@ -114,12 +119,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             return
         self._stop_event.clear()
         with self._state_lock:
-            self._last_primary_usage.clear()
-            self._last_primary_model = ""
-            self._context_window = 0
-            self._task_to_tool_use_id.clear()
-            self._background_tool_use_ids.clear()
-            self._settled_background_tool_use_ids.clear()
+            self._reset_runtime_tracking_unlocked()
         resume_at_uuid = self._session.consume_resume_at_uuid()
         argv = self._build_argv(resume_at_uuid=resume_at_uuid)
         try:
@@ -129,16 +129,9 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 self._session.set_resume_at_uuid(resume_at_uuid)
             raise ValidationError(f"Failed to launch claude: {exc}") from exc
 
-        self._reader_thread = threading.Thread(
-            target=self._read_stdout,
-            name=f"orca-claude-out-{self._session.record.id}",
-            daemon=True,
-        )
-        self._stderr_thread = threading.Thread(
-            target=self._read_stderr,
-            name=f"orca-claude-err-{self._session.record.id}",
-            daemon=True,
-        )
+        sid = self._session.record.id
+        self._reader_thread = threading.Thread(target=self._read_stdout, name=f"orca-claude-out-{sid}", daemon=True)
+        self._stderr_thread = threading.Thread(target=self._read_stderr, name=f"orca-claude-err-{sid}", daemon=True)
         self._reader_thread.start()
         self._stderr_thread.start()
 
@@ -152,11 +145,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             "Failed writing to claude stdin",
         )
 
-    def _build_user_content(
-        self,
-        text: str,
-        attachments: Optional[List[Attachment]] = None,
-    ) -> Any:
+    def _build_user_content(self, text: str, attachments: Optional[List[Attachment]] = None) -> Any:
         if not attachments:
             return text
         blocks: List[Dict[str, Any]] = []
@@ -166,25 +155,20 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                     raw = fh.read()
             except OSError as exc:
                 raise ValidationError(f"Attachment file unreadable: {att.id}") from exc
-            blocks.append(
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": att.media_type,
-                        "data": base64.b64encode(raw).decode("ascii"),
-                    },
-                }
-            )
+            blocks.append({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": att.media_type,
+                    "data": base64.b64encode(raw).decode("ascii"),
+                },
+            })
         if text:
             blocks.append({"type": "text", "text": text})
         return blocks
 
     def send_user_message(
-        self,
-        text: str,
-        user_msg_id: Optional[str] = None,
-        attachments: Optional[List[Attachment]] = None,
+        self, text: str, user_msg_id: Optional[str] = None, attachments: Optional[List[Attachment]] = None
     ) -> None:
         content = self._build_user_content(text, attachments)
         if not self.is_alive():
@@ -197,8 +181,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
 
     def steer(self, text: str, attachments: Optional[List[Attachment]] = None) -> None:
         self.validate_steer()
-        content = self._build_user_content(text, attachments)
-        self._write_line({"type": "user", "message": {"role": "user", "content": content}})
+        self._write_line({"type": "user", "message": {"role": "user", "content": self._build_user_content(text, attachments)}})
 
     def rewind(self, anchor: Optional[str] = None) -> bool:
         self.stop()
@@ -207,12 +190,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             self._turn_streamed.clear()
             self._tool_use_map.clear()
             self._approval_inputs.clear()
-            self._last_primary_usage.clear()
-            self._last_primary_model = ""
-            self._context_window = 0
-            self._task_to_tool_use_id.clear()
-            self._background_tool_use_ids.clear()
-            self._settled_background_tool_use_ids.clear()
+            self._reset_runtime_tracking_unlocked()
         self._session.set_resume_at_uuid(anchor)
         return True
 
@@ -250,28 +228,20 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             else:
                 resp_payload = {"behavior": "allow", "updatedInput": orig_input}
                 if decision == "allow_session" and suggestions:
-                    updated_perms: List[Dict[str, Any]] = []
-                    for item in suggestions:
-                        if not isinstance(item, dict):
-                            continue
-                        copied = dict(item)
-                        copied["destination"] = "session"
-                        updated_perms.append(copied)
+                    updated_perms = [
+                        {**item, "destination": "session"}
+                        for item in suggestions
+                        if isinstance(item, dict)
+                    ]
                     if updated_perms:
                         resp_payload["updatedPermissions"] = updated_perms
         else:
             resp_payload = {"behavior": "deny", "message": message or "Denied by user"}
 
-        self._write_line(
-            {
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": request_id,
-                    "response": resp_payload,
-                },
-            }
-        )
+        self._write_line({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": resp_payload},
+        })
         with self._state_lock:
             self._approval_inputs.pop(request_id, None)
         if (
@@ -280,16 +250,11 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             and self._session.record.permission_mode == PermissionMode.READ_ONLY.value
         ):
             try:
-                self._write_line(
-                    {
-                        "type": "control_request",
-                        "request_id": new_id(),
-                        "request": {
-                            "subtype": "set_permission_mode",
-                            "mode": "bypassPermissions",
-                        },
-                    }
-                )
+                self._write_line({
+                    "type": "control_request",
+                    "request_id": new_id(),
+                    "request": {"subtype": "set_permission_mode", "mode": "bypassPermissions"},
+                })
             except ValidationError:
                 pass
             self._session.update_record_fields(permission_mode=PermissionMode.FULL.value)
@@ -299,13 +264,11 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if proc is None or proc.poll() is not None:
             return
         try:
-            self._write_line(
-                {
-                    "type": "control_request",
-                    "request_id": new_id(),
-                    "request": {"subtype": "interrupt"},
-                }
-            )
+            self._write_line({
+                "type": "control_request",
+                "request_id": new_id(),
+                "request": {"subtype": "interrupt"},
+            })
             return
         except ValidationError:
             pass
@@ -328,9 +291,13 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if proc is not None:
             _drain_stderr_stream(proc.stderr, self._stderr_tail, self._state_lock)
 
-    def _extract_parent_tool_use_id(self, obj: Dict[str, Any]) -> str:
-        raw = obj.get("parent_tool_use_id") or obj.get("parentToolUseID")
-        return raw.strip() if isinstance(raw, str) and raw.strip() else ""
+    def _append_notice(
+        self, content: str, notice_kind: str, extra_meta: Optional[Dict[str, Any]] = None
+    ) -> None:
+        meta: Dict[str, Any] = {"notice_kind": notice_kind}
+        if extra_meta:
+            meta.update(extra_meta)
+        self._session.append_message(role="system", kind="notice", content=content, metadata=meta, status="done")
 
     def _finalize_open_streams(self, parent_id: Optional[str] = None) -> None:
         with self._state_lock:
@@ -343,7 +310,45 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         for blk in open_blocks:
             self._session.update_message(blk["msg_id"], content=blk["content"], status="done")
 
-    def _activity_for_claude_tool(self, tool_name: str) -> str:
+    def _record_stream_block(
+        self, block_key: Tuple[str, int], parent_id: str, kind: str, msg_id: str, content: str
+    ) -> Dict[str, Any]:
+        blk = {"msg_id": msg_id, "kind": kind, "content": content}
+        with self._state_lock:
+            self._stream_blocks[block_key] = blk
+            bucket = self._turn_streamed.setdefault(parent_id, {"text": [], "thinking": []})
+            bucket[kind].append(msg_id)
+        return blk
+
+    def _upsert_tool_use(
+        self,
+        tool_id: str,
+        tool_name: str,
+        tool_input: Dict[str, Any],
+        parent_id: str,
+        *,
+        uuid_str: str = "",
+        update_existing: bool = False,
+    ) -> None:
+        summary, meta, is_bg = _build_claude_tool_use_meta(
+            tool_id, tool_name, tool_input, self._session.record.cwd, parent_id=parent_id, uuid_str=uuid_str
+        )
+        with self._state_lock:
+            if is_bg:
+                self._background_tool_use_ids.add(tool_id)
+            existing_msg_id = self._tool_use_map.get(tool_id)
+        if existing_msg_id:
+            if update_existing:
+                self._session.update_message(existing_msg_id, content=summary, metadata=meta, status="running")
+            return
+        msg = self._session.append_message(
+            role="assistant", kind="tool_use", content=summary, metadata=meta, status="running"
+        )
+        with self._state_lock:
+            self._tool_use_map[tool_id] = msg.id
+
+    @staticmethod
+    def _activity_for_claude_tool(tool_name: str) -> str:
         if tool_name == "Bash":
             return "Running a command"
         if tool_name in ("Edit", "Write", "MultiEdit"):
@@ -360,7 +365,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         inner = obj.get("event")
         if not isinstance(inner, dict):
             return
-        parent_id = self._extract_parent_tool_use_id(obj)
+        parent_id = _extract_claude_parent_tool_use_id(obj)
         etype = inner.get("type")
         idx = int(inner.get("index", 0)) if isinstance(inner.get("index"), int) else 0
         block_key = (parent_id, idx)
@@ -378,39 +383,19 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                     self._session.update_message(prev_blk["msg_id"], content=prev_blk["content"], status="done")
                 initial = str(cb.get("text" if cb_type == "text" else "thinking") or "")
                 if cb_type == "thinking" and not parent_id:
-                    headline = _extract_reasoning_headline(initial)
-                    self._session.set_activity(headline or "Thinking...")
+                    self._session.set_activity(_extract_reasoning_headline(initial) or "Thinking...")
                 if initial.strip():
                     msg = self._session.append_message(
-                        role="assistant",
-                        kind=cb_type,
-                        content=initial,
-                        metadata=child_meta,
-                        status="streaming",
+                        role="assistant", kind=cb_type, content=initial, metadata=child_meta, status="streaming"
                     )
-                    with self._state_lock:
-                        self._stream_blocks[block_key] = {"msg_id": msg.id, "kind": cb_type, "content": initial}
-                        bucket = self._turn_streamed.setdefault(parent_id, {"text": [], "thinking": []})
-                        bucket[cb_type].append(msg.id)
+                    self._record_stream_block(block_key, parent_id, cb_type, msg.id, initial)
             elif cb_type == "tool_use":
                 tool_id = str(cb.get("id") or new_id())
                 tool_name = str(cb.get("name") or "tool")
                 tool_input = cb.get("input") if isinstance(cb.get("input"), dict) else {}
                 if not parent_id:
                     self._session.set_activity(self._activity_for_claude_tool(tool_name))
-                summary, meta, is_bg = _build_claude_tool_use_meta(
-                    tool_id, tool_name, tool_input, self._session.record.cwd, parent_id=parent_id
-                )
-                with self._state_lock:
-                    if is_bg:
-                        self._background_tool_use_ids.add(tool_id)
-                    existing_msg_id = self._tool_use_map.get(tool_id)
-                if not existing_msg_id:
-                    msg = self._session.append_message(
-                        role="assistant", kind="tool_use", content=summary, metadata=meta, status="running"
-                    )
-                    with self._state_lock:
-                        self._tool_use_map[tool_id] = msg.id
+                self._upsert_tool_use(tool_id, tool_name, tool_input, parent_id, update_existing=False)
         elif etype == "content_block_delta":
             delta = inner.get("delta")
             if not isinstance(delta, dict):
@@ -430,43 +415,33 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 if not chunk.strip():
                     return
                 msg = self._session.append_message(
-                    role="assistant",
-                    kind=kind,
-                    content="",
-                    metadata=child_meta,
-                    status="streaming",
+                    role="assistant", kind=kind, content="", metadata=child_meta, status="streaming"
                 )
-                blk = {"msg_id": msg.id, "kind": kind, "content": ""}
-                with self._state_lock:
-                    self._stream_blocks[block_key] = blk
-                    bucket = self._turn_streamed.setdefault(parent_id, {"text": [], "thinking": []})
-                    bucket[kind].append(msg.id)
+                blk = self._record_stream_block(block_key, parent_id, kind, msg.id, "")
             blk["content"] += chunk
             self._session.emit_message_delta(blk["msg_id"], "content", chunk, blk["content"])
             if dtype == "thinking_delta" and not parent_id:
-                headline = _extract_reasoning_headline(blk["content"])
-                self._session.set_activity(headline or "Thinking...")
+                self._session.set_activity(_extract_reasoning_headline(blk["content"]) or "Thinking...")
         elif etype == "content_block_stop":
             with self._state_lock:
                 blk = self._stream_blocks.pop(block_key, None)
             if blk is not None:
                 self._session.update_message(blk["msg_id"], content=blk["content"], status="done")
 
-    def _merge_assistant_meta(
-        self,
-        msg_id: str,
-        uuid_str: str,
-        parent_id: str,
-    ) -> Optional[Dict[str, Any]]:
+    def _update_streamed_assistant_block(
+        self, msg_id: str, text_val: str, uuid_str: str, parent_id: str
+    ) -> None:
         if not uuid_str and not parent_id:
-            return None
-        existing = self._session.store.get_chat_message(msg_id)
-        meta = dict(existing.metadata) if existing is not None else {}
-        if parent_id:
-            meta["parent_tool_use_id"] = parent_id
-        elif uuid_str:
-            meta["provider_uuid"] = uuid_str
-        return meta
+            self._session.update_message(msg_id, content=text_val, status="done")
+            return
+
+        def _apply_meta(meta: Dict[str, Any], _existing: ChatMessage) -> None:
+            if parent_id:
+                meta["parent_tool_use_id"] = parent_id
+            elif uuid_str:
+                meta["provider_uuid"] = uuid_str
+
+        self._session.patch_message_metadata(msg_id, _apply_meta, content=text_val, status="done")
 
     def _handle_assistant(self, obj: Dict[str, Any]) -> None:
         message = obj.get("message")
@@ -476,8 +451,8 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if not isinstance(blocks, list):
             return
 
-        parent_id = self._extract_parent_tool_use_id(obj)
-        is_sidechain = bool(obj.get("isSidechain") or parent_id)
+        parent_id, is_sidechain, uuid_str, raw_base_meta = _extract_claude_envelope_meta(obj, message)
+        base_meta: Optional[Dict[str, Any]] = raw_base_meta or None
         if not is_sidechain:
             raw_msg_model = message.get("model")
             if isinstance(raw_msg_model, str) and raw_msg_model.strip():
@@ -486,70 +461,38 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         raw_usage = message.get("usage")
         if not is_sidechain and isinstance(raw_usage, dict):
             msg_usage = dict(raw_usage)
-            used = (
-                int(msg_usage.get("input_tokens") or 0)
-                + int(msg_usage.get("cache_creation_input_tokens") or 0)
-                + int(msg_usage.get("cache_read_input_tokens") or 0)
-                + int(msg_usage.get("output_tokens") or 0)
-            )
+            used = _sum_claude_usage_tokens(msg_usage)
             with self._state_lock:
                 self._last_primary_usage = msg_usage
                 cw = self._context_window
             if cw > 0 and used > 0:
                 self._session.set_context_usage(_build_context_usage(used, cw))
-        raw_uuid = obj.get("uuid") or message.get("uuid")
-        uuid_str = "" if is_sidechain else (raw_uuid.strip() if isinstance(raw_uuid, str) and raw_uuid.strip() else "")
-        base_meta: Optional[Dict[str, Any]] = None
-        if parent_id:
-            base_meta = {"parent_tool_use_id": parent_id}
-        elif uuid_str:
-            base_meta = {"provider_uuid": uuid_str}
 
         self._finalize_open_streams(parent_id=parent_id)
         with self._state_lock:
             bucket = self._turn_streamed.pop(parent_id, {"text": [], "thinking": []})
-            streamed_text = list(bucket.get("text") or [])
-            streamed_thinking = list(bucket.get("thinking") or [])
+            streamed_by_kind = {
+                "text": list(bucket.get("text") or []),
+                "thinking": list(bucket.get("thinking") or []),
+            }
 
-        text_idx = 0
-        thinking_idx = 0
+        indices = {"text": 0, "thinking": 0}
         for block in blocks:
             if not isinstance(block, dict):
                 continue
             btype = block.get("type")
-            if btype == "thinking":
-                text_val = str(block.get("thinking") or "")
+            if btype in ("thinking", "text"):
+                text_val = str(block.get(btype) or "")
                 if not text_val.strip():
                     continue
-                if thinking_idx < len(streamed_thinking):
-                    msg_id = streamed_thinking[thinking_idx]
-                    thinking_idx += 1
-                    self._session.update_message(
-                        msg_id,
-                        content=text_val,
-                        metadata=self._merge_assistant_meta(msg_id, uuid_str, parent_id),
-                        status="done",
-                    )
+                streamed_ids = streamed_by_kind[btype]
+                if indices[btype] < len(streamed_ids):
+                    msg_id = streamed_ids[indices[btype]]
+                    indices[btype] += 1
+                    self._update_streamed_assistant_block(msg_id, text_val, uuid_str, parent_id)
                 else:
                     self._session.append_message(
-                        role="assistant", kind="thinking", content=text_val, metadata=base_meta, status="done"
-                    )
-            elif btype == "text":
-                text_val = str(block.get("text") or "")
-                if not text_val.strip():
-                    continue
-                if text_idx < len(streamed_text):
-                    msg_id = streamed_text[text_idx]
-                    text_idx += 1
-                    self._session.update_message(
-                        msg_id,
-                        content=text_val,
-                        metadata=self._merge_assistant_meta(msg_id, uuid_str, parent_id),
-                        status="done",
-                    )
-                else:
-                    self._session.append_message(
-                        role="assistant", kind="text", content=text_val, metadata=base_meta, status="done"
+                        role="assistant", kind=btype, content=text_val, metadata=base_meta, status="done"
                     )
             elif btype == "tool_use":
                 tool_id = str(block.get("id") or new_id())
@@ -557,28 +500,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
                 if tool_name == "TodoWrite" and not parent_id and isinstance(tool_input.get("todos"), list):
                     self._session.set_todos(_normalize_todos(tool_input["todos"]))
-                summary, meta, is_bg = _build_claude_tool_use_meta(
-                    tool_id,
-                    tool_name,
-                    tool_input,
-                    self._session.record.cwd,
-                    parent_id=parent_id,
-                    uuid_str=uuid_str,
-                )
-                with self._state_lock:
-                    if is_bg:
-                        self._background_tool_use_ids.add(tool_id)
-                    existing_msg_id = self._tool_use_map.get(tool_id)
-                if existing_msg_id:
-                    self._session.update_message(
-                        existing_msg_id, content=summary, metadata=meta, status="running"
-                    )
-                else:
-                    msg = self._session.append_message(
-                        role="assistant", kind="tool_use", content=summary, metadata=meta, status="running"
-                    )
-                    with self._state_lock:
-                        self._tool_use_map[tool_id] = msg.id
+                self._upsert_tool_use(tool_id, tool_name, tool_input, parent_id, uuid_str=uuid_str, update_existing=True)
 
     def _handle_user(self, obj: Dict[str, Any]) -> None:
         message = obj.get("message")
@@ -587,7 +509,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         blocks = message.get("content")
         if not isinstance(blocks, list):
             return
-        parent_id = self._extract_parent_tool_use_id(obj)
+        parent_id = _extract_claude_parent_tool_use_id(obj)
         for block in blocks:
             if not isinstance(block, dict) or block.get("type") != "tool_result":
                 continue
@@ -599,29 +521,30 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 is_bg = tool_use_id in self._background_tool_use_ids
                 is_settled_bg = tool_use_id in self._settled_background_tool_use_ids
             if target_msg_id:
-                existing = self._session.store.get_chat_message(target_msg_id)
-                meta = dict(existing.metadata) if existing is not None else {"tool_use_id": tool_use_id}
-                if is_settled_bg or (
-                    existing is not None
-                    and bool(meta.get("subagent_background"))
-                    and existing.status in ("done", "error")
-                ):
-                    meta["subagent_launch_note"] = output_text
-                    self._session.update_message(target_msg_id, metadata=meta)
-                elif is_bg and not is_error:
-                    meta["subagent_launch_note"] = output_text
-                    self._session.update_message(target_msg_id, metadata=meta, status="running")
-                else:
+                discard_bg = False
+
+                def _apply_result(meta: Dict[str, Any], existing: ChatMessage) -> Any:
+                    nonlocal discard_bg
+                    if is_settled_bg or (
+                        bool(meta.get("subagent_background")) and existing.status in ("done", "error")
+                    ):
+                        meta["subagent_launch_note"] = output_text
+                        return None
+                    if is_bg and not is_error:
+                        meta["subagent_launch_note"] = output_text
+                        return "running"
                     if is_bg:
-                        with self._state_lock:
-                            self._background_tool_use_ids.discard(tool_use_id)
+                        discard_bg = True
                     meta["output"] = output_text
                     meta["is_error"] = is_error
                     if truncated:
                         meta["output_truncated"] = True
-                    self._session.update_message(
-                        target_msg_id, metadata=meta, status="error" if is_error else "done"
-                    )
+                    return "error" if is_error else "done"
+
+                self._session.patch_message_metadata(target_msg_id, _apply_result)
+                if discard_bg:
+                    with self._state_lock:
+                        self._background_tool_use_ids.discard(tool_use_id)
             else:
                 res_meta: Dict[str, Any] = {"tool_use_id": tool_use_id, "is_error": is_error}
                 if truncated:
@@ -641,41 +564,29 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         req = obj.get("request")
         if not isinstance(req, dict) or str(req.get("subtype") or "") != "can_use_tool":
             return
-        parent_id = self._extract_parent_tool_use_id(obj) or self._extract_parent_tool_use_id(req)
+        parent_id = _extract_claude_parent_tool_use_id(obj) or _extract_claude_parent_tool_use_id(req)
         tool_name = str(req.get("tool_name") or req.get("toolName") or "tool")
         tool_input = req.get("input") if isinstance(req.get("input"), dict) else {}
         raw_suggestions = req.get("permission_suggestions")
         if raw_suggestions is None:
             raw_suggestions = req.get("permissionSuggestions")
-        suggestions = (
-            [dict(s) for s in raw_suggestions if isinstance(s, dict)]
-            if isinstance(raw_suggestions, list)
-            else []
-        )
+        suggestions = [dict(s) for s in raw_suggestions if isinstance(s, dict)] if isinstance(raw_suggestions, list) else []
 
-        kind = "approval"
-        questions: List[Dict[str, Any]] = []
-        plan_text = ""
+        kind, questions, plan_text = "approval", [], ""
         allow_session_supported = len(suggestions) > 0
-
+        suffix = " (Subagent)" if parent_id else ""
         if tool_name == "AskUserQuestion":
-            kind = "question"
+            kind, allow_session_supported = "question", False
             questions = _normalize_questions(tool_input.get("questions"))
-            allow_session_supported = False
-            title = "Question (Subagent)" if parent_id else "Question"
+            title = f"Question{suffix}"
             summary = questions[0]["question"] if questions else "Waiting for your answer"
         elif tool_name == "ExitPlanMode":
-            kind = "plan"
+            kind, allow_session_supported = "plan", False
             plan_text = str(tool_input.get("plan") or "")
-            allow_session_supported = False
-            title = "Review Plan (Subagent)" if parent_id else "Review Plan"
-            summary = (
-                _compact_single_line(plan_text, limit=100)
-                if plan_text.strip()
-                else "Approve implementation plan"
-            )
+            title = f"Review Plan{suffix}"
+            summary = _compact_single_line(plan_text, limit=100) if plan_text.strip() else "Approve implementation plan"
         else:
-            title = f"Approve {tool_name} (Subagent)" if parent_id else f"Approve {tool_name}"
+            title = f"Approve {tool_name}{suffix}"
             summary = _summarize_tool_call(tool_name, tool_input, cwd=self._session.record.cwd)
 
         with self._state_lock:
@@ -686,21 +597,22 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 "kind": kind,
                 "questions": questions,
             }
-        approval = PendingApproval(
-            request_id=request_id,
-            session_id=self._session.record.id,
-            tool_name=tool_name,
-            title=title,
-            summary=summary,
-            input=tool_input,
-            status="pending",
-            created_at=utc_now_iso(),
-            kind=kind,
-            questions=questions,
-            plan_text=plan_text,
-            allow_session_supported=allow_session_supported,
+        self._session.register_approval(
+            PendingApproval(
+                request_id=request_id,
+                session_id=self._session.record.id,
+                tool_name=tool_name,
+                title=title,
+                summary=summary,
+                input=tool_input,
+                status="pending",
+                created_at=utc_now_iso(),
+                kind=kind,
+                questions=questions,
+                plan_text=plan_text,
+                allow_session_supported=allow_session_supported,
+            )
         )
-        self._session.register_approval(approval)
 
     @staticmethod
     def _extract_context_window(model_usage: Dict[str, Any], candidates: Tuple[str, ...]) -> int:
@@ -714,12 +626,10 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             return re.sub(r"\[[^\]]*\]$", "", name).strip().lower()
 
         for key in candidates:
-            if not key:
-                continue
-            cw = _cw_of(model_usage.get(key))
-            if cw > 0:
-                return cw
-
+            if key:
+                cw = _cw_of(model_usage.get(key))
+                if cw > 0:
+                    return cw
         normalized_entries = [(_strip_suffix(str(k)), _cw_of(v)) for k, v in model_usage.items()]
         for key in candidates:
             norm = _strip_suffix(key)
@@ -729,13 +639,11 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 if cw > 0 and entry_key == norm:
                     return cw
             for entry_key, cw in normalized_entries:
-                if cw > 0 and (entry_key.startswith(f"claude-{norm}") or f"-{norm}-" in entry_key or entry_key.endswith(f"-{norm}")):
+                if cw > 0 and (
+                    entry_key.startswith(f"claude-{norm}") or f"-{norm}-" in entry_key or entry_key.endswith(f"-{norm}")
+                ):
                     return cw
-
-        for _, cw in normalized_entries:
-            if cw > 0:
-                return cw
-        return 0
+        return next((cw for _, cw in normalized_entries if cw > 0), 0)
 
     def _update_context_usage_from_result(self, obj: Dict[str, Any], usage: Dict[str, Any]) -> None:
         model_usage = obj.get("modelUsage") if isinstance(obj.get("modelUsage"), dict) else {}
@@ -756,13 +664,9 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             self._last_primary_usage = {}
         if ctx_window > 0:
             source_usage = primary_usage if primary_usage else usage
-            ctx_used = (
-                int(source_usage.get("input_tokens") or 0)
-                + int(source_usage.get("cache_creation_input_tokens") or 0)
-                + int(source_usage.get("cache_read_input_tokens") or 0)
-                + int(source_usage.get("output_tokens") or 0)
+            self._session.set_context_usage(
+                _build_context_usage(_sum_claude_usage_tokens(source_usage), ctx_window)
             )
-            self._session.set_context_usage(_build_context_usage(ctx_used, ctx_window))
 
     def _handle_result(self, obj: Dict[str, Any]) -> None:
         self._finalize_open_streams()
@@ -779,26 +683,16 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             err_clean = result_text.strip()
             last_msg = self._session.store.get_last_chat_message(self._session.record.id)
             if last_msg is None or last_msg.content.strip() != err_clean:
-                self._session.append_message(
-                    role="assistant", kind="error", content=err_clean, status="error"
-                )
+                self._session.append_message(role="assistant", kind="error", content=err_clean, status="error")
         duration_ms = obj.get("duration_ms")
         cost_usd = obj.get("total_cost_usd")
         if cost_usd is None:
             cost_usd = obj.get("cost_usd")
         usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
         self._update_context_usage_from_result(obj, usage)
-        parts: List[str] = []
-        if isinstance(duration_ms, (int, float)):
-            parts.append(f"{duration_ms / 1000.0:.2f}s")
-        if isinstance(cost_usd, (int, float)):
-            parts.append(f"${cost_usd:.4f}")
-        if is_interrupted:
-            summary_text = "Turn interrupted"
-        elif parts:
-            summary_text = " · ".join(parts)
-        else:
-            summary_text = "Turn failed" if is_error else "Turn completed"
+        summary_text = _format_turn_summary_content(
+            duration_ms, cost_usd, is_interrupted=is_interrupted, is_error=is_error
+        )
         summary_meta: Dict[str, Any] = {
             "duration_ms": duration_ms,
             "cost_usd": cost_usd,
@@ -808,15 +702,11 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             "is_error": is_error,
             "is_interrupted": is_interrupted,
         }
-        num_turns = obj.get("num_turns")
-        if isinstance(num_turns, int):
-            summary_meta["num_turns"] = num_turns
-        cache_read = usage.get("cache_read_input_tokens")
-        if isinstance(cache_read, int):
-            summary_meta["cache_read_input_tokens"] = cache_read
-        cache_creation = usage.get("cache_creation_input_tokens")
-        if isinstance(cache_creation, int):
-            summary_meta["cache_creation_input_tokens"] = cache_creation
+        if isinstance(obj.get("num_turns"), int):
+            summary_meta["num_turns"] = obj["num_turns"]
+        for tok_key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            if isinstance(usage.get(tok_key), int):
+                summary_meta[tok_key] = usage[tok_key]
         self._session.append_message(
             role="system",
             kind="turn_summary",
@@ -827,111 +717,93 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         self._session.clear_pending_approvals()
         self._session.set_status(SessionStatus.IDLE)
 
+    def _resolve_task_target(
+        self, obj: Dict[str, Any], *, register_bg: bool = False, settle: bool = False, skip_settled: bool = False
+    ) -> Tuple[str, Optional[str]]:
+        task_id = str(obj.get("task_id") or obj.get("taskId") or "").strip()
+        tool_use_id = str(obj.get("tool_use_id") or obj.get("toolUseId") or "").strip()
+        with self._state_lock:
+            if register_bg:
+                if task_id and tool_use_id:
+                    self._task_to_tool_use_id[task_id] = tool_use_id
+                if tool_use_id:
+                    self._background_tool_use_ids.add(tool_use_id)
+            else:
+                if not tool_use_id and task_id:
+                    tool_use_id = self._task_to_tool_use_id.get(task_id, "")
+                if settle and tool_use_id:
+                    self._background_tool_use_ids.discard(tool_use_id)
+                    self._settled_background_tool_use_ids.add(tool_use_id)
+            if skip_settled and tool_use_id and tool_use_id in self._settled_background_tool_use_ids:
+                return task_id, None
+            return task_id, self._tool_use_map.get(tool_use_id) if tool_use_id else None
+
     def _handle_system(self, obj: Dict[str, Any]) -> None:
         subtype = obj.get("subtype")
         if subtype == "init":
-            sid = obj.get("session_id")
-            model = obj.get("model")
+            sid, model = obj.get("session_id"), obj.get("model")
             self._session.update_provider_metadata(
                 provider_session_id=sid if isinstance(sid, str) else None,
                 resolved_model=model if isinstance(model, str) else None,
             )
         elif subtype == "compact_boundary":
-            self._session.append_message(
-                role="system",
-                kind="notice",
-                content="Context compacted",
-                metadata={"notice_kind": "compaction"},
-                status="done",
-            )
+            self._append_notice("Context compacted", "compaction")
         elif subtype == "api_retry":
             err_detail = str(obj.get("error") or obj.get("message") or "").strip()
-            attempt = obj.get("attempt")
-            max_retries = obj.get("max_retries")
+            attempt, max_retries = obj.get("attempt"), obj.get("max_retries")
             if isinstance(attempt, int) and isinstance(max_retries, int):
                 prefix = f"API retry ({attempt}/{max_retries})"
             elif isinstance(attempt, int):
                 prefix = f"API retry #{attempt}"
             else:
                 prefix = "Retrying API request"
-            retry_msg = f"{prefix}: {err_detail}" if err_detail else prefix
-            self._session.append_message(
-                role="system",
-                kind="notice",
-                content=retry_msg,
-                metadata={"notice_kind": "retry"},
-                status="done",
-            )
+            self._append_notice(f"{prefix}: {err_detail}" if err_detail else prefix, "retry")
         elif subtype == "task_started":
-            task_id = str(obj.get("task_id") or obj.get("taskId") or "").strip()
-            tool_use_id = str(obj.get("tool_use_id") or obj.get("toolUseId") or "").strip()
-            with self._state_lock:
-                if task_id and tool_use_id:
-                    self._task_to_tool_use_id[task_id] = tool_use_id
-                if tool_use_id:
-                    self._background_tool_use_ids.add(tool_use_id)
-                msg_id = self._tool_use_map.get(tool_use_id) if tool_use_id else None
+            task_id, msg_id = self._resolve_task_target(obj, register_bg=True)
             if msg_id:
-                existing = self._session.store.get_chat_message(msg_id)
-                if existing is not None and existing.status not in ("done", "error"):
-                    meta = dict(existing.metadata)
+                def _on_started(meta: Dict[str, Any], existing: ChatMessage) -> Any:
+                    if existing.status in ("done", "error"):
+                        return False
                     if task_id:
                         meta["subagent_task_id"] = task_id
                     meta["subagent_background"] = True
-                    self._session.update_message(msg_id, metadata=meta, status="running")
+                    return "running"
+
+                self._session.patch_message_metadata(msg_id, _on_started)
         elif subtype in ("task_progress", "task_updated"):
-            task_id = str(obj.get("task_id") or obj.get("taskId") or "").strip()
-            tool_use_id = str(obj.get("tool_use_id") or obj.get("toolUseId") or "").strip()
-            with self._state_lock:
-                if not tool_use_id and task_id:
-                    tool_use_id = self._task_to_tool_use_id.get(task_id, "")
-                already_settled = bool(tool_use_id and tool_use_id in self._settled_background_tool_use_ids)
-                msg_id = self._tool_use_map.get(tool_use_id) if tool_use_id else None
-            if msg_id and not already_settled:
+            _, msg_id = self._resolve_task_target(obj, skip_settled=True)
+            if msg_id:
                 patch = obj.get("patch") if isinstance(obj.get("patch"), dict) else {}
                 raw_op = (
-                    obj.get("description")
-                    or obj.get("summary")
-                    or obj.get("last_tool_name")
-                    or obj.get("lastToolName")
-                    or patch.get("description")
-                    or patch.get("summary")
-                    or patch.get("last_tool_name")
-                    or patch.get("lastToolName")
-                    or ""
+                    obj.get("description") or obj.get("summary")
+                    or obj.get("last_tool_name") or obj.get("lastToolName")
+                    or patch.get("description") or patch.get("summary")
+                    or patch.get("last_tool_name") or patch.get("lastToolName") or ""
                 )
                 op_text = _compact_single_line(raw_op, limit=90)
-                existing = self._session.store.get_chat_message(msg_id)
-                if existing is not None and existing.status not in ("done", "error"):
-                    meta = dict(existing.metadata)
+
+                def _on_progress(meta: Dict[str, Any], existing: ChatMessage) -> Any:
+                    if existing.status in ("done", "error"):
+                        return False
                     if op_text:
                         meta["subagent_current_op"] = op_text
-                    self._session.update_message(msg_id, metadata=meta, status="running")
+                    return "running"
+
+                self._session.patch_message_metadata(msg_id, _on_progress)
         elif subtype == "task_notification":
-            task_id = str(obj.get("task_id") or obj.get("taskId") or "").strip()
-            tool_use_id = str(obj.get("tool_use_id") or obj.get("toolUseId") or "").strip()
-            with self._state_lock:
-                if not tool_use_id and task_id:
-                    tool_use_id = self._task_to_tool_use_id.get(task_id, "")
-                if tool_use_id:
-                    self._background_tool_use_ids.discard(tool_use_id)
-                    self._settled_background_tool_use_ids.add(tool_use_id)
-                msg_id = self._tool_use_map.get(tool_use_id) if tool_use_id else None
+            _, msg_id = self._resolve_task_target(obj, settle=True)
             if msg_id:
-                existing = self._session.store.get_chat_message(msg_id)
-                if existing is not None:
-                    raw_status = str(obj.get("status") or "").strip().lower()
-                    settled_status = "error" if raw_status == "failed" else "done"
-                    raw_out = obj.get("result")
-                    if raw_out is None:
-                        raw_out = obj.get("output")
-                    if raw_out is None:
-                        raw_out = obj.get("summary")
-                    out_str = raw_out if isinstance(raw_out, str) else _extract_text_blocks(raw_out)
-                    capped_out, truncated = _truncate_tool_output(out_str or "")
-                    summary_src = obj.get("summary") or out_str or ""
-                    last_msg = _compact_single_line(summary_src, limit=120)
-                    meta = dict(existing.metadata)
+                settled_status = "error" if str(obj.get("status") or "").strip().lower() == "failed" else "done"
+                raw_out = obj.get("result")
+                if raw_out is None:
+                    raw_out = obj.get("output")
+                if raw_out is None:
+                    raw_out = obj.get("summary")
+                out_str = raw_out if isinstance(raw_out, str) else _extract_text_blocks(raw_out)
+                capped_out, truncated = _truncate_tool_output(out_str or "")
+                last_msg = _compact_single_line(obj.get("summary") or out_str or "", limit=120)
+
+                def _on_done(meta: Dict[str, Any], _existing: ChatMessage) -> Any:
                     meta["subagent_background"] = True
                     meta["subagent_current_op"] = ""
                     meta["is_error"] = settled_status == "error"
@@ -941,7 +813,9 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                             meta["output_truncated"] = True
                     if last_msg:
                         meta["subagent_last_message"] = last_msg
-                    self._session.update_message(msg_id, metadata=meta, status=settled_status)
+                    return settled_status
+
+                self._session.patch_message_metadata(msg_id, _on_done)
         elif subtype == "status":
             st_val = str(obj.get("status") or "").strip().lower()
             if st_val == "compacting":
@@ -954,8 +828,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if etype == "system":
             self._handle_system(obj)
         elif etype == "tool_progress":
-            parent_id = self._extract_parent_tool_use_id(obj)
-            if not obj.get("isSidechain") and not parent_id:
+            if not obj.get("isSidechain") and not _extract_claude_parent_tool_use_id(obj):
                 tname = str(obj.get("tool_name") or obj.get("toolName") or "").strip()
                 if tname:
                     self._session.set_activity(f"Running {tname}...")
@@ -967,16 +840,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
                 return
             if not rl_msg:
                 rl_msg = f"Rate limit: {rl_status}" if rl_status else "Rate limit notice"
-            rl_meta: Dict[str, Any] = {"notice_kind": "rate_limit"}
-            if info:
-                rl_meta["rate_limit_info"] = info
-            self._session.append_message(
-                role="system",
-                kind="notice",
-                content=rl_msg,
-                metadata=rl_meta,
-                status="done",
-            )
+            self._append_notice(rl_msg, "rate_limit", {"rate_limit_info": info} if info else None)
         elif etype == "stream_event":
             self._handle_stream_event(obj)
         elif etype == "assistant":
@@ -998,12 +862,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         finally:
             self._finalize_open_streams()
             exit_code, err_text = _finalize_pipe_process(
-                proc,
-                self._write_lock,
-                self._stop_event,
-                self._stderr_thread,
-                self._state_lock,
-                self._stderr_tail,
+                proc, self._write_lock, self._stop_event, self._stderr_thread, self._state_lock, self._stderr_tail
             )
             if not self._stop_event.is_set():
                 self._session.on_adapter_exit(self, exit_code, err_text)

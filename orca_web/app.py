@@ -172,6 +172,7 @@ class OrcaApp:
             on_session_updated=self.broadcast_session_updated,
             control_env_provider=self.build_agent_control_env,
             orca_ctl_enabled_provider=self.is_orca_ctl_enabled,
+            attachments=self.attachments,
         )
 
     @property
@@ -597,8 +598,6 @@ class OrcaApp:
             sid,
             turn_message_id=turn_message_id,
             title=title,
-            clone_attachment=self.clone_attachment_for_session,
-            cleanup_attachments=self.cleanup_session_attachments,
         )
         self.broadcast_sessions_changed()
         return result
