@@ -9,14 +9,14 @@
 <h1 align="center">Orca Lite</h1>
 
 <p align="center">
-  <strong>离线、零依赖的原生 Claude Code 与 Codex CLI Web Agent IDE。</strong>
+  <strong>离线、零依赖的 Claude Code 与 Codex Web Agent IDE。</strong>
 </p>
 
 <p align="center">
   <a href="README.md">English</a> | 简体中文
 </p>
 
-用于在隔离内网 Linux、WSL 和 macOS 环境中并行驱动原生 Claude Code 与 Codex CLI 会话，并集成 Git Worktree、Diff 审阅、代码浏览与伴生 Shell 终端。后端仅使用 Python 3.8+ 标准库，前端采用免构建的原生 ES 模块。灵感来自 [stablyai/orca](https://github.com/stablyai/orca)。
+用于在隔离内网 Linux、WSL 和 macOS 环境中并行运行原生 Claude Code 与 Codex 对话会话，并集成 Git Worktree、Diff 审阅、代码浏览与伴生 Shell 终端。后端仅使用 Python 3.8+ 标准库，前端采用免构建的原生 ES 模块。灵感来自 [stablyai/orca](https://github.com/stablyai/orca)。
 
 | 暗色主题（Dark） | 亮色主题（Light） |
 | :---: | :---: |
@@ -26,7 +26,7 @@
 
 - **原生 Agent 协议直连，不做 Prompt 包装**
   - **Claude Code**：直连双向 stream-json 协议，支持流式 Markdown、图片附件（粘贴、拖拽、文件选择、灯箱预览）、可折叠思考过程与回合耗时汇总、可展开工具卡片（`Read` / `Edit` / `Bash`）、交互式审批与问答卡片、两档权限模式（`Full Access` / `Read Only`）、回合中 **Steer**、确认式 **Rewind**、回合末 **Fork**，以及动态模型与推理强度切换。
-  - **Codex CLI**：直连 `codex app-server` JSON-RPC 2.0（自动兼容回退到 `codex exec --json`），支持流式输出、原生图片附件、工具与子 Agent 卡片、交互式审批、回合中 **Steer**、确认式 **Rewind**、回合末 **Fork**，以及动态模型与推理强度切换。
+  - **Codex**：直连 `codex app-server` JSON-RPC 2.0（自动兼容回退到 `codex exec --json`），支持流式输出、原生图片附件、工具与子 Agent 卡片、交互式审批、回合中 **Steer**、确认式 **Rewind**、回合末 **Fork**，以及动态模型与推理强度切换。
   - **伴生 Shell 终端**：在聊天与代码查看标签页旁直接打开 `Shell`（`bash` / `zsh` / `fish`）或 `+ Custom` 自定义命令终端，自动优先使用 `tmux` 持久化，无 `tmux` 时回退到直连 PTY。
 - **100% 动态发现，零硬编码模型或命令**：直接探测本机已安装的 `claude` / `codex` CLI、本地配置与网关环境变量，动态加载模型列表、推理强度、`/` 斜杠命令与 `$` 技能；同时支持手输内网自定义模型 ID。
 - **三栏 Worktree IDE 布局**：支持多仓库与多 Git Worktree 管理、`Single` / `Split 2` / `Grid 4` 分屏、可横向滚动的标签栏、离线语法高亮代码浏览器（支持选中行发送 `@file:L10-L24` 到对话、在线保存并对大文件自动只读保护），以及右侧 Unified Diff / Stage / Commit 面板。
@@ -104,7 +104,7 @@ orca-ctl status <session_id>
 orca-lite/
 ├── orca_lite.py          # CLI 启动入口
 ├── orca_lite/            # 纯 Python 3.8+ 标准库后端（HTTP/WS、SQLite、Git、文件、PTY）
-│   └── chat/             # 原生 Claude Code 与 Codex CLI 适配器、动态发现与历史导入
+│   └── chat/             # 原生 Claude Code 与 Codex 适配器、动态发现与历史导入
 ├── static/               # 免构建离线前端（原生 ES 模块、SVG 图标精灵表）
 │   ├── css/              # 按功能拆分的样式表
 │   └── vendor/           # 本地打包的 xterm.js、KaTeX、Mermaid
