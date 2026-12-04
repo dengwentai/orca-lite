@@ -4034,12 +4034,6 @@ button.chat-sender-badge.is-clickable:focus-visible {
   border: 1px solid var(--border);
 }
 
-.chat-exit-badge.is-ok {
-  color: var(--green);
-  background: var(--green-bg);
-  border-color: var(--green);
-}
-
 .chat-exit-badge.is-err {
   color: var(--red);
   background: var(--red-bg);
