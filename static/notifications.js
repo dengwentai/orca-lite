@@ -290,7 +290,10 @@ export function createNotificationsController({ state, dom, callbacks }) {
     );
     const unreadDone = getUnreadDoneEntries();
     const working = allSessions
-      .filter(({ session }) => !session.archived && session.status === "running")
+      .filter(
+        ({ session }) =>
+          session.mode === "chat" && !session.archived && session.status === "running"
+      )
       .sort((a, b) =>
         String(b.session.updated_at || b.session.created_at || "").localeCompare(
           String(a.session.updated_at || a.session.created_at || "")
