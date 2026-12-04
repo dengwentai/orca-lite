@@ -9,7 +9,7 @@
 <h1 align="center">Orca Lite</h1>
 
 <p align="center">
-  <strong>离线、零依赖的 Claude Code 与 Codex Web Agent IDE。</strong>
+  <strong>离线、零依赖的 Claude Code 与 Codex Agentic Web IDE。</strong>
 </p>
 
 <p align="center">
@@ -27,8 +27,8 @@
 - **原生 Agent 协议直连，不做 Prompt 包装**
   - **Claude Code**：直连双向 stream-json 协议，支持流式 Markdown、图片附件（粘贴、拖拽、文件选择、灯箱预览）、可折叠思考过程与回合耗时汇总、可展开工具卡片（`Read` / `Edit` / `Bash`）、交互式审批与问答卡片、两档权限模式（`Full Access` / `Read Only`）、回合中 **Steer**、确认式 **Rewind**、回合末 **Fork**，以及动态模型与推理强度切换。
   - **Codex**：直连 `codex app-server` JSON-RPC 2.0（自动兼容回退到 `codex exec --json`），支持流式输出、原生图片附件、工具与子 Agent 卡片、交互式审批、回合中 **Steer**、确认式 **Rewind**、回合末 **Fork**，以及动态模型与推理强度切换。
-  - **伴生 Shell 终端**：在聊天与代码查看标签页旁直接打开 `Shell`（`bash` / `zsh` / `fish`）或 `+ Custom` 自定义命令终端，自动优先使用 `tmux` 持久化，无 `tmux` 时回退到直连 PTY。
-- **100% 动态发现，零硬编码模型或命令**：直接探测本机已安装的 `claude` / `codex` CLI、本地配置与网关环境变量，动态加载模型列表、推理强度、`/` 斜杠命令与 `$` 技能；同时支持手输内网自定义模型 ID。
+  - **伴生 Shell 终端**：在聊天与代码查看标签页旁直接打开 `Shell`（本机默认 POSIX Shell）或 `+ Custom` 自定义命令终端，自动优先使用 `tmux` 持久化，无 `tmux` 时回退到直连 PTY。
+- **100% 动态发现，零硬编码模型或命令**：直接探测本机已安装的 `claude` 与 `codex` 可执行程序、本地配置与网关环境变量，动态加载模型列表、推理强度、`/` 斜杠命令与 `$` 技能；同时支持手输内网自定义模型 ID。
 - **三栏 Worktree IDE 布局**：支持多仓库与多 Git Worktree 管理、`Single` / `Split 2` / `Grid 4` 分屏、可横向滚动的标签栏、离线语法高亮代码浏览器（支持选中行发送 `@file:L10-L24` 到对话、在线保存并对大文件自动只读保护），以及右侧 Unified Diff / Stage / Commit 面板。
 - **清晰的会话历史与后台提醒**：按首条提示词自动生成标题，支持侧边栏内联重命名与直接关闭，自动折叠已完成回合的中间工具步骤，提供回合锚点导航条，对后台完成的会话弹出未读 `Done` 提醒，并支持导入本地 Claude 与 Codex 历史对话。
 - **完全离线的 KaTeX 与 Mermaid**：支持行内与块级 LaTeX 公式（`$...$`、`$$...$$`、`\(...\)`、`\[...\]`）且不会误解析 `$4/$20` 类价格文本；支持离线渲染 `mermaid` 图表，跟随 Dark/Light 主题同步并支持源码/图表切换。
@@ -36,7 +36,7 @@
 
 ## 快速上手
 
-运行环境要求：Python 3.8+、`git`，以及至少一个已安装的 CLI（`claude`、`codex` 或 POSIX Shell）。
+运行环境要求：Python 3.8+、`git`，以及至少一个受支持的工具（`claude`、`codex` 或 POSIX Shell）。
 
 ```bash
 git clone https://github.com/dengwentai/orca-lite.git

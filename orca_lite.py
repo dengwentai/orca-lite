@@ -13,7 +13,7 @@ from orca_lite.server import OrcaApp, OrcaHTTPServer
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Orca Lite — Offline Web ADE for Native Coding Agents")
+    parser = argparse.ArgumentParser(description="Orca Lite — Offline Agentic IDE for Claude Code and Codex")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     parser.add_argument("--token", default=None, help="Auth token (or ORCA_LITE_TOKEN env)")

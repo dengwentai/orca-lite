@@ -9,7 +9,7 @@
 <h1 align="center">Orca Lite</h1>
 
 <p align="center">
-  <strong>Offline, zero-dependency web IDE for Claude Code and Codex.</strong>
+  <strong>Offline, zero-dependency Agentic Web IDE for Claude Code and Codex.</strong>
 </p>
 
 <p align="center">
@@ -27,8 +27,8 @@ Run structured Claude Code and Codex chat sessions side by side with Git worktre
 - **Native agent protocols without prompt wrapping**
   - **Claude Code**: Uses bidirectional stream-json protocol with streaming Markdown, image attachments (paste, drag-and-drop, picker, lightbox), collapsible thinking and turn summaries, expandable tool cards (`Read`, `Edit`, `Bash`), interactive approval and question cards, two-tier permission modes (`Full Access` and `Read Only`), mid-turn steer, confirmed rewind, turn-end fork, and dynamic model and reasoning-effort switching.
   - **Codex**: Uses `codex app-server` JSON-RPC 2.0 (with fallback to `codex exec --json`) with streaming output, native image attachments, tool and subagent cards, interactive approvals, mid-turn steer, confirmed rewind, turn-end fork, and dynamic model and reasoning-effort switching.
-  - **Companion shell terminals**: Runs `Shell` (`bash`, `zsh`, `fish`) or `+ Custom` commands backed by `tmux` (when installed) or direct PTY alongside Chat and Code Viewer tabs.
-- **Dynamic discovery with zero hardcoded presets**: Queries installed `claude` and `codex` CLIs, local CLI configs, and gateway environment variables for models, reasoning-effort levels, `/` slash commands, and `$` skills. Includes a custom model ID input for internal gateways.
+  - **Companion shell terminals**: Runs `Shell` (your default POSIX shell) or `+ Custom` commands backed by `tmux` (when installed) or direct PTY alongside Chat and Code Viewer tabs.
+- **Dynamic discovery with zero hardcoded presets**: Queries installed `claude` and `codex` executables, local configs, and gateway environment variables for models, reasoning-effort levels, `/` slash commands, and `$` skills. Includes a custom model ID input for internal gateways.
 - **Three-pane worktree IDE**: Manages multiple repositories and Git worktrees, `Single` / `Split 2` / `Grid 4` layouts, scrollable session and file tabs, syntax-highlighted Code Viewer with `@file:L10-L24` chat mentions, inline file editing (with read-only protection for large files), and unified Diff / Stage / Commit inspection.
 - **Readable history and background tracking**: Auto-titles sessions from the first prompt, supports inline rename and direct sidebar close, folds completed turn steps into one-line toggles, provides a turn anchor rail, flags finished background sessions as unread `Done` alerts, and imports existing local Claude and Codex session transcripts.
 - **Offline KaTeX and Mermaid**: Renders inline and display LaTeX (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) without mangling currency such as `$4/$20`, and renders `mermaid` code fences offline with Dark/Light synchronization and Source/Diagram toggle.
@@ -36,7 +36,7 @@ Run structured Claude Code and Codex chat sessions side by side with Git worktre
 
 ## Quickstart
 
-Requirements: Python 3.8+, `git`, and at least one supported CLI (`claude`, `codex`, or a POSIX shell).
+Requirements: Python 3.8+, `git`, and at least one supported tool (`claude`, `codex`, or a POSIX shell).
 
 ```bash
 git clone https://github.com/dengwentai/orca-lite.git
