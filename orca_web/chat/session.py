@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 import json
 import os
 import threading
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from ..models import (
     CHAT_AGENT_TYPES,
@@ -32,7 +33,7 @@ from ..models import (
     validate_reasoning_effort,
 )
 from ..store import Store
-from ..websocket import WebSocketConnection
+from ..websocket import WebSocketConnection, broadcast_json, close_all_sockets
 from .claude_adapter import ClaudeStreamAdapter
 from .codex_adapter import CodexAppServerAdapter, CodexExecAdapter, fork_codex_thread
 from .common import (
@@ -182,20 +183,23 @@ class ChatSession:
         with self._broadcast_lock:
             with self._lock:
                 targets = list(self._subscribers)
-            dead: Set[WebSocketConnection] = set()
-            for ws in targets:
-                if not ws.send_json(payload):
-                    dead.add(ws)
-            if dead:
-                with self._lock:
-                    self._subscribers.difference_update(dead)
+            broadcast_json(targets, payload, self._subscribers, self._lock)
 
-    def _close_subscribers(self, code: int = 1000) -> None:
-        with self._lock:
-            targets = list(self._subscribers)
-            self._subscribers.clear()
-        for ws in targets:
-            ws.close(code)
+    @contextmanager
+    def fork_context(self) -> Iterator[Tuple[SessionRecord, Dict[str, str], bool, str]]:
+        with self._adapter_lifecycle_lock:
+            with self._lock:
+                if self.status == SessionStatus.EXITED:
+                    raise ConflictError("Chat session has been terminated")
+                if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
+                    raise ConflictError("Stop the active turn before forking")
+                snapshot = (
+                    self.record,
+                    dict(self._env_overrides),
+                    self._use_codex_exec_fallback,
+                    (self._resume_at_uuid or "").strip(),
+                )
+            yield snapshot
 
     def set_status(self, new_status: SessionStatus, exit_code: Optional[int] = None) -> None:
         changed = False
@@ -815,7 +819,7 @@ class ChatSession:
             exit_code = adapter.stop() if adapter is not None else None
             self.clear_pending_approvals()
             self.set_status(SessionStatus.EXITED, exit_code=exit_code)
-            self._close_subscribers(close_code)
+            close_all_sockets(self._subscribers, self._lock, close_code)
 
 
 class ChatManager:
@@ -990,16 +994,7 @@ class ChatManager:
         cleanup_attachments: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         parent = self.get_or_load(session_id)
-        with parent._adapter_lifecycle_lock:
-            with parent._lock:
-                if parent.status == SessionStatus.EXITED:
-                    raise ConflictError("Chat session has been terminated")
-                if parent.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
-                    raise ConflictError("Stop the active turn before forking")
-                parent_rec = parent.record
-                parent_env = dict(parent._env_overrides)
-                use_codex_exec_fallback = parent._use_codex_exec_fallback
-                parent_resume_at_uuid = (parent._resume_at_uuid or "").strip()
+        with parent.fork_context() as (parent_rec, parent_env, use_codex_exec_fallback, parent_resume_at_uuid):
 
             all_msgs = self._store.list_chat_messages(parent_rec.id)
             clean_turn_msg_id = turn_message_id.strip() if isinstance(turn_message_id, str) else ""

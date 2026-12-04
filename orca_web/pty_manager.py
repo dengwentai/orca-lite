@@ -32,7 +32,7 @@ from .models import (
     utc_now_iso,
     validate_env_overrides,
 )
-from .websocket import WebSocketConnection
+from .websocket import WebSocketConnection, broadcast_json, close_all_sockets
 
 SCROLLBACK_LIMIT = 131072
 DEFAULT_IDLE_THRESHOLD = 2.5
@@ -274,21 +274,12 @@ class PtySession:
         with self._lock:
             self.subscribers.discard(ws)
 
-    def _send_to_targets(self, targets: List[WebSocketConnection], message: Dict[str, Any]) -> None:
-        dead: Set[WebSocketConnection] = set()
-        for ws in targets:
-            if not ws.send_json(message):
-                dead.add(ws)
-        if dead:
-            with self._lock:
-                self.subscribers.difference_update(dead)
-
-    def _close_subscribers(self, code: int = 1000) -> None:
+    def update_record(self, record: SessionRecord) -> None:
         with self._lock:
-            targets = list(self.subscribers)
-            self.subscribers.clear()
-        for ws in targets:
-            ws.close(code)
+            self.record = record
+
+    def _send_to_targets(self, targets: List[WebSocketConnection], message: Dict[str, Any]) -> None:
+        broadcast_json(targets, message, self.subscribers, self._lock)
 
     def _handle_output(self, chunk: bytes) -> None:
         status_changed = False
@@ -403,7 +394,7 @@ class PtySession:
                 )
         if emit and self._on_status_change is not None:
             self._on_status_change(self.record.id, self.record.worktree_id, SessionStatus.EXITED, exit_code)
-        self._close_subscribers(close_code)
+        close_all_sockets(self.subscribers, self._lock, close_code)
 
     def _read_loop(self) -> None:
         while not self._stop_event.is_set():

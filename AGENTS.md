@@ -16,5 +16,6 @@
 - **No Hardcoding / Hallucinations**: Never hardcode model names, reasoning effort presets, or CLI slash command lists—always discover them dynamically from the installed CLIs and local configs.
 
 ## Verification Commands
+- Hygiene gate: `python3 scripts/check.py` (must pass in <1s with zero issues).
 - Unit tests: `python3 -W default -m unittest discover -s tests -v` (must pass with zero `ResourceWarning`s).
 - Local E2E / manual testing: run against a temporary port and temporary `--db /tmp/...` so the live running instance and `~/.orca-web/orca.db` remain untouched until changes are merged to `main`.

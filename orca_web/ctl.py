@@ -18,23 +18,14 @@ _READABLE_STATUS_ROLES = frozenset({"user", "assistant", "system"})
 _SAFETY_NOTE = (
     "Safety: Only dispatch, send, or create worktrees when aligned with the user's request."
 )
-_ROOT_EPILOG = (
-    "Examples:\n"
-    "  orca-ctl repos\n"
+_DISPATCH_EXAMPLES = (
     "  orca-ctl dispatch --new-worktree fix-auth --agent codex \\\n"
     "    --prompt \"Fix token refresh race condition and add regression tests\"\n"
     "  orca-ctl dispatch --repo web-ui --worktree main --agent claude \\\n"
     "    --prompt \"Update login error banner to match backend-api 401 payload\"\n"
-    f"\n{_SAFETY_NOTE}"
 )
-_DISPATCH_EPILOG = (
-    "Examples:\n"
-    "  orca-ctl dispatch --new-worktree fix-auth --agent codex \\\n"
-    "    --prompt \"Fix token refresh race condition and add regression tests\"\n"
-    "  orca-ctl dispatch --repo web-ui --worktree main --agent claude \\\n"
-    "    --prompt \"Update login error banner to match backend-api 401 payload\"\n"
-    f"\n{_SAFETY_NOTE}"
-)
+_ROOT_EPILOG = f"Examples:\n  orca-ctl repos\n{_DISPATCH_EXAMPLES}\n{_SAFETY_NOTE}"
+_DISPATCH_EPILOG = f"Examples:\n{_DISPATCH_EXAMPLES}\n{_SAFETY_NOTE}"
 
 
 class CtlError(Exception):
@@ -135,22 +126,18 @@ def _read_prompt(prompt: Optional[str], prompt_file: Optional[str]) -> str:
 
 def _resolve_repo_from_list(repos: List[Dict[str, Any]], repo_ref: str) -> Dict[str, Any]:
     avail = ", ".join(str(r.get("name") or "") for r in repos) if repos else "(none)"
-    for r in repos:
-        if r.get("id") == repo_ref:
-            return r
-    exact = [r for r in repos if r.get("name") == repo_ref]
-    if len(exact) == 1:
-        return exact[0]
-    if len(exact) > 1:
-        ids = ", ".join(f"{r.get('name')} ({r.get('id')})" for r in exact)
-        raise CtlError(f"Ambiguous repository '{repo_ref}': {ids}. Available repos: {avail}")
     lower = repo_ref.lower()
-    ci = [r for r in repos if str(r.get("name") or "").lower() == lower]
-    if len(ci) == 1:
-        return ci[0]
-    if len(ci) > 1:
-        ids = ", ".join(f"{r.get('name')} ({r.get('id')})" for r in ci)
-        raise CtlError(f"Ambiguous repository '{repo_ref}': {ids}. Available repos: {avail}")
+    for predicate in (
+        lambda r: r.get("id") == repo_ref,
+        lambda r: r.get("name") == repo_ref,
+        lambda r: str(r.get("name") or "").lower() == lower,
+    ):
+        matches = [r for r in repos if predicate(r)]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            ids = ", ".join(f"{r.get('name')} ({r.get('id')})" for r in matches)
+            raise CtlError(f"Ambiguous repository '{repo_ref}': {ids}. Available repos: {avail}")
     raise CtlError(f"Repository not found: '{repo_ref}'. Available repos: {avail}")
 
 
