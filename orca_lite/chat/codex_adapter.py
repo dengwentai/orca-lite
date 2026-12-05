@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import signal
@@ -64,6 +65,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self._thread_id: str = session.record.provider_session_id
         self._turn_id: Optional[str] = None
         self._active_user_msg_id: Optional[str] = None
+        self._active_turn_token: Optional[object] = None
         self._item_msgs: Dict[str, Dict[str, Any]] = {}
         self._child_item_keys: Set[str] = set()
         self._subagents = _CodexSubagentRegistry()
@@ -99,13 +101,21 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 base_params["config"] = ctl_cfg
         return base_params
 
-    def _write_json(self, obj: Dict[str, Any]) -> None:
+    def _write_json(self, obj: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
         _write_json_line(
             self._write_lock, self._proc, obj, _AppServerUnavailableError,
             "codex app-server is not running", "Failed writing to codex app-server",
+            timeout=timeout,
         )
 
-    def _rpc_call(self, method: str, params: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
+    def _rpc_call(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        timeout: float = 10.0,
+        *,
+        write_timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
         ev = threading.Event()
         box: Dict[str, Any] = {}
         with self._rpc_lock:
@@ -113,7 +123,10 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             self._next_rpc_id += 1
             self._pending_rpc[req_id] = (ev, box)
         try:
-            self._write_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            self._write_json(
+                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+                timeout=write_timeout,
+            )
             if not ev.wait(timeout=timeout):
                 raise _AppServerUnavailableError(f"codex app-server RPC timeout for {method}")
         finally:
@@ -137,13 +150,19 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self._stop_event.clear()
         self._handshake_done = False
         try:
-            self._proc = _spawn_pipe_process([codex_bin, "app-server"], self._session.record.cwd, self._env_overrides)
+            proc = _spawn_pipe_process([codex_bin, "app-server"], self._session.record.cwd, self._env_overrides)
         except OSError as exc:
             raise _AppServerUnavailableError(f"Failed launching codex app-server: {exc}") from exc
+        with self._state_lock:
+            self._proc = proc
 
         sid = self._session.record.id
-        self._reader_thread = threading.Thread(target=self._read_stdout, name=f"orca-codex-out-{sid}", daemon=True)
-        self._stderr_thread = threading.Thread(target=self._read_stderr, name=f"orca-codex-err-{sid}", daemon=True)
+        self._reader_thread = threading.Thread(
+            target=self._read_stdout, args=(proc,), name=f"orca-codex-out-{sid}", daemon=True
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._read_stderr, args=(proc,), name=f"orca-codex-err-{sid}", daemon=True
+        )
         self._reader_thread.start()
         self._stderr_thread.start()
 
@@ -186,11 +205,12 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             self.stop()
             raise
 
-    def _record_user_turn_id(self, turn_id: str) -> None:
+    def _record_user_turn_id(self, turn_id: str, msg_id: Optional[str] = None) -> None:
         if not turn_id:
             return
-        with self._state_lock:
-            msg_id = self._active_user_msg_id
+        if not msg_id:
+            with self._state_lock:
+                msg_id = self._active_user_msg_id
         if not msg_id:
             return
 
@@ -206,9 +226,11 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self, text: str, user_msg_id: Optional[str] = None, attachments: Optional[List[Attachment]] = None
     ) -> None:
         if not self.is_alive():
-            self.start()
+            raise ValidationError("codex app-server is not running")
+        turn_token = object()
         with self._state_lock:
             self._active_user_msg_id = user_msg_id
+            self._active_turn_token = turn_token
         approval_policy, sandbox = self._permission_policy()
         params: Dict[str, Any] = {
             "threadId": self._thread_id,
@@ -223,13 +245,18 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         try:
             res = self._rpc_call("turn/start", params, timeout=10.0)
         except _AppServerUnavailableError as exc:
+            with self._state_lock:
+                if self._active_turn_token is turn_token:
+                    self._active_user_msg_id = None
+                    self._active_turn_token = None
             raise ValidationError(str(exc)) from exc
         turn_obj = res.get("turn") if isinstance(res.get("turn"), dict) else {}
         turn_id = turn_obj.get("id") or res.get("turnId") or res.get("id")
         if isinstance(turn_id, str) and turn_id:
             with self._state_lock:
-                self._turn_id = turn_id
-            self._record_user_turn_id(turn_id)
+                if self._active_turn_token is turn_token:
+                    self._turn_id = turn_id
+            self._record_user_turn_id(turn_id, msg_id=user_msg_id)
 
     def validate_steer(self) -> None:
         if not self.is_alive():
@@ -269,8 +296,10 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             self._item_msgs.clear()
             self._child_item_keys.clear()
             self._subagents.clear()
+            self._approval_rpc_ids.clear()
             self._turn_id = None
             self._active_user_msg_id = None
+            self._active_turn_token = None
         return True
 
     def resolve_approval(
@@ -281,12 +310,22 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         if entry is None:
             raise NotFoundError(f"Approval request not found: {request_id}")
         rpc_id = entry["rpc_id"]
-        if str(entry.get("kind") or "approval") == "question":
+        entry_kind = str(entry.get("kind") or "approval")
+        if entry_kind == "question":
             if decision in ("deny", "cancel"):
                 result_obj: Dict[str, Any] = {"answers": {}}
             else:
                 questions = entry.get("questions") if isinstance(entry.get("questions"), list) else []
                 result_obj = _format_codex_question_answers(_match_question_answers(questions, answers, key_by="id"))
+        elif entry_kind == "permissions" or "permissions" in str(entry.get("method") or ""):
+            if decision in ("allow", "allow_session"):
+                granted = entry.get("permissions")
+                result_obj = {
+                    "permissions": granted if isinstance(granted, dict) else {},
+                    "scope": "session" if decision == "allow_session" else "turn",
+                }
+            else:
+                result_obj = {"permissions": {}, "scope": "turn"}
         else:
             result_obj = {"decision": _DECISION_MAP.get(decision, "decline")}
         try:
@@ -303,7 +342,12 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             return
         if thread_id and self.is_alive():
             try:
-                self._rpc_call("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=3.0)
+                self._rpc_call(
+                    "turn/interrupt",
+                    {"threadId": thread_id, "turnId": turn_id},
+                    timeout=3.0,
+                    write_timeout=0.5,
+                )
                 return
             except _AppServerRpcError:
                 return
@@ -320,11 +364,15 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         self._stop_event.set()
         self._handshake_done = False
         self._wake_pending_rpcs()
-        proc = self._proc
+        with self._state_lock:
+            proc = self._proc
+            self._approval_rpc_ids.clear()
         if proc is None:
             return None
         code = _stop_pipe_process(proc, self._write_lock, self._reader_thread, self._stderr_thread)
-        self._proc = None
+        with self._state_lock:
+            if self._proc is proc:
+                self._proc = None
         return code
 
     def _wake_pending_rpcs(self) -> None:
@@ -335,10 +383,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             box["closed"] = True
             ev.set()
 
-    def _read_stderr(self) -> None:
-        proc = self._proc
-        if proc is not None:
-            _drain_stderr_stream(proc.stderr, self._stderr_tail, self._state_lock)
+    def _read_stderr(self, proc: subprocess.Popen[str]) -> None:
+        _drain_stderr_stream(proc.stderr, self._stderr_tail, self._state_lock)
 
     def _append_notice(self, content: str, notice_kind: str) -> None:
         self._session.append_message(
@@ -711,9 +757,10 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         with self._state_lock:
             parent_keys = [k for k in self._item_msgs if k not in self._child_item_keys]
             open_items = [self._item_msgs.pop(k) for k in parent_keys]
-            self._turn_id, self._active_user_msg_id = None, None
+            self._turn_id, self._active_user_msg_id, self._active_turn_token = None, None, None
             started_at, self._turn_started_at = self._turn_started_at, None
             last_usage, self._last_token_usage = dict(self._last_token_usage), {}
+            self._approval_rpc_ids.clear()
         self._finalize_item_entries(open_items)
         duration_ms = int(round((time.monotonic() - started_at) * 1000)) if started_at is not None else None
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else params
@@ -823,8 +870,13 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             tool_name, title, kind, allow_session_supported = "requestUserInput", "Question", "question", False
             summary = questions[0]["question"] if questions else "Waiting for your input"
         else:
+            entry: Dict[str, Any] = {"rpc_id": rpc_id, "kind": "approval", "method": method}
+            if "permissions" in method:
+                entry["kind"] = "permissions"
+                raw_perms = params.get("permissions")
+                entry["permissions"] = copy.deepcopy(raw_perms) if isinstance(raw_perms, dict) else {}
             with self._state_lock:
-                self._approval_rpc_ids[req_id] = {"rpc_id": rpc_id, "kind": "approval", "method": method}
+                self._approval_rpc_ids[req_id] = entry
             tool_name, title, allow_session_supported, reason = _classify_codex_approval_request(method, params)
             kind, questions = "approval", []
             summary = reason or _summarize_tool_call(tool_name, params, cwd=self._session.record.cwd)
@@ -844,9 +896,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
             )
         )
 
-    def _read_stdout(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _read_stdout(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is None:
             return
         try:
             for obj in _iter_json_stream(proc.stdout, self._stop_event):
@@ -874,13 +925,16 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 open_items = list(self._item_msgs.values())
                 self._item_msgs.clear()
                 self._child_item_keys.clear()
+                is_current = self._proc is proc
+                if is_current:
+                    self._approval_rpc_ids.clear()
             self._finalize_item_entries(open_items, ignore_errors=True)
             self._finalize_running_subagent_cards()
             exit_code, err_text = _finalize_pipe_process(
                 proc, self._write_lock, self._stop_event, self._stderr_thread,
-                self._state_lock, self._stderr_tail, should_notify=self._handshake_done,
+                self._state_lock, self._stderr_tail, should_notify=self._handshake_done and is_current,
             )
-            if not self._stop_event.is_set() and self._handshake_done:
+            if not self._stop_event.is_set() and self._handshake_done and is_current:
                 self._session.on_adapter_exit(self, exit_code, err_text)
 
 

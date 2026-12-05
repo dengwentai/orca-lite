@@ -71,9 +71,13 @@ class CodexExecAdapter(_BaseChatAdapter):
         if not codex_bin:
             raise ValidationError("Executable not found on PATH: codex")
         rec = self._session.record
+        is_resume = bool(rec.provider_session_id)
         perm_flags: List[str] = []
         if rec.permission_mode == PermissionMode.READ_ONLY.value:
-            perm_flags.extend(["--sandbox", "read-only"])
+            if is_resume:
+                perm_flags.extend(["-c", 'sandbox_mode="read-only"'])
+            else:
+                perm_flags.extend(["--sandbox", "read-only"])
         else:
             perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
         if rec.reasoning_effort:
@@ -86,15 +90,15 @@ class CodexExecAdapter(_BaseChatAdapter):
         image_flags: List[str] = []
         for att in attachments or []:
             image_flags.extend(["--image", att.disk_path])
-        if rec.provider_session_id:
+        if is_resume:
             argv = [codex_bin, "exec", "resume", "--json"]
             if rec.model:
                 argv.extend(["--model", rec.model])
-            return argv + perm_flags + image_flags + [rec.provider_session_id, "-"]
+            return argv + perm_flags + image_flags + ["--", rec.provider_session_id, "-"]
         argv = [codex_bin, "exec", "--json", "--cd", rec.cwd]
         if rec.model:
             argv.extend(["--model", rec.model])
-        return argv + perm_flags + image_flags + ["-"]
+        return argv + perm_flags + image_flags + ["--", "-"]
 
     def send_user_message(
         self,
@@ -189,6 +193,9 @@ class CodexExecAdapter(_BaseChatAdapter):
         try:
             proc = _spawn_pipe_process(argv, self._session.record.cwd, self._env_overrides)
         except OSError as exc:
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
             self._session.append_message(
                 role="assistant", kind="error", content=f"Failed to launch codex exec: {exc}", status="error"
             )
@@ -205,6 +212,9 @@ class CodexExecAdapter(_BaseChatAdapter):
         if aborted:
             _kill_process_group(proc, timeout=0.5)
             _close_proc_pipes(proc)
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
             if not self._stop_event.is_set():
                 self._session.set_status(SessionStatus.IDLE)
             return
@@ -248,6 +258,8 @@ class CodexExecAdapter(_BaseChatAdapter):
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
+                if self._worker is threading.current_thread():
+                    self._worker = None
                 was_interrupted = self._interrupted.is_set()
                 self._interrupted.clear()
             if not self._stop_event.is_set():
@@ -272,9 +284,10 @@ class CodexExecAdapter(_BaseChatAdapter):
         with self._lock:
             proc = self._proc
             self._proc = None
+            worker = self._worker
         code = _kill_process_group(proc, timeout=1.0) if proc is not None else None
-        if self._worker is not None and threading.current_thread() is not self._worker:
-            self._worker.join(timeout=2.0)
+        if worker is not None and threading.current_thread() is not worker:
+            worker.join(timeout=2.0)
         return code
 
 

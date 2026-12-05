@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     fork_parent_session_id TEXT NOT NULL DEFAULT '',
     pending_fork_session_id TEXT NOT NULL DEFAULT '',
     pending_fork_resume_at TEXT NOT NULL DEFAULT '',
+    pending_resume_at TEXT NOT NULL DEFAULT '',
     archived INTEGER NOT NULL DEFAULT 0,
     parent_session_id TEXT NOT NULL DEFAULT ''
 );
@@ -114,6 +115,7 @@ _SESSION_V2_COLUMNS = (
     ("fork_parent_session_id", "TEXT NOT NULL DEFAULT ''"),
     ("pending_fork_session_id", "TEXT NOT NULL DEFAULT ''"),
     ("pending_fork_resume_at", "TEXT NOT NULL DEFAULT ''"),
+    ("pending_resume_at", "TEXT NOT NULL DEFAULT ''"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
     ("parent_session_id", "TEXT NOT NULL DEFAULT ''"),
 )
@@ -134,6 +136,7 @@ _UPDATABLE_SESSION_FIELDS = frozenset(
         "fork_parent_session_id",
         "pending_fork_session_id",
         "pending_fork_resume_at",
+        "pending_resume_at",
         "archived",
     }
 )
@@ -188,6 +191,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         fork_parent_session_id=row["fork_parent_session_id"] or "",
         pending_fork_session_id=row["pending_fork_session_id"] or "",
         pending_fork_resume_at=row["pending_fork_resume_at"] or "",
+        pending_resume_at=row["pending_resume_at"] or "",
         archived=bool(row["archived"]),
         parent_session_id=row["parent_session_id"] or "",
     )
@@ -474,8 +478,8 @@ class Store:
                     "env_overrides_json, created_at, mode, provider_session_id, model, "
                     "reasoning_effort, permission_mode, title_source, updated_at, resolved_model, "
                     "fork_parent_session_id, pending_fork_session_id, pending_fork_resume_at, "
-                    "archived, parent_session_id"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "pending_resume_at, archived, parent_session_id"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -497,6 +501,7 @@ class Store:
                         record.fork_parent_session_id,
                         record.pending_fork_session_id,
                         record.pending_fork_resume_at,
+                        record.pending_resume_at,
                         1 if record.archived else 0,
                         record.parent_session_id,
                     ),

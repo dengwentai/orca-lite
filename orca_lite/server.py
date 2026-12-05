@@ -20,6 +20,8 @@ from .models import (
     ValidationError,
     normalize_permission_mode,
     validate_attachment_ids,
+    validate_model,
+    validate_provider_session_id,
     validate_reasoning_effort,
 )
 from .websocket import WebSocketConnection, WebSocketError, accept_websocket, verify_origin
@@ -439,12 +441,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                         text, attachment_ids = parsed_in
                         raw_perm = msg.get("permission_mode")
                         perm = normalize_permission_mode(raw_perm) if raw_perm is not None else None
-                        model = msg.get("model")
+                        raw_model = msg.get("model")
+                        model = validate_model(raw_model) if raw_model is not None else None
                         app.chat_manager.send_message(
                             session_id,
                             text,
                             permission_mode=perm,
-                            model=model if isinstance(model, str) else None,
+                            model=model,
                             attachment_ids=attachment_ids,
                         )
                     elif msg_type == "steer":
@@ -696,7 +699,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             wt = app.require_worktree(parts[2])
             body = self._read_json_body()
             agent_type = _req_str(body, "agent_type", strip=True)
-            provider_sid = _req_str(body, "provider_session_id", strip=True)
+            provider_sid = validate_provider_session_id(_req_str(body, "provider_session_id", strip=True))
             title = _opt_str(body, "title")
             summary = app.import_native_session(
                 wt,
@@ -720,10 +723,13 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         if env_overrides is not None and not isinstance(env_overrides, dict):
             raise ValidationError("env must be an object")
         permission_mode = normalize_permission_mode(body.get("permission_mode"))
-        model = _opt_no_null_str(body, "model", default="")
-        reasoning_effort = _opt_no_null_str(body, "reasoning_effort", default="")
-        provider_sid = _opt_no_null_str(body, "provider_session_id", default="")
-        assert model is not None and reasoning_effort is not None and provider_sid is not None
+        raw_model = _opt_no_null_str(body, "model", default="")
+        raw_effort = _opt_no_null_str(body, "reasoning_effort", default="")
+        raw_provider_sid = _opt_no_null_str(body, "provider_session_id", default="")
+        assert raw_model is not None and raw_effort is not None and raw_provider_sid is not None
+        model = validate_model(raw_model)
+        reasoning_effort = validate_reasoning_effort(raw_effort)
+        provider_sid = validate_provider_session_id(raw_provider_sid)
 
         summary = app.create_session(
             worktree_id=wt_id,
@@ -754,7 +760,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             fields["permission_mode"] = normalize_permission_mode(body["permission_mode"])
         model_val = _opt_no_null_str(body, "model", strip=True)
         if model_val is not None:
-            fields["model"] = model_val
+            fields["model"] = validate_model(model_val)
         effort_val = _opt_str(body, "reasoning_effort")
         if effort_val is not None:
             fields["reasoning_effort"] = validate_reasoning_effort(effort_val)
@@ -843,7 +849,8 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 text, attachment_ids = parsed_in
                 raw_perm = body.get("permission_mode")
                 perm = normalize_permission_mode(raw_perm) if raw_perm is not None else None
-                model_val = _opt_str(body, "model")
+                raw_model = _opt_str(body, "model")
+                model_val = validate_model(raw_model) if raw_model is not None else None
                 sender_meta = app.build_sender_metadata(_opt_str(body, "from_session_id"))
                 user_msg, summary = app.chat_manager.send_message(
                     sid,
@@ -936,7 +943,11 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         if raw_base is None:
             raw_base = _opt_str(body, "base_ref", error="base_branch must be a string")
         raw_model = _opt_no_null_str(body, "model")
+        if raw_model is not None:
+            raw_model = validate_model(raw_model)
         raw_effort = _opt_no_null_str(body, "reasoning_effort")
+        if raw_effort is not None:
+            raw_effort = validate_reasoning_effort(raw_effort)
         title = _opt_no_null_str(body, "title")
         assert (
             parent_sid is not None
