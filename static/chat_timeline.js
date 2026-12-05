@@ -37,6 +37,7 @@ export class ChatTimelineController {
     this.wasLastTurnActive = false;
     this.lastActiveTurnId = "";
     this.pinnedToBottom = true;
+    this.lastScrollTop = 0;
     this.rewinding = false;
     this.forking = false;
     this.armedRewindId = "";
@@ -64,6 +65,10 @@ export class ChatTimelineController {
       },
     });
     this.timelineEl?.addEventListener("scroll", () => {
+      if (!this.timelineEl.isConnected || this.timelineEl.clientHeight === 0) {
+        return;
+      }
+      this.lastScrollTop = this.timelineEl.scrollTop;
       if (this.turnRail.isProgrammaticScrolling()) {
         return;
       }
@@ -84,6 +89,12 @@ export class ChatTimelineController {
     this.media.renderMermaidBlocks(this.timelineEl);
     if (this.pinnedToBottom) {
       this.scrollToBottom();
+    } else if (this.timelineEl) {
+      const maxScroll = Math.max(0, this.timelineEl.scrollHeight - this.timelineEl.clientHeight);
+      this.timelineEl.scrollTop =
+        this.timelineEl.scrollHeight > 0
+          ? Math.max(0, Math.min(this.lastScrollTop, maxScroll))
+          : Math.max(0, this.lastScrollTop);
     }
     this.turnRail.scheduleScrollSpy();
   }
@@ -319,6 +330,13 @@ export class ChatTimelineController {
     }
   }
 
+  clearPendingApprovals() {
+    this.pendingApprovals.clear();
+    this.submittingApprovals.clear();
+    this.questionDrafts.clear();
+    this.approvalFeedbackDrafts.clear();
+  }
+
   removeApproval(requestId) {
     if (!requestId) {
       return;
@@ -352,6 +370,11 @@ export class ChatTimelineController {
       this.questionDrafts.delete(requestId);
       this.approvalFeedbackDrafts.delete(requestId);
     } catch (err) {
+      if (err && err.status === 404) {
+        this.pendingApprovals.delete(requestId);
+        this.questionDrafts.delete(requestId);
+        this.approvalFeedbackDrafts.delete(requestId);
+      }
       if (!this.opts.isDisposed()) {
         this.toast(err.message, "error");
       }
@@ -449,12 +472,75 @@ export class ChatTimelineController {
   }
 
   checkNearBottom() {
-    if (!this.timelineEl) return true;
+    if (!this.timelineEl || !this.timelineEl.isConnected || this.timelineEl.clientHeight === 0) {
+      return this.pinnedToBottom;
+    }
     return this.timelineEl.scrollHeight - this.timelineEl.scrollTop - this.timelineEl.clientHeight < 72;
   }
 
   scrollToBottom() {
-    if (this.timelineEl) this.timelineEl.scrollTop = this.timelineEl.scrollHeight;
+    if (this.timelineEl) {
+      this.timelineEl.scrollTop = this.timelineEl.scrollHeight;
+      if (this.timelineEl.isConnected && this.timelineEl.clientHeight > 0) {
+        this.lastScrollTop = this.timelineEl.scrollTop;
+      }
+    }
+  }
+
+  captureFocusedInput() {
+    if (!this.timelineEl || typeof document === "undefined") {
+      return null;
+    }
+    const active = document.activeElement;
+    if (!active || !this.timelineEl.contains(active)) {
+      return null;
+    }
+    const isFeedback = active.dataset?.role === "deny-feedback";
+    const isQuestionOther = active.dataset?.action === "question-other-input";
+    if (!isFeedback && !isQuestionOther) {
+      return null;
+    }
+    const requestId = active.dataset?.requestId || "";
+    if (!requestId) {
+      return null;
+    }
+    return {
+      kind: isFeedback ? "deny-feedback" : "question-other-input",
+      requestId,
+      questionKey: active.dataset?.questionKey || "",
+      selectionStart: typeof active.selectionStart === "number" ? active.selectionStart : null,
+      selectionEnd: typeof active.selectionEnd === "number" ? active.selectionEnd : null,
+    };
+  }
+
+  restoreFocusedInput(focusState) {
+    if (!focusState || !this.timelineEl) {
+      return;
+    }
+    const esc = (val) =>
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(val)
+        : String(val).replace(/["\\]/g, "\\$&");
+    let selector = "";
+    if (focusState.kind === "deny-feedback") {
+      selector = `[data-role="deny-feedback"][data-request-id="${esc(focusState.requestId)}"]`;
+    } else if (focusState.kind === "question-other-input") {
+      selector = `[data-action="question-other-input"][data-request-id="${esc(focusState.requestId)}"][data-question-key="${esc(focusState.questionKey)}"]`;
+    }
+    const nextEl = selector ? this.timelineEl.querySelector(selector) : null;
+    if (!nextEl || nextEl.disabled) {
+      return;
+    }
+    nextEl.focus({ preventScroll: true });
+    if (
+      focusState.selectionStart !== null &&
+      focusState.selectionEnd !== null &&
+      typeof nextEl.setSelectionRange === "function"
+    ) {
+      try {
+        nextEl.setSelectionRange(focusState.selectionStart, focusState.selectionEnd);
+      } catch {}
+    }
   }
 
   toggleCardCollapseLocal(id, toggleBtn) {
@@ -791,7 +877,12 @@ export class ChatTimelineController {
 
   renderTimeline({ preserveScroll = false } = {}) {
     if (!this.timelineEl) return;
-    const prevScrollTop = this.timelineEl.scrollTop;
+    const isConnected = Boolean(this.timelineEl.isConnected && this.timelineEl.clientHeight > 0);
+    if (isConnected) {
+      this.lastScrollTop = this.timelineEl.scrollTop;
+    }
+    const prevScrollTop = isConnected ? this.timelineEl.scrollTop : this.lastScrollTop;
+    const focusedInput = this.captureFocusedInput();
     const shouldStick = !preserveScroll && this.pinnedToBottom;
     const approvalsList = Array.from(this.pendingApprovals.values());
     const messages = this.opts.getMessages();
@@ -868,11 +959,19 @@ export class ChatTimelineController {
     this.media.renderMermaidBlocks(this.timelineEl);
 
     if (preserveScroll) {
-      this.timelineEl.scrollTop = prevScrollTop;
-      this.pinnedToBottom = this.checkNearBottom();
+      if (isConnected) {
+        this.timelineEl.scrollTop = prevScrollTop;
+        this.lastScrollTop = this.timelineEl.scrollTop;
+        this.pinnedToBottom = this.checkNearBottom();
+      }
     } else if (shouldStick) {
       this.scrollToBottom();
+    } else if (isConnected) {
+      const maxScroll = Math.max(0, this.timelineEl.scrollHeight - this.timelineEl.clientHeight);
+      this.timelineEl.scrollTop = Math.max(0, Math.min(prevScrollTop, maxScroll));
+      this.lastScrollTop = this.timelineEl.scrollTop;
     }
+    this.restoreFocusedInput(focusedInput);
     this.turnRail.scheduleScrollSpy();
   }
 

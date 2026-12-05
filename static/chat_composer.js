@@ -55,6 +55,7 @@ export class ChatComposerController {
     this.pendingAttachments = [];
     this.dragDepth = 0;
     this.permMenuOpen = false;
+    this.submitting = false;
 
     const q = (sel) => this.hostEl.querySelector(sel);
     this.mentionMenuEl = q('[data-role="mention-menu"]');
@@ -172,11 +173,21 @@ export class ChatComposerController {
   }
 
   handleDocumentKeyDown(event) {
-    if (event.key === "Escape" && this.permMenuOpen) {
+    if (event.key !== "Escape") {
+      return;
+    }
+    if (this.permMenuOpen) {
       const shouldRefocus = this.permissionMenuEl?.contains(document.activeElement);
       this.closePermissionMenu();
       if (shouldRefocus) {
         this.permissionBtnEl?.focus();
+      }
+    }
+    if (this.modelPicker?.isOpen()) {
+      const shouldRefocus = this.modelMenuEl?.contains(document.activeElement);
+      this.modelPicker.close();
+      if (shouldRefocus) {
+        this.modelBtnEl?.focus();
       }
     }
   }
@@ -415,7 +426,7 @@ export class ChatComposerController {
     }
     if (this.steerBtn) {
       this.steerBtn.classList.toggle("hidden", !isRunning);
-      this.steerBtn.disabled = isMutating || isUploading;
+      this.steerBtn.disabled = isMutating || isUploading || this.submitting;
     }
     if (this.submitBtn) {
       this.submitBtn.classList.toggle("is-stop", isTurnActive);
@@ -427,7 +438,7 @@ export class ChatComposerController {
           : "Send message (Enter)";
       this.submitBtn.setAttribute("aria-label", isTurnActive ? "Stop current turn" : "Send message");
       this.submitBtn.innerHTML = isTurnActive ? STOP_SQUARE_SVG : SEND_ARROW_SVG;
-      this.submitBtn.disabled = isMutating || (!isTurnActive && isUploading);
+      this.submitBtn.disabled = isMutating || (!isTurnActive && (isUploading || this.submitting));
     }
   }
 
@@ -472,7 +483,7 @@ export class ChatComposerController {
   }
 
   async submitFromComposer(mode) {
-    if (this.opts.isMutating()) {
+    if (this.submitting || this.opts.isMutating()) {
       return false;
     }
     if (this.opts.getSession().status === "needs_input") {
@@ -493,6 +504,7 @@ export class ChatComposerController {
       return false;
     }
     const prevAttachments = [...this.pendingAttachments];
+    this.submitting = true;
     if (this.composerInput) {
       this.composerInput.value = "";
       this.autoResizeInput();
@@ -501,21 +513,27 @@ export class ChatComposerController {
     this.renderAttachmentStrip();
     this.syncControls();
 
-    const ok =
-      mode === "steer"
-        ? await this.steerText(text, { attachmentIds })
-        : await this.sendText(text, { attachmentIds });
-
-    if (!ok && !this.opts.isDisposed()) {
-      if (this.composerInput && !this.composerInput.value) {
-        this.composerInput.value = prevRawText;
-        this.autoResizeInput();
+    let ok = false;
+    try {
+      ok =
+        mode === "steer"
+          ? await this.steerText(text, { attachmentIds })
+          : await this.sendText(text, { attachmentIds });
+    } finally {
+      this.submitting = false;
+      if (!ok && !this.opts.isDisposed()) {
+        if (this.composerInput && !this.composerInput.value) {
+          this.composerInput.value = prevRawText;
+          this.autoResizeInput();
+        }
+        if (prevAttachments.length > 0) {
+          const existingTempIds = new Set(this.pendingAttachments.map((a) => a.tempId));
+          const restored = prevAttachments.filter((a) => !existingTempIds.has(a.tempId));
+          this.pendingAttachments = [...restored, ...this.pendingAttachments];
+          this.renderAttachmentStrip();
+        }
       }
-      if (prevAttachments.length > 0) {
-        const existingTempIds = new Set(this.pendingAttachments.map((a) => a.tempId));
-        const restored = prevAttachments.filter((a) => !existingTempIds.has(a.tempId));
-        this.pendingAttachments = [...restored, ...this.pendingAttachments];
-        this.renderAttachmentStrip();
+      if (!this.opts.isDisposed()) {
         this.syncControls();
       }
     }
@@ -562,21 +580,6 @@ export class ChatComposerController {
       this.opts.onPinToBottom();
     }
     const permission_mode = session.permission_mode || "full";
-    const payload = isSteer ? { type: "steer", text } : { type: "send", text, permission_mode };
-    if (cleanAttachmentIds.length > 0) {
-      payload.attachment_ids = cleanAttachmentIds;
-    }
-    try {
-      if (this.opts.sendWsJson(payload)) {
-        return true;
-      }
-    } catch (err) {
-      this.toast(
-        err.message || (isSteer ? "Failed to steer message" : "Failed to send message"),
-        "error"
-      );
-      return false;
-    }
     try {
       const body = isSteer ? { text } : { text, permission_mode };
       if (cleanAttachmentIds.length > 0) {
@@ -589,7 +592,10 @@ export class ChatComposerController {
       }
       return true;
     } catch (err) {
-      this.toast(err.message, "error");
+      this.toast(
+        err.message || (isSteer ? "Failed to steer message" : "Failed to send message"),
+        "error"
+      );
       return false;
     }
   }
@@ -776,6 +782,12 @@ export class ChatComposerController {
   }
 
   dispose() {
+    for (const att of this.pendingAttachments) {
+      if (att && att.id) {
+        api.deleteAttachment(att.id).catch(() => {});
+      }
+    }
+    this.pendingAttachments = [];
     this.closePermissionMenu();
     this.autocomplete?.dispose();
     this.modelPicker?.dispose();
