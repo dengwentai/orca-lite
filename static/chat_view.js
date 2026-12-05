@@ -141,7 +141,6 @@ class ChatPane {
       isOrcaCtlEnabled: () =>
         typeof callbacks.isOrcaCtlEnabled === "function" ? Boolean(callbacks.isOrcaCtlEnabled()) : true,
       getAvailableModels: callbacks.getAvailableModels || null,
-      sendWsJson: (payload) => this.wsClient.sendJson(payload),
       onPinToBottom: () => {
         this.timeline.pinnedToBottom = true;
       },
@@ -210,6 +209,9 @@ class ChatPane {
     this.session = { ...this.session, ...nextSession };
     if (this.session.status === "idle" || this.session.status === "exited") {
       this.activity = "";
+      if (this.timeline.pendingApprovals.size > 0) {
+        this.timeline.clearPendingApprovals();
+      }
     } else if (typeof nextSession.activity === "string") {
       this.activity = nextSession.activity.trim();
     }
@@ -608,6 +610,9 @@ class ChatPane {
       this.session.exit_code = event.exit_code ?? null;
       if (this.session.status === "idle" || this.session.status === "exited") {
         this.activity = "";
+        if (this.timeline.pendingApprovals.size > 0) {
+          this.timeline.clearPendingApprovals();
+        }
       }
       if (this.isTurnActive()) {
         this.timeline.clearArmedRewind();

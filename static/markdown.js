@@ -822,6 +822,8 @@ function matchDisplayMathBlock(lines, startIdx) {
   return null;
 }
 
+const FENCE_OPEN_RE = /^\s*(`{3,})\s*([^\s`]*)[^`\n]*$/;
+
 export function renderMarkdown(markdownText) {
   const source = String(markdownText ?? "").replace(/\r\n/g, "\n");
   if (!source.trim()) {
@@ -841,17 +843,19 @@ export function renderMarkdown(markdownText) {
       continue;
     }
 
-    const fenceMatch = line.match(/^\s*```([^\s`]*)\s*$/);
+    const fenceMatch = line.match(FENCE_OPEN_RE);
     if (fenceMatch) {
-      const lang = fenceMatch[1] || "";
+      const fenceLen = fenceMatch[1].length;
+      const lang = fenceMatch[2] || "";
+      const closeRe = new RegExp(`^\\s*\`{${fenceLen},}\\s*$`);
       const codeLines = [];
       let closed = false;
       i += 1;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+      while (i < lines.length && !closeRe.test(lines[i])) {
         codeLines.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length && /^\s*```\s*$/.test(lines[i])) {
+      if (i < lines.length && closeRe.test(lines[i])) {
         closed = true;
         i += 1;
       }
@@ -935,7 +939,7 @@ export function renderMarkdown(markdownText) {
     } while (
       i < lines.length &&
       lines[i].trim() !== "" &&
-      !/^\s*```/.test(lines[i]) &&
+      !FENCE_OPEN_RE.test(lines[i]) &&
       !matchDisplayMathBlock(lines, i) &&
       !/^#{1,6}\s+/.test(lines[i]) &&
       !lines[i].trim().startsWith(">") &&

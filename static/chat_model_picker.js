@@ -3,6 +3,23 @@ import { escapeHtml } from "./markdown.js";
 import { compactModelLabel, readJsonStorage, writeJsonStorage } from "./ui_utils.js";
 
 const CUSTOM_MODELS_STORAGE_KEY = "orca_lite_custom_models";
+let patchSeqCounter = 0;
+const latestFieldSeq = new Map();
+const inFlightSessionFields = new Map();
+
+function clearInFlightField(sessionId, field, seq) {
+  const fields = inFlightSessionFields.get(sessionId);
+  if (!fields) {
+    return;
+  }
+  const current = fields.get(field);
+  if (current && current.seq === seq) {
+    fields.delete(field);
+    if (fields.size === 0) {
+      inFlightSessionFields.delete(sessionId);
+    }
+  }
+}
 
 export async function patchSessionField({
   getSession,
@@ -19,39 +36,62 @@ export async function patchSessionField({
   if (!session || !session.id) {
     return false;
   }
+  const sessionId = session.id;
   const prevValue = session[field] || fallbackPrev;
   if (value === prevValue) {
     return false;
   }
+  patchSeqCounter += 1;
+  const seq = patchSeqCounter;
+  const fieldKey = `${sessionId}:${field}`;
+  latestFieldSeq.set(fieldKey, seq);
+  let sessionFields = inFlightSessionFields.get(sessionId);
+  if (!sessionFields) {
+    sessionFields = new Map();
+    inFlightSessionFields.set(sessionId, sessionFields);
+  }
+  sessionFields.set(field, { seq, value });
+
   session[field] = value;
   if (typeof onSync === "function") {
     onSync();
   }
   try {
-    const res = await api.updateSession(session.id, { [field]: value });
-    if (isDisposed()) {
+    const res = await api.updateSession(sessionId, { [field]: value });
+    clearInFlightField(sessionId, field, seq);
+    if (isDisposed() || latestFieldSeq.get(fieldKey) !== seq) {
       return false;
     }
     if (res.session && typeof onSessionUpdated === "function") {
-      onSessionUpdated(res.session);
+      const mergedSession = { ...res.session };
+      const stillInFlight = inFlightSessionFields.get(sessionId);
+      if (stillInFlight) {
+        for (const [otherField, entry] of stillInFlight.entries()) {
+          mergedSession[otherField] = entry.value;
+        }
+      }
+      onSessionUpdated(mergedSession);
     }
     if (typeof onSuccess === "function") {
       onSuccess(res);
     }
     return true;
   } catch (err) {
+    clearInFlightField(sessionId, field, seq);
     if (isDisposed()) {
       return false;
     }
-    const latestSession = typeof getSession === "function" ? getSession() : null;
-    if (latestSession) {
-      latestSession[field] = prevValue;
-    }
-    if (typeof onSync === "function") {
-      onSync();
-    }
-    if (typeof onToast === "function") {
-      onToast(err.message, "error");
+    if (latestFieldSeq.get(fieldKey) === seq) {
+      const latestSession = typeof getSession === "function" ? getSession() : null;
+      if (latestSession) {
+        latestSession[field] = prevValue;
+      }
+      if (typeof onSync === "function") {
+        onSync();
+      }
+      if (typeof onToast === "function") {
+        onToast(err.message, "error");
+      }
     }
     return false;
   }
@@ -106,6 +146,7 @@ export class ChatModelPickerController {
         if (event.key === "Escape") {
           event.preventDefault();
           this.close();
+          this.btnEl?.focus();
           return;
         }
         if (event.key === "Enter" && event.target.matches('[data-testid="chat-model-custom-input"]')) {
@@ -352,11 +393,15 @@ export class ChatModelPickerController {
   async applyCustomModel(rawValue) {
     const chosen = String(rawValue || "").trim();
     if (!chosen) {
-      return;
+      return false;
     }
     const session = this.getSession();
-    saveCustomModel(session.agent_type, chosen);
-    await this.selectModel(chosen);
+    const agentType = session.agent_type;
+    return this.selectModel(chosen, {
+      onSuccess: () => {
+        saveCustomModel(agentType, chosen);
+      },
+    });
   }
 
   async applyCustomModelFromInput() {
@@ -368,18 +413,18 @@ export class ChatModelPickerController {
     }
   }
 
-  async selectModel(nextModel) {
+  async selectModel(nextModel, { onSuccess = null } = {}) {
     if (this.isBusy()) {
       this.close();
-      return;
+      return false;
     }
     const session = this.getSession();
     const clean = String(nextModel || "").trim();
     if (clean === (session.model || "")) {
       this.close();
-      return;
+      return false;
     }
-    await patchSessionField({
+    return patchSessionField({
       getSession: this.getSession,
       field: "model",
       value: clean,
@@ -392,7 +437,10 @@ export class ChatModelPickerController {
       },
       onSessionUpdated: this.onSessionUpdated,
       onToast: this.onToast,
-      onSuccess: () => {
+      onSuccess: (res) => {
+        if (typeof onSuccess === "function") {
+          onSuccess(res);
+        }
         if (this.onToast) {
           const entry = this.findModelEntry(clean);
           const label = clean ? (entry && entry.display_name) || clean : "CLI default";
