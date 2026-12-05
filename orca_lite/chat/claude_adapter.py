@@ -121,21 +121,29 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         with self._state_lock:
             self._reset_runtime_tracking_unlocked()
         resume_at_uuid = self._session.consume_resume_at_uuid()
-        argv = self._build_argv(resume_at_uuid=resume_at_uuid)
         try:
-            self._proc = _spawn_pipe_process(argv, self._session.record.cwd, self._env_overrides)
-        except OSError as exc:
+            argv = self._build_argv(resume_at_uuid=resume_at_uuid)
+            proc = _spawn_pipe_process(argv, self._session.record.cwd, self._env_overrides)
+        except Exception as exc:
             if resume_at_uuid:
                 self._session.set_resume_at_uuid(resume_at_uuid)
-            raise ValidationError(f"Failed to launch claude: {exc}") from exc
+            if isinstance(exc, OSError):
+                raise ValidationError(f"Failed to launch claude: {exc}") from exc
+            raise
+        with self._state_lock:
+            self._proc = proc
 
         sid = self._session.record.id
-        self._reader_thread = threading.Thread(target=self._read_stdout, name=f"orca-claude-out-{sid}", daemon=True)
-        self._stderr_thread = threading.Thread(target=self._read_stderr, name=f"orca-claude-err-{sid}", daemon=True)
+        self._reader_thread = threading.Thread(
+            target=self._read_stdout, args=(proc,), name=f"orca-claude-out-{sid}", daemon=True
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._read_stderr, args=(proc,), name=f"orca-claude-err-{sid}", daemon=True
+        )
         self._reader_thread.start()
         self._stderr_thread.start()
 
-    def _write_line(self, payload: Dict[str, Any]) -> None:
+    def _write_line(self, payload: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
         _write_json_line(
             self._write_lock,
             self._proc,
@@ -143,6 +151,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             ValidationError,
             "Claude process is not running",
             "Failed writing to claude stdin",
+            timeout=timeout,
         )
 
     def _build_user_content(self, text: str, attachments: Optional[List[Attachment]] = None) -> Any:
@@ -172,7 +181,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
     ) -> None:
         content = self._build_user_content(text, attachments)
         if not self.is_alive():
-            self.start()
+            raise ValidationError("Claude process is not running")
         self._write_line({"type": "user", "message": {"role": "user", "content": content}})
 
     def validate_steer(self) -> None:
@@ -264,11 +273,14 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         if proc is None or proc.poll() is not None:
             return
         try:
-            self._write_line({
-                "type": "control_request",
-                "request_id": new_id(),
-                "request": {"subtype": "interrupt"},
-            })
+            self._write_line(
+                {
+                    "type": "control_request",
+                    "request_id": new_id(),
+                    "request": {"subtype": "interrupt"},
+                },
+                timeout=0.5,
+            )
             return
         except ValidationError:
             pass
@@ -279,17 +291,19 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
 
     def stop(self) -> Optional[int]:
         self._stop_event.set()
-        proc = self._proc
+        with self._state_lock:
+            proc = self._proc
+            self._approval_inputs.clear()
         if proc is None:
             return None
         code = _stop_pipe_process(proc, self._write_lock, self._reader_thread, self._stderr_thread)
-        self._proc = None
+        with self._state_lock:
+            if self._proc is proc:
+                self._proc = None
         return code
 
-    def _read_stderr(self) -> None:
-        proc = self._proc
-        if proc is not None:
-            _drain_stderr_stream(proc.stderr, self._stderr_tail, self._state_lock)
+    def _read_stderr(self, proc: subprocess.Popen[str]) -> None:
+        _drain_stderr_stream(proc.stderr, self._stderr_tail, self._state_lock)
 
     def _append_notice(
         self, content: str, notice_kind: str, extra_meta: Optional[Dict[str, Any]] = None
@@ -672,6 +686,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         self._finalize_open_streams()
         with self._state_lock:
             self._turn_streamed.clear()
+            self._approval_inputs.clear()
         sid = obj.get("session_id")
         if isinstance(sid, str) and sid:
             self._session.update_provider_metadata(provider_session_id=sid)
@@ -852,9 +867,8 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
         elif etype == "result":
             self._handle_result(obj)
 
-    def _read_stdout(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _read_stdout(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is None:
             return
         try:
             for obj in _iter_json_stream(proc.stdout, self._stop_event):
@@ -864,5 +878,9 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             exit_code, err_text = _finalize_pipe_process(
                 proc, self._write_lock, self._stop_event, self._stderr_thread, self._state_lock, self._stderr_tail
             )
-            if not self._stop_event.is_set():
+            with self._state_lock:
+                is_current = self._proc is proc
+                if is_current:
+                    self._approval_inputs.clear()
+            if not self._stop_event.is_set() and is_current:
                 self._session.on_adapter_exit(self, exit_code, err_text)

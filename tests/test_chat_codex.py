@@ -366,8 +366,9 @@ class TestCodexChat(ChatTestBase):
             resume_call = next(argv for argv in calls if argv[:3] == ["exec", "resume", "--json"])
             self.assertIn("--sandbox", new_call)
             self.assertIn("read-only", new_call)
-            self.assertIn("--sandbox", resume_call)
-            self.assertIn("read-only", resume_call)
+            self.assertNotIn("--sandbox", resume_call)
+            self.assertIn("-c", resume_call)
+            self.assertIn('sandbox_mode="read-only"', resume_call)
 
             live = self.app.chat_manager.get(sid)
             assert live is not None

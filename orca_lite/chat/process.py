@@ -74,9 +74,13 @@ def _write_json_line(
     err_cls: type,
     closed_msg: str,
     fail_prefix: str,
+    timeout: Optional[float] = None,
 ) -> None:
     raw = json.dumps(payload, separators=(",", ":")) + "\n"
-    with write_lock:
+    acquired = write_lock.acquire() if timeout is None else write_lock.acquire(timeout=timeout)
+    if not acquired:
+        raise err_cls(f"{fail_prefix}: stdin write lock busy")
+    try:
         if proc is None or proc.stdin is None or proc.poll() is not None:
             raise err_cls(closed_msg)
         try:
@@ -84,6 +88,8 @@ def _write_json_line(
             proc.stdin.flush()
         except (OSError, ValueError) as exc:
             raise err_cls(f"{fail_prefix}: {exc}") from exc
+    finally:
+        write_lock.release()
 
 
 def _spawn_pipe_process(
@@ -154,20 +160,26 @@ def _stop_pipe_process(
     reader_thread: Optional[threading.Thread],
     stderr_thread: Optional[threading.Thread],
 ) -> Optional[int]:
-    with write_lock:
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
+    if write_lock.acquire(blocking=False):
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+        finally:
+            write_lock.release()
     code = _kill_process_group(proc, timeout=1.0)
     cur = threading.current_thread()
     if reader_thread is not None and cur is not reader_thread:
         reader_thread.join(timeout=2.0)
     if stderr_thread is not None and cur is not stderr_thread:
         stderr_thread.join(timeout=1.0)
-    with write_lock:
-        _close_proc_pipes(proc)
+    if write_lock.acquire(timeout=1.0):
+        try:
+            _close_proc_pipes(proc)
+        finally:
+            write_lock.release()
     return code
 
 

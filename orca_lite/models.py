@@ -22,7 +22,7 @@ _SENSITIVE_ENV_MARKERS = (
     "CREDENTIAL",
 )
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-VALID_EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+VALID_EFFORT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}\Z")
 MAX_ATTACHMENTS_PER_MESSAGE = 6
 
 
@@ -162,9 +162,29 @@ def validate_env_overrides(env_overrides: Optional[Dict[str, str]]) -> Dict[str,
 
 
 def validate_reasoning_effort(raw: str) -> str:
+    if not isinstance(raw, str) or "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise ValidationError("Invalid reasoning_effort")
     clean = raw.strip()
     if clean and not VALID_EFFORT_RE.match(clean):
         raise ValidationError("Invalid reasoning_effort")
+    return clean
+
+
+def validate_model(raw: str) -> str:
+    if not isinstance(raw, str) or "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise ValidationError("Invalid model")
+    clean = raw.strip()
+    if clean.startswith("-"):
+        raise ValidationError("Invalid model")
+    return clean
+
+
+def validate_provider_session_id(raw: str) -> str:
+    if not isinstance(raw, str) or "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise ValidationError("Invalid provider_session_id")
+    clean = raw.strip()
+    if clean.startswith("-"):
+        raise ValidationError("Invalid provider_session_id")
     return clean
 
 
@@ -231,6 +251,7 @@ class SessionRecord:
     fork_parent_session_id: str = ""
     pending_fork_session_id: str = ""
     pending_fork_resume_at: str = ""
+    pending_resume_at: str = ""
     archived: bool = False
     parent_session_id: str = ""
 

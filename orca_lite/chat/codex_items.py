@@ -671,7 +671,7 @@ def _classify_codex_approval_request(method: str, params: Dict[str, Any]) -> Tup
     if "fileChange" in method:
         return "fileChange", "Approve File Change", True, ""
     if "permissions" in method:
-        return "permissions", "Approve Permissions", False, str(params.get("reason") or "")
+        return "permissions", "Approve Permissions", True, str(params.get("reason") or "")
     return method, f"Approve {method}", False, str(params.get("reason") or "")
 
 

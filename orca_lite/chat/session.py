@@ -13,7 +13,7 @@ from ..models import (
     NotFoundError, OrcaError, PendingApproval, PermissionMode, SessionMode, SessionRecord,
     SessionStatus, ValidationError, Worktree, new_id, normalize_permission_mode,
     redact_env_overrides, resolve_binary, utc_now_iso, validate_attachment_ids,
-    validate_env_overrides, validate_reasoning_effort,
+    validate_env_overrides, validate_model, validate_provider_session_id, validate_reasoning_effort,
 )
 from ..store import Store
 from ..websocket import WebSocketConnection, broadcast_json, close_all_sockets
@@ -131,20 +131,35 @@ class ChatSession:
         self._adapter: Optional[_BaseChatAdapter] = None
         self._restart_adapter_on_next_turn = False
         self._use_codex_exec_fallback = False
-        self._resume_at_uuid: Optional[str] = None
+        self._resume_at_uuid: Optional[str] = record.pending_resume_at.strip() or None
+        self._terminating = False
         self.context_usage: Optional[Dict[str, Any]] = None
         self.todos: List[Dict[str, Any]] = []
         self._todos_explanation: str = ""
         self.activity: str = ""
 
     def set_resume_at_uuid(self, value: Optional[str]) -> None:
+        clean = value.strip() if isinstance(value, str) and value.strip() else ""
         with self._lock:
-            self._resume_at_uuid = value.strip() if isinstance(value, str) and value.strip() else None
+            self._resume_at_uuid = clean or None
+            needs_persist = self.record.pending_resume_at != clean
+        if needs_persist:
+            try:
+                self.update_record_fields(broadcast=False, pending_resume_at=clean)
+            except NotFoundError:
+                pass
 
     def consume_resume_at_uuid(self) -> Optional[str]:
         with self._lock:
-            val, self._resume_at_uuid = self._resume_at_uuid, None
-            return val
+            val = self._resume_at_uuid or (self.record.pending_resume_at.strip() or None)
+            self._resume_at_uuid = None
+            needs_persist = bool(self.record.pending_resume_at)
+        if needs_persist:
+            try:
+                self.update_record_fields(broadcast=False, pending_resume_at="")
+            except NotFoundError:
+                pass
+        return val
 
     def _refresh_record(self) -> None:
         refreshed = self.store.get_session(self.record.id)
@@ -153,7 +168,7 @@ class ChatSession:
                 self.record = refreshed
 
     def _assert_idle_locked(self, busy_msg: str) -> None:
-        if self.status == SessionStatus.EXITED:
+        if self.status == SessionStatus.EXITED or self._terminating:
             raise ConflictError("Chat session has been terminated")
         if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
             raise ConflictError(busy_msg)
@@ -242,26 +257,55 @@ class ChatSession:
                 self._assert_idle_locked("Stop the active turn before forking")
                 snapshot = (
                     self.record, dict(self._env_overrides),
-                    self._use_codex_exec_fallback, (self._resume_at_uuid or "").strip(),
+                    self._use_codex_exec_fallback, (self._resume_at_uuid or self.record.pending_resume_at or "").strip(),
                 )
             yield snapshot
 
-    def set_status(self, new_status: SessionStatus, exit_code: Optional[int] = None) -> None:
-        changed = cleared_activity = False
-        with self._lock:
-            if self.status == SessionStatus.EXITED and new_status != SessionStatus.EXITED:
-                return
-            if self.status != new_status or self.exit_code != exit_code:
-                self.status, self.exit_code, changed = new_status, exit_code, True
-            if new_status in (SessionStatus.IDLE, SessionStatus.EXITED) and self.activity:
-                self.activity, cleared_activity = "", True
-            sid, wt_id = self.record.id, self.record.worktree_id
+    def _emit_status_events(
+        self, sid: str, wt_id: str, new_status: SessionStatus, exit_code: Optional[int], changed: bool, cleared_activity: bool
+    ) -> None:
         if cleared_activity:
             self._broadcast({"type": "activity", "activity": ""})
         if changed:
             self._broadcast({"type": "status", "status": new_status.value, "exit_code": exit_code})
             if self._on_status_change is not None:
                 self._on_status_change(sid, wt_id, new_status, exit_code)
+
+    def set_status(self, new_status: SessionStatus, exit_code: Optional[int] = None) -> None:
+        changed = cleared_activity = False
+        with self._lock:
+            if (self.status == SessionStatus.EXITED or self._terminating) and new_status != SessionStatus.EXITED:
+                return
+            if self.status != new_status or self.exit_code != exit_code:
+                self.status, self.exit_code, changed = new_status, exit_code, True
+            if new_status in (SessionStatus.IDLE, SessionStatus.EXITED) and self.activity:
+                self.activity, cleared_activity = "", True
+            sid, wt_id = self.record.id, self.record.worktree_id
+        self._emit_status_events(sid, wt_id, new_status, exit_code, changed, cleared_activity)
+
+    def transition_status(
+        self,
+        expected_from: SessionStatus,
+        new_status: SessionStatus,
+        *,
+        require_no_pending: bool = False,
+        exit_code: Optional[int] = None,
+    ) -> bool:
+        changed = cleared_activity = False
+        with self._lock:
+            if self.status != expected_from:
+                return False
+            if self._terminating and new_status != SessionStatus.EXITED:
+                return False
+            if require_no_pending and self._pending_approvals:
+                return False
+            if self.status != new_status or self.exit_code != exit_code:
+                self.status, self.exit_code, changed = new_status, exit_code, True
+            if new_status in (SessionStatus.IDLE, SessionStatus.EXITED) and self.activity:
+                self.activity, cleared_activity = "", True
+            sid, wt_id = self.record.id, self.record.worktree_id
+        self._emit_status_events(sid, wt_id, new_status, exit_code, changed, cleared_activity)
+        return changed
 
     def update_record_fields(self, *, broadcast: bool = True, **fields: Any) -> SessionRecord:
         updated = self.store.update_session(self.record.id, **fields)
@@ -324,16 +368,23 @@ class ChatSession:
     def _apply_settings_unlocked(self, fields: Dict[str, Any]) -> None:
         if not fields:
             return
+        clean_fields = dict(fields)
+        if "permission_mode" in clean_fields:
+            clean_fields["permission_mode"] = normalize_permission_mode(clean_fields["permission_mode"])
+        if "model" in clean_fields:
+            clean_fields["model"] = validate_model(clean_fields["model"])
+        if "reasoning_effort" in clean_fields:
+            clean_fields["reasoning_effort"] = validate_reasoning_effort(clean_fields["reasoning_effort"])
         with self._lock:
-            if fields.get("archived") is True and self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
+            if clean_fields.get("archived") is True and self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
                 raise ConflictError("Stop the active session before archiving")
             rec = self.record
             settings_changed = any(
-                key in fields and fields[key] != getattr(rec, key)
+                key in clean_fields and clean_fields[key] != getattr(rec, key)
                 for key in ("permission_mode", "model", "reasoning_effort")
             )
             is_idle = self.status == SessionStatus.IDLE
-        self.update_record_fields(**fields)
+        self.update_record_fields(**clean_fields)
         if settings_changed and is_idle:
             self._stop_adapter_unlocked()
             self.clear_pending_approvals()
@@ -416,7 +467,7 @@ class ChatSession:
 
     def _ensure_adapter_unlocked(self) -> _BaseChatAdapter:
         with self._lock:
-            if self.status == SessionStatus.EXITED:
+            if self.status == SessionStatus.EXITED or self._terminating:
                 raise ConflictError("Chat session has been terminated")
             existing, agent_type = self._adapter, self.record.agent_type
             use_fallback, needs_restart = self._use_codex_exec_fallback, self._restart_adapter_on_next_turn
@@ -450,7 +501,7 @@ class ChatSession:
             raise ValidationError(f"Unsupported chat agent_type: {agent_type}")
 
         with self._lock:
-            terminated = self.status == SessionStatus.EXITED
+            terminated = self.status == SessionStatus.EXITED or self._terminating
             if not terminated:
                 self._adapter = spawned
         if terminated:
@@ -504,11 +555,19 @@ class ChatSession:
         with self._adapter_lifecycle_lock:
             with self._lock:
                 self._assert_idle_locked("A turn is already in progress; steer or stop it first")
-                needs_auto_title, was_archived = self.record.title_source == "default", bool(self.record.archived)
+                prev_record = self.record
+                needs_auto_title, was_archived = prev_record.title_source == "default", bool(prev_record.archived)
+                saved_resume_at = (self._resume_at_uuid or prev_record.pending_resume_at or "").strip()
 
             adapter_text, title_text, resolved_attachments = self._prepare_turn_input(text, attachment_ids)
+            rollback_settings: Dict[str, Any] = {}
             if setting_updates:
+                for key in setting_updates:
+                    if hasattr(prev_record, key):
+                        rollback_settings[key] = getattr(prev_record, key)
                 self._apply_settings_unlocked(setting_updates)
+            with self._lock:
+                had_adapter = self._adapter is not None
             msg_meta = _build_user_msg_meta(extra_metadata, resolved_attachments)
             user_msg = self.store.append_chat_message(
                 session_id=self.record.id, role="user", kind="text", content=text, metadata=msg_meta, status="done"
@@ -519,11 +578,24 @@ class ChatSession:
             self._broadcast({"type": "message_added", "message": user_msg.to_dict()})
             try:
                 adapter = self._ensure_adapter_unlocked()
-                adapter.send_user_message(adapter_text, user_msg_id=user_msg.id, attachments=resolved_attachments)
+                try:
+                    adapter.send_user_message(adapter_text, user_msg_id=user_msg.id, attachments=resolved_attachments)
+                except (ValidationError, _AppServerUnavailableError):
+                    if not had_adapter or adapter.is_alive():
+                        raise
+                    adapter = self._ensure_adapter_unlocked()
+                    adapter.send_user_message(adapter_text, user_msg_id=user_msg.id, attachments=resolved_attachments)
             except Exception:
                 self.store.delete_chat_message(user_msg.id)
+                restore_fields = dict(rollback_settings)
                 if was_archived:
-                    self.update_record_fields(archived=True)
+                    restore_fields["archived"] = True
+                if restore_fields:
+                    self.update_record_fields(**restore_fields)
+                if saved_resume_at and not (self._resume_at_uuid or self.record.pending_resume_at):
+                    self.set_resume_at_uuid(saved_resume_at)
+                if rollback_settings or saved_resume_at:
+                    self._stop_adapter_unlocked()
                 self.set_status(SessionStatus.IDLE)
                 self._broadcast(self.snapshot_payload())
                 raise
@@ -686,13 +758,11 @@ class ChatSession:
             adapter.resolve_approval(request_id, decision, message=message, answers=answers)
             with self._lock:
                 self._pending_approvals.pop(request_id, None)
-                still_pending = bool(self._pending_approvals)
         finally:
             with self._lock:
                 self._resolving_approvals.discard(request_id)
         self._broadcast({"type": "approval_resolved", "request_id": request_id, "decision": decision})
-        if not still_pending:
-            self.set_status(SessionStatus.RUNNING)
+        self.transition_status(SessionStatus.NEEDS_INPUT, SessionStatus.RUNNING, require_no_pending=True)
 
     def interrupt(self) -> None:
         with self._lock:
@@ -714,13 +784,12 @@ class ChatSession:
             adapter.interrupt()
         if was_needs_input:
             with self._lock:
-                still_needs_input, has_pending = self.status == SessionStatus.NEEDS_INPUT, bool(self._pending_approvals)
-            if still_needs_input:
-                if adapter is None or not adapter.is_alive():
-                    self.clear_pending_approvals()
-                    self.set_status(SessionStatus.IDLE)
-                elif not has_pending:
-                    self.set_status(SessionStatus.RUNNING)
+                same_adapter = self._adapter is adapter
+            if same_adapter and (adapter is None or not adapter.is_alive()):
+                self.clear_pending_approvals()
+                self.transition_status(SessionStatus.NEEDS_INPUT, SessionStatus.IDLE)
+            else:
+                self.transition_status(SessionStatus.NEEDS_INPUT, SessionStatus.RUNNING, require_no_pending=True)
 
     def on_adapter_exit(self, adapter: _BaseChatAdapter, exit_code: Optional[int], stderr_text: str) -> None:
         with self._lock:
@@ -728,21 +797,57 @@ class ChatSession:
                 return
             self._adapter = None
             was_running = self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT)
-        self.clear_pending_approvals()
-        if was_running and exit_code not in (None, 0):
+        if not was_running:
+            return
+        with self._lock:
+            if self._adapter is not None or self.status == SessionStatus.EXITED or self._terminating:
+                return
+            remaining = list(self._pending_approvals.keys())
+            self._pending_approvals.clear()
+        for req_id in remaining:
+            self._broadcast({"type": "approval_resolved", "request_id": req_id, "decision": "expired"})
+        if exit_code not in (None, 0):
             detail = stderr_text.strip() or f"Agent process exited with code {exit_code}"
             self.append_message(role="assistant", kind="error", content=detail, status="error")
-        if self.status != SessionStatus.EXITED:
-            self.set_status(SessionStatus.IDLE, exit_code=exit_code)
+        changed = cleared_activity = False
+        with self._lock:
+            if self._adapter is None and self.status != SessionStatus.EXITED and not self._terminating:
+                if self.status != SessionStatus.IDLE or self.exit_code != exit_code:
+                    self.status, self.exit_code, changed = SessionStatus.IDLE, exit_code, True
+                if self.activity:
+                    self.activity, cleared_activity = "", True
+                sid, wt_id = self.record.id, self.record.worktree_id
+        if changed or cleared_activity:
+            self._emit_status_events(sid, wt_id, SessionStatus.IDLE, exit_code, changed, cleared_activity)
 
     def terminate(self, close_code: int = 1000) -> None:
-        with self._adapter_lifecycle_lock:
+        exit_code: Optional[int] = None
+        if self._adapter_lifecycle_lock.acquire(blocking=False):
+            try:
+                with self._lock:
+                    self._terminating = True
+                    adapter, self._adapter = self._adapter, None
+                exit_code = adapter.stop() if adapter is not None else None
+            finally:
+                self._adapter_lifecycle_lock.release()
+        else:
             with self._lock:
+                self._terminating = True
                 adapter, self._adapter = self._adapter, None
             exit_code = adapter.stop() if adapter is not None else None
-            self.clear_pending_approvals()
-            self.set_status(SessionStatus.EXITED, exit_code=exit_code)
-            close_all_sockets(self._subscribers, self._lock, close_code)
+            if self._adapter_lifecycle_lock.acquire(timeout=2.0):
+                try:
+                    with self._lock:
+                        extra, self._adapter = self._adapter, None
+                    if extra is not None:
+                        extra_code = extra.stop()
+                        if exit_code is None:
+                            exit_code = extra_code
+                finally:
+                    self._adapter_lifecycle_lock.release()
+        self.clear_pending_approvals()
+        self.set_status(SessionStatus.EXITED, exit_code=exit_code)
+        close_all_sockets(self._subscribers, self._lock, close_code)
 
 
 class ChatManager:
@@ -795,6 +900,8 @@ class ChatManager:
             raise ValidationError(f"Chat mode only supports claude or codex, got: {agent_type}")
         permission_mode = normalize_permission_mode(permission_mode)
         clean_effort = validate_reasoning_effort(reasoning_effort)
+        clean_model = validate_model(model)
+        clean_provider_sid = validate_provider_session_id(provider_session_id)
         if check_binary and resolve_binary(agent_type) is None:
             raise ValidationError(f"Executable not found on PATH: {agent_type}")
 
@@ -808,7 +915,7 @@ class ChatManager:
             agent_type=agent_type, command=agent_type, cwd=cwd, tmux_session=None,
             env_overrides_json=json.dumps(redact_env_overrides(clean_env)),
             created_at=now, mode=SessionMode.CHAT.value,
-            provider_session_id=provider_session_id.strip(), model=model.strip(),
+            provider_session_id=clean_provider_sid, model=clean_model,
             reasoning_effort=clean_effort, permission_mode=permission_mode,
             title_source=resolved_title_source, updated_at=now, parent_session_id=parent_session_id.strip(),
         )
@@ -851,7 +958,7 @@ class ChatManager:
         if permission_mode is not None:
             updates["permission_mode"] = normalize_permission_mode(permission_mode)
         if model is not None:
-            updates["model"] = model.strip()
+            updates["model"] = validate_model(model)
         msg = session.send_user_message(
             text, attachment_ids=attachment_ids, setting_updates=updates or None, extra_metadata=extra_metadata
         )
@@ -963,7 +1070,7 @@ class ChatManager:
                 mode=SessionMode.CHAT.value, provider_session_id=new_provider_sid,
                 title_source="user" if explicit_title else "auto", updated_at=now,
                 fork_parent_session_id=parent_rec.id, pending_fork_session_id=pending_fork_sid,
-                pending_fork_resume_at=pending_fork_resume_at, archived=False, parent_session_id="",
+                pending_fork_resume_at=pending_fork_resume_at, pending_resume_at="", archived=False, parent_session_id="",
             )
             created_in_db = False
             try:
