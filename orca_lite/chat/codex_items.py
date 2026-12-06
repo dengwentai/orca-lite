@@ -86,10 +86,9 @@ def _codex_permission_policy(mode: str) -> Tuple[str, str]:
 
 
 def _codex_orca_ctl_shell_config(
-    orca_ctl_enabled: bool,
     env_overrides: Dict[str, str],
 ) -> Optional[Dict[str, str]]:
-    if not (orca_ctl_enabled and env_overrides.get("ORCA_LITE_URL")):
+    if not env_overrides.get("ORCA_LITE_URL"):
         return None
     return {
         f"shell_environment_policy.set.{k}": env_overrides[k]

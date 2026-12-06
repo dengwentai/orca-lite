@@ -149,6 +149,14 @@ export class ChatTimelineController {
     if (!this.timelineEl) {
       return;
     }
+    for (const card of this.timelineEl.querySelectorAll(".chat-dispatch-card[data-child-session-id]")) {
+      const childInfo = this.getSessionInfo(card.dataset.childSessionId);
+      const titleEl = card.querySelector(".chat-dispatch-title");
+      if (childInfo && childInfo.title && titleEl) {
+        titleEl.textContent = childInfo.title;
+        titleEl.title = childInfo.title;
+      }
+    }
     const badges = this.timelineEl.querySelectorAll('[data-testid="msg-sender-badge"]');
     if (badges.length === 0) {
       return;

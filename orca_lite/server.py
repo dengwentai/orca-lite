@@ -93,6 +93,15 @@ def _opt_str(
     return val.strip() if strip else val
 
 
+def _opt_bool(body: Dict[str, Any], key: str, *, default: bool = False) -> bool:
+    if key not in body or body[key] is None:
+        return default
+    val = body[key]
+    if not isinstance(val, bool):
+        raise ValidationError(f"{key} must be a boolean")
+    return val
+
+
 def _opt_no_null_str(
     body: Dict[str, Any],
     key: str,
@@ -583,7 +592,10 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         if parts == ["api", "repos"] and method == "POST":
             body = self._read_json_body()
             path = _req_str(body, "path", error="Repository path is required")
-            self._send_json(HTTPStatus.CREATED, {"repo": app.add_repo(path)})
+            init_flag = _opt_bool(body, "init", default=False)
+            default_branch = _opt_no_null_str(body, "default_branch", default="main", strip=True) or "main"
+            repo = app.add_repo(path, init=init_flag, default_branch=default_branch)
+            self._send_json(HTTPStatus.CREATED, {"repo": repo})
             return True
 
         if len(parts) == 3 and parts[:2] == ["api", "repos"] and method == "DELETE":
@@ -851,7 +863,29 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                 perm = normalize_permission_mode(raw_perm) if raw_perm is not None else None
                 raw_model = _opt_str(body, "model")
                 model_val = validate_model(raw_model) if raw_model is not None else None
-                sender_meta = app.build_sender_metadata(_opt_str(body, "from_session_id"))
+                from_sid = _opt_str(body, "from_session_id")
+                sender_meta = app.build_sender_metadata(from_sid)
+                if _opt_bool(body, "queue_if_busy", default=False):
+                    updates: Dict[str, Any] = {}
+                    if perm is not None:
+                        updates["permission_mode"] = perm
+                    if model_val is not None:
+                        updates["model"] = model_val
+                    res = app.chat_manager.get_or_load(sid).enqueue_message(
+                        text,
+                        attachment_ids=attachment_ids,
+                        setting_updates=updates or None,
+                        extra_metadata=sender_meta,
+                        immediate_if_idle=True,
+                    )
+                    app.record_cross_session_link(
+                        from_sid,
+                        sid,
+                        action="queued" if res.get("queued") else "sent",
+                        target_summary=res.get("session"),
+                    )
+                    self._send_json(HTTPStatus.ACCEPTED, res)
+                    return True
                 user_msg, summary = app.chat_manager.send_message(
                     sid,
                     text,
@@ -860,7 +894,44 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     attachment_ids=attachment_ids,
                     extra_metadata=sender_meta,
                 )
+                app.record_cross_session_link(from_sid, sid, action="sent", target_summary=summary)
                 self._send_json(HTTPStatus.ACCEPTED, {"message": user_msg.to_dict(), "session": summary})
+                return True
+            return False
+
+        if action == "queue":
+            sess = app.chat_manager.get_or_load(sid)
+            if len(parts) == 4 and method == "POST":
+                body = self._read_json_body()
+                parsed_in = _parse_chat_input(body, require_non_empty=True)
+                assert parsed_in is not None
+                text, attachment_ids = parsed_in
+                from_sid = _opt_str(body, "from_session_id")
+                sender_meta = app.build_sender_metadata(from_sid)
+                res = sess.enqueue_message(
+                    text,
+                    attachment_ids=attachment_ids,
+                    extra_metadata=sender_meta,
+                    immediate_if_idle=_opt_bool(body, "immediate_if_idle", default=True),
+                )
+                app.record_cross_session_link(
+                    from_sid,
+                    sid,
+                    action="queued" if res.get("queued") else "sent",
+                    target_summary=res.get("session"),
+                )
+                self._send_json(HTTPStatus.ACCEPTED, res)
+                return True
+            if len(parts) == 5 and parts[4] == "resume" and method == "POST":
+                self._read_json_body()
+                self._send_json(HTTPStatus.OK, sess.resume_queue())
+                return True
+            if len(parts) == 5 and method == "DELETE":
+                self._send_json(HTTPStatus.OK, sess.remove_queued_message(parts[4]))
+                return True
+            if len(parts) == 6 and parts[5] == "steer" and method == "POST":
+                self._read_json_body()
+                self._send_json(HTTPStatus.ACCEPTED, sess.steer_queued_message(parts[4]))
                 return True
             return False
 
@@ -869,13 +940,15 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             parsed_in = _parse_chat_input(body, require_non_empty=True)
             assert parsed_in is not None
             text, attachment_ids = parsed_in
-            sender_meta = app.build_sender_metadata(_opt_str(body, "from_session_id"))
+            from_sid = _opt_str(body, "from_session_id")
+            sender_meta = app.build_sender_metadata(from_sid)
             user_msg, summary = app.chat_manager.steer_message(
                 sid,
                 text,
                 attachment_ids=attachment_ids,
                 extra_metadata=sender_meta,
             )
+            app.record_cross_session_link(from_sid, sid, action="steered", target_summary=summary)
             self._send_json(HTTPStatus.ACCEPTED, {"message": user_msg.to_dict(), "session": summary})
             return True
 
@@ -974,21 +1047,11 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.CREATED, result)
         return True
 
-    def _handle_patch_settings(self) -> None:
-        app = self._app()
-        body = self._read_json_body()
-        updated = app.update_settings(body)
-        self._send_json(HTTPStatus.OK, {"settings": updated})
-
     def _dispatch_api(self, method: str, parts: List[str], query: Dict[str, List[str]]) -> None:
         app = self._app()
         if parts == ["api", "health"] and method == "GET":
             refresh = parse_bool(query.get("refresh", [None])[0], default=False)
             self._send_json(HTTPStatus.OK, app.health_status(refresh=refresh))
-            return
-
-        if parts == ["api", "settings"] and method == "PATCH":
-            self._handle_patch_settings()
             return
 
         if self._handle_dispatch_api(method, parts):

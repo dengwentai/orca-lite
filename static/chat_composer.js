@@ -25,8 +25,8 @@ const MEDIA_TYPE_EXT = {
 };
 
 const COMPOSER_IDLE_PLACEHOLDER = "Ask anything, @ to mention files, / for commands...";
-const COMPOSER_STEER_PLACEHOLDER = "Steer agent mid-turn (Enter to steer)...";
-const COMPOSER_APPROVAL_PLACEHOLDER = "Resolve the pending approval or click Stop first...";
+const COMPOSER_RUNNING_PLACEHOLDER = "Enter to queue next, Ctrl+Enter / ⌘+Enter to steer mid-turn...";
+const COMPOSER_APPROVAL_PLACEHOLDER = "Enter to queue behind approval, or resolve the approval above...";
 const APPROVAL_BLOCKED_TOAST = "Resolve the pending approval or click Stop first";
 
 function normalizeImageType(rawType) {
@@ -73,6 +73,7 @@ export class ChatComposerController {
     this.modelLabelEl = q('[data-role="model-label"]');
     this.modelMenuEl = q('[data-role="model-menu"]');
     this.steerBtn = q('[data-role="steer-btn"]');
+    this.queueBtn = q('[data-role="queue-btn"]');
     this.submitBtn = q('[data-role="submit-btn"]');
 
     this.autocomplete = new ChatAutocompleteController({
@@ -80,7 +81,6 @@ export class ChatComposerController {
       mentionMenuEl: this.mentionMenuEl,
       slashMenuEl: this.slashMenuEl,
       getSession: opts.getSession,
-      isOrcaCtlEnabled: opts.isOrcaCtlEnabled,
       isDisposed: opts.isDisposed,
       onResizeInput: () => this.autoResizeInput(),
     });
@@ -115,12 +115,6 @@ export class ChatComposerController {
   focus() {
     if (!this.opts.isDisposed() && this.composerInput) {
       this.composerInput.focus();
-    }
-  }
-
-  refreshSlashMenu() {
-    if (this.autocomplete) {
-      this.autocomplete.refreshSlashMenuIfOpen();
     }
   }
 
@@ -413,7 +407,7 @@ export class ChatComposerController {
     if (this.composerInput) {
       this.composerInput.disabled = isMutating;
       this.composerInput.placeholder = isRunning
-        ? COMPOSER_STEER_PLACEHOLDER
+        ? COMPOSER_RUNNING_PLACEHOLDER
         : isNeedsInput
           ? COMPOSER_APPROVAL_PLACEHOLDER
           : COMPOSER_IDLE_PLACEHOLDER;
@@ -427,6 +421,10 @@ export class ChatComposerController {
     if (this.steerBtn) {
       this.steerBtn.classList.toggle("hidden", !isRunning);
       this.steerBtn.disabled = isMutating || isUploading || this.submitting;
+    }
+    if (this.queueBtn) {
+      this.queueBtn.classList.toggle("hidden", !isTurnActive);
+      this.queueBtn.disabled = isMutating || isUploading || this.submitting;
     }
     if (this.submitBtn) {
       this.submitBtn.classList.toggle("is-stop", isTurnActive);
@@ -482,11 +480,50 @@ export class ChatComposerController {
     }
   }
 
+  restoreQueuedDraft(item, { focus = true } = {}) {
+    const incomingText = String(item?.text || "");
+    const existingText = this.composerInput ? this.composerInput.value : "";
+    const nextText =
+      incomingText && existingText.trim()
+        ? `${incomingText}\n\n${existingText}`
+        : incomingText || existingText;
+    const rawAttachments = Array.isArray(item?.attachments) && item.attachments.length > 0
+      ? item.attachments
+      : Array.isArray(item?.attachment_ids)
+        ? item.attachment_ids.map((id) => ({ id }))
+        : [];
+    if (rawAttachments.length > 0) {
+      const seenIds = new Set(this.pendingAttachments.map((a) => a.id).filter(Boolean));
+      const restored = [];
+      for (const att of rawAttachments) {
+        const id = typeof att?.id === "string" ? att.id.trim() : "";
+        if (!id || seenIds.has(id)) {
+          continue;
+        }
+        seenIds.add(id);
+        restored.push({
+          tempId: `queued-${id}`,
+          id,
+          filename: att.filename || "image",
+          mediaType: att.media_type || "",
+          url: att.url || `/api/attachments/${encodeURIComponent(id)}`,
+          uploading: false,
+        });
+      }
+      if (restored.length > 0) {
+        this.pendingAttachments = [...restored, ...this.pendingAttachments];
+        this.renderAttachmentStrip();
+      }
+    }
+    this.setDraftText(nextText, { focus });
+    this.syncControls();
+  }
+
   async submitFromComposer(mode) {
     if (this.submitting || this.opts.isMutating()) {
       return false;
     }
-    if (this.opts.getSession().status === "needs_input") {
+    if (mode !== "queue" && this.opts.getSession().status === "needs_input") {
       this.toast(APPROVAL_BLOCKED_TOAST, "info");
       return false;
     }
@@ -518,7 +555,9 @@ export class ChatComposerController {
       ok =
         mode === "steer"
           ? await this.steerText(text, { attachmentIds })
-          : await this.sendText(text, { attachmentIds });
+          : mode === "queue"
+            ? await this.queueText(text, { attachmentIds })
+            : await this.sendText(text, { attachmentIds });
     } finally {
       this.submitting = false;
       if (!ok && !this.opts.isDisposed()) {
@@ -542,15 +581,16 @@ export class ChatComposerController {
 
   async dispatchMessage(mode, rawText, { attachmentIds = [] } = {}) {
     const isSteer = mode === "steer";
+    const isQueue = mode === "queue";
     if (this.opts.isMutating()) {
       return false;
     }
     const session = this.opts.getSession();
-    if (session.status === "needs_input") {
+    if (!isQueue && session.status === "needs_input") {
       this.toast(APPROVAL_BLOCKED_TOAST, "info");
       return false;
     }
-    if (isSteer ? session.status !== "running" : session.status === "running") {
+    if (isSteer && session.status !== "running") {
       return false;
     }
     const text = String(rawText ?? "").trim();
@@ -561,18 +601,9 @@ export class ChatComposerController {
       return false;
     }
     const ctlMatch = text.match(/^\s*\/ctl(?:\s+([\s\S]*))?$/i);
-    if (ctlMatch) {
-      if (!this.opts.isOrcaCtlEnabled()) {
-        this.toast(
-          "orca-ctl is disabled globally; enable orca-ctl in the bottom-left sidebar to use /ctl",
-          "error"
-        );
-        return false;
-      }
-      if (!(ctlMatch[1] || "").trim()) {
-        this.toast("Usage: /ctl <instruction>", "error");
-        return false;
-      }
+    if (ctlMatch && !(ctlMatch[1] || "").trim()) {
+      this.toast("Usage: /ctl <instruction>", "error");
+      return false;
     }
     this.autocomplete.closeAll();
     this.closePermissionMenu();
@@ -581,19 +612,26 @@ export class ChatComposerController {
     }
     const permission_mode = session.permission_mode || "full";
     try {
-      const body = isSteer ? { text } : { text, permission_mode };
+      const body = isSteer
+        ? { text }
+        : isQueue
+          ? { text, immediate_if_idle: true }
+          : { text, permission_mode, queue_if_busy: true };
       if (cleanAttachmentIds.length > 0) {
         body.attachment_ids = cleanAttachmentIds;
       }
       if (isSteer) {
         await api.steerChatMessage(this.sessionId, body);
+      } else if (isQueue) {
+        await api.queueChatMessage(this.sessionId, body);
       } else {
         await api.sendChatMessage(this.sessionId, body);
       }
       return true;
     } catch (err) {
       this.toast(
-        err.message || (isSteer ? "Failed to steer message" : "Failed to send message"),
+        err.message ||
+          (isSteer ? "Failed to steer message" : isQueue ? "Failed to queue message" : "Failed to send message"),
         "error"
       );
       return false;
@@ -606,6 +644,10 @@ export class ChatComposerController {
 
   steerText(rawText, options = {}) {
     return this.dispatchMessage("steer", rawText, options);
+  }
+
+  queueText(rawText, options = {}) {
+    return this.dispatchMessage("queue", rawText, options);
   }
 
   async handleAction(action, el, event) {
@@ -661,6 +703,12 @@ export class ChatComposerController {
     if (action === "steer") {
       if (!el.disabled) {
         await this.submitFromComposer("steer");
+      }
+      return true;
+    }
+    if (action === "queue") {
+      if (!el.disabled) {
+        await this.submitFromComposer("queue");
       }
       return true;
     }
@@ -776,7 +824,14 @@ export class ChatComposerController {
       }
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
-        this.submitFromComposer(this.opts.getSession().status === "running" ? "steer" : "send");
+        const status = this.opts.getSession().status;
+        if (status === "running") {
+          this.submitFromComposer(event.ctrlKey || event.metaKey ? "steer" : "queue");
+        } else if (status === "needs_input") {
+          this.submitFromComposer("queue");
+        } else {
+          this.submitFromComposer("send");
+        }
       }
     });
   }

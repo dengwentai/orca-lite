@@ -60,6 +60,7 @@ function buildChatShellHtml() {
       <div class="chat-mention-menu hidden" data-role="mention-menu" data-testid="chat-mention-menu"></div>
       <div class="chat-slash-menu hidden" data-role="slash-menu" data-testid="chat-slash-menu"></div>
       <div class="chat-todo-dock-slot hidden" data-role="todo-dock"></div>
+      <div class="chat-queue-dock-slot hidden" data-role="queue-dock" data-testid="chat-queue-dock"></div>
       <div class="chat-composer-card" data-role="composer-card">
         <div class="chat-attachment-strip hidden" data-role="attachment-strip" data-testid="chat-attachment-strip"></div>
         <textarea class="chat-composer-input" rows="1" placeholder="Ask anything, @ to mention files, / for commands..." data-testid="chat-composer-input"></textarea>
@@ -80,7 +81,8 @@ function buildChatShellHtml() {
               <div class="chat-model-menu hidden" data-role="model-menu" data-testid="chat-model-menu"></div>
               <button type="button" class="chat-model-btn" data-action="toggle-model-menu" data-testid="chat-model-btn" title="Switch model"><span class="chat-model-label" data-role="model-label">Default</span><span class="chat-model-caret" aria-hidden="true">▾</span></button>
             </div>
-            <button type="button" class="chat-steer-btn hidden" data-action="steer" data-role="steer-btn" data-testid="chat-steer-btn" title="Steer agent mid-turn (Enter)">Steer</button>
+            <button type="button" class="chat-steer-btn hidden" data-action="steer" data-role="steer-btn" data-testid="chat-steer-btn" title="Steer mid-turn (Ctrl+Enter / ⌘+Enter)">Steer</button>
+            <button type="button" class="chat-queue-btn hidden" data-action="queue" data-role="queue-btn" data-testid="chat-queue-btn" title="Queue next message (Enter)">Queue</button>
             <button type="button" class="chat-submit-btn" data-role="submit-btn" data-testid="chat-send-btn" title="Send message (Enter)" aria-label="Send message">${SEND_ARROW_SVG}</button>
           </div>
         </div>
@@ -100,6 +102,7 @@ class ChatPane {
     this.todos = [];
     this.todosExplanation = "";
     this.todoDockExpanded = false;
+    this.queue = { items: [], paused: false };
     this.connectionState = "connecting";
     this.theme = getDocumentTheme();
     this.disposed = false;
@@ -109,6 +112,7 @@ class ChatPane {
     this.hostEl.dataset.sessionId = this.sessionId;
     this.hostEl.innerHTML = buildChatShellHtml();
     this.todoDockSlotEl = this.hostEl.querySelector('[data-role="todo-dock"]');
+    this.queueDockSlotEl = this.hostEl.querySelector('[data-role="queue-dock"]');
     this.contextUsageEl = this.hostEl.querySelector('[data-role="context-usage"]');
 
     this.timeline = new ChatTimelineController({
@@ -138,8 +142,6 @@ class ChatPane {
       isRewinding: () => this.timeline.rewinding,
       isForking: () => this.timeline.forking,
       isDisposed: () => this.disposed,
-      isOrcaCtlEnabled: () =>
-        typeof callbacks.isOrcaCtlEnabled === "function" ? Boolean(callbacks.isOrcaCtlEnabled()) : true,
       getAvailableModels: callbacks.getAvailableModels || null,
       onPinToBottom: () => {
         this.timeline.pinnedToBottom = true;
@@ -178,6 +180,7 @@ class ChatPane {
     this.composer.syncControls();
     this.renderContextUsage();
     this.renderTodoDock();
+    this.renderQueueDock();
     this.bindEvents();
     this.timeline.renderTimeline();
     this.wsClient.connect();
@@ -220,9 +223,12 @@ class ChatPane {
     }
     this.timeline.renderParentBreadcrumb();
     this.composer.syncControls();
-    prevStatus !== this.session.status
-      ? this.timeline.renderTimeline()
-      : this.timeline.patchWorkingActivityInPlace();
+    if (prevStatus !== this.session.status) {
+      this.renderQueueDock();
+      this.timeline.renderTimeline();
+    } else {
+      this.timeline.patchWorkingActivityInPlace();
+    }
   }
 
   handleRewindApplied(res, { restoreDraftText = null } = {}) {
@@ -285,6 +291,53 @@ class ChatPane {
     );
   }
 
+  renderQueueDock() {
+    if (!this.queueDockSlotEl) {
+      return;
+    }
+    const items = Array.isArray(this.queue?.items) ? this.queue.items : [];
+    const paused = Boolean(this.queue?.paused);
+    if (items.length === 0) {
+      this.queueDockSlotEl.classList.add("hidden");
+      this.queueDockSlotEl.innerHTML = "";
+      return;
+    }
+    const isRunning = this.session.status === "running";
+    const pausedHtml = paused
+      ? `<span class="chat-queue-paused">Paused</span><button type="button" class="btn btn-primary btn-xs" data-action="resume-queue" data-testid="queue-resume-btn">Send next</button>`
+      : "";
+    const rowsHtml = items
+      .map((item, idx) => {
+        const raw = String(item.text || "").replace(/\s+/g, " ").trim() || "(Attachment)";
+        const preview = raw.length > 96 ? `${raw.slice(0, 95)}…` : raw;
+        const steerBtn = isRunning
+          ? `<button type="button" class="btn btn-ghost btn-xs" data-action="steer-queued" data-queue-id="${escapeHtml(item.id)}" data-testid="queue-steer-${escapeHtml(item.id)}" title="Steer mid-turn now">Steer</button>`
+          : "";
+        return `
+          <div class="chat-queue-item" data-testid="queue-item-${escapeHtml(item.id)}">
+            <span class="chat-queue-idx">${idx + 1}.</span>
+            <span class="chat-queue-item-text" title="${escapeHtml(item.text || "")}">${escapeHtml(preview)}</span>
+            <span class="chat-queue-item-actions">
+              ${steerBtn}
+              <button type="button" class="btn btn-ghost btn-xs" data-action="edit-queued" data-queue-id="${escapeHtml(item.id)}" data-testid="queue-edit-${escapeHtml(item.id)}" title="Move back to input">Edit</button>
+              <button type="button" class="icon-btn icon-btn-xs" data-action="remove-queued" data-queue-id="${escapeHtml(item.id)}" data-testid="queue-remove-${escapeHtml(item.id)}" title="Cancel queued message">&times;</button>
+            </span>
+          </div>
+        `;
+      })
+      .join("");
+    this.queueDockSlotEl.classList.remove("hidden");
+    this.queueDockSlotEl.innerHTML = `
+      <div class="chat-queue-dock">
+        <div class="chat-queue-head">
+          <span class="chat-queue-title">Queued (${items.length})</span>
+          <span class="chat-queue-head-actions">${pausedHtml}<button type="button" class="btn btn-ghost btn-xs" data-action="clear-queue" data-testid="queue-clear-btn">Clear</button></span>
+        </div>
+        <div class="chat-queue-list">${rowsHtml}</div>
+      </div>
+    `;
+  }
+
   async interruptTurn() {
     if (this.wsClient.sendJson({ type: "interrupt" })) {
       return;
@@ -293,6 +346,20 @@ class ChatPane {
       await api.interruptSession(this.sessionId);
     } catch (err) {
       this.callbacks.onToast?.(err.message, "error");
+    }
+  }
+
+  async runQueueAction(actionFn, fallbackError) {
+    try {
+      const res = await actionFn();
+      if (res && res.queue) {
+        this.queue = res.queue;
+        this.renderQueueDock();
+      }
+      return true;
+    } catch (err) {
+      this.callbacks.onToast?.(err.message || fallbackError, "error");
+      return false;
     }
   }
 
@@ -365,6 +432,45 @@ class ChatPane {
         this.todoDockExpanded = !this.todoDockExpanded;
         this.renderTodoDock();
         return;
+      case "resume-queue":
+        await this.runQueueAction(() => api.resumeSessionQueue(this.sessionId), "Failed to resume queue");
+        return;
+      case "clear-queue":
+        await this.runQueueAction(() => api.removeQueuedMessage(this.sessionId, "*"), "Failed to clear queue");
+        return;
+      case "remove-queued": {
+        const qid = el.dataset.queueId;
+        if (qid) {
+          await this.runQueueAction(
+            () => api.removeQueuedMessage(this.sessionId, qid),
+            "Failed to remove queued message"
+          );
+        }
+        return;
+      }
+      case "edit-queued": {
+        const qid = el.dataset.queueId;
+        const found = (this.queue?.items || []).find((it) => it.id === qid);
+        if (!found) return;
+        const ok = await this.runQueueAction(
+          () => api.removeQueuedMessage(this.sessionId, qid),
+          "Failed to edit queued message"
+        );
+        if (ok) {
+          this.composer.restoreQueuedDraft(found, { focus: true });
+        }
+        return;
+      }
+      case "steer-queued": {
+        const qid = el.dataset.queueId;
+        if (qid) {
+          await this.runQueueAction(
+            () => api.steerQueuedMessage(this.sessionId, qid),
+            "Failed to steer queued message"
+          );
+        }
+        return;
+      }
       case "submit-question":
         if (el.dataset.requestId && !el.disabled) {
           await this.timeline.submitQuestionApproval(el.dataset.requestId);
@@ -523,10 +629,15 @@ class ChatPane {
             : "";
       this.todos = Array.isArray(event.todos) ? event.todos : [];
       this.todosExplanation = typeof event.todos_explanation === "string" ? event.todos_explanation : "";
+      this.queue =
+        event.queue && typeof event.queue === "object"
+          ? { items: Array.isArray(event.queue.items) ? event.queue.items : [], paused: Boolean(event.queue.paused) }
+          : { items: [], paused: false };
       this.timeline.renderParentBreadcrumb();
       this.composer.syncControls();
       this.renderContextUsage();
       this.renderTodoDock();
+      this.renderQueueDock();
       this.timeline.renderTimeline();
       if (event.session) {
         this.callbacks.onSessionUpdated?.(this.session);
@@ -605,6 +716,15 @@ class ChatPane {
       return;
     }
 
+    if (event.type === "queue_updated" && event.queue) {
+      this.queue = {
+        items: Array.isArray(event.queue.items) ? event.queue.items : [],
+        paused: Boolean(event.queue.paused),
+      };
+      this.renderQueueDock();
+      return;
+    }
+
     if (event.type === "status") {
       this.session.status = event.status || "idle";
       this.session.exit_code = event.exit_code ?? null;
@@ -618,6 +738,7 @@ class ChatPane {
         this.timeline.clearArmedRewind();
       }
       this.composer.syncControls();
+      this.renderQueueDock();
       this.callbacks.onStatus?.(this.sessionId, this.session.status, this.session.exit_code);
       this.timeline.renderTimeline();
       return;
@@ -703,10 +824,6 @@ export class ChatManager {
 
   syncAllLineage() {
     for (const pane of this.panes.values()) pane.timeline.syncLineage();
-  }
-
-  refreshSlashMenus() {
-    for (const pane of this.panes.values()) pane.composer.refreshSlashMenu();
   }
 
   focus(sessionId) {

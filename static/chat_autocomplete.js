@@ -18,7 +18,6 @@ export class ChatAutocompleteController {
     mentionMenuEl,
     slashMenuEl,
     getSession,
-    isOrcaCtlEnabled,
     isDisposed,
     onResizeInput,
   } = {}) {
@@ -26,7 +25,6 @@ export class ChatAutocompleteController {
     this.mentionMenuEl = mentionMenuEl || null;
     this.slashMenuEl = slashMenuEl || null;
     this.getSession = typeof getSession === "function" ? getSession : () => ({});
-    this.isOrcaCtlEnabled = typeof isOrcaCtlEnabled === "function" ? isOrcaCtlEnabled : () => true;
     this.isDisposed = typeof isDisposed === "function" ? isDisposed : () => false;
     this.onResizeInput = typeof onResizeInput === "function" ? onResizeInput : () => {};
 
@@ -402,20 +400,13 @@ export class ChatAutocompleteController {
 
   getAvailableSlashCommands() {
     const base = Array.isArray(this.slashState.allCommands) ? this.slashState.allCommands : [];
-    const includeCtl = this.slashState.trigger === "/" && Boolean(this.isOrcaCtlEnabled());
-    if (!includeCtl) {
+    if (this.slashState.trigger !== "/") {
       return base;
     }
     const filtered = base.filter(
       (cmd) => !((cmd.prefix || "/") === "/" && String(cmd.name || "").toLowerCase() === "ctl")
     );
     return [ORCA_CTL_SLASH_COMMAND, ...filtered];
-  }
-
-  refreshSlashMenuIfOpen() {
-    if (this.slashState.open) {
-      this.updateSlashMatches();
-    }
   }
 
   updateSlashMatches() {

@@ -293,10 +293,25 @@ def _cmd_send(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]
     sid = quote(args.session_id, safe="")
     endpoint = f"/api/sessions/{sid}/steer" if args.steer else f"/api/sessions/{sid}/messages"
     body: Dict[str, Any] = {"text": prompt}
+    if args.queue:
+        body["queue_if_busy"] = True
     from_sid = os.environ.get("ORCA_LITE_SESSION_ID", "").strip()
     if from_sid:
         body["from_session_id"] = from_sid
     return client.request_json("POST", endpoint, body=body)
+
+
+def _cmd_repo_add(client: OrcaCtlClient, args: argparse.Namespace) -> Dict[str, Any]:
+    raw_path = (args.path or "").strip()
+    if not raw_path:
+        raise CtlError("path is required")
+    resolved_path = os.path.abspath(os.path.expanduser(raw_path))
+    payload: Dict[str, Any] = {"path": resolved_path}
+    if args.init:
+        payload["init"] = True
+    if args.branch:
+        payload["default_branch"] = args.branch
+    return client.request_json("POST", "/api/repos", body=payload)
 
 
 def _resolve_repo_for_worktree_id(repos: List[Dict[str, Any]], worktree_id: str) -> Optional[Dict[str, Any]]:
@@ -394,12 +409,30 @@ def _register_status_command(subparsers: Any) -> None:
 
 
 def _register_send_command(subparsers: Any) -> None:
-    p = subparsers.add_parser("send", help="Send a follow-up or steer message to an existing session")
+    p = subparsers.add_parser("send", help="Send a follow-up, queued, or steer message to an existing session")
     p.add_argument("session_id", help="Target session ID")
     p.add_argument("--prompt", default=None, help="Prompt text to send")
     p.add_argument("--prompt-file", default=None, help="Read prompt from file (use '-' for stdin)")
-    p.add_argument("--steer", action="store_true", help="Send as a mid-turn steer message")
+    mode_group = p.add_mutually_exclusive_group()
+    mode_group.add_argument("--steer", action="store_true", help="Send as a mid-turn steer message")
+    mode_group.add_argument("--queue", action="store_true", help="Queue behind the active turn if the session is busy")
     p.set_defaults(handler=_cmd_send)
+
+
+def _register_repo_command(subparsers: Any) -> None:
+    p = subparsers.add_parser(
+        "repo",
+        help="Register or initialize git repositories in the workspace server",
+        epilog=_SAFETY_NOTE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.set_defaults(_help_parser=p)
+    repo_sub = p.add_subparsers(dest="repo_command")
+    p_add = repo_sub.add_parser("add", help="Register a local git repository (or initialize a new one with --init)")
+    p_add.add_argument("path", help="Local directory path for the repository")
+    p_add.add_argument("--init", action="store_true", help="Create directory if needed and run git init before registering")
+    p_add.add_argument("--branch", default=None, help="Initial branch name when using --init (default: main)")
+    p_add.set_defaults(handler=_cmd_repo_add)
 
 
 def _register_worktree_command(subparsers: Any) -> None:
@@ -426,6 +459,7 @@ def _register_worktree_command(subparsers: Any) -> None:
 
 _COMMAND_REGISTRARS: List[Callable[[Any], None]] = [
     _register_repos_command,
+    _register_repo_command,
     _register_dispatch_command,
     _register_sessions_command,
     _register_status_command,

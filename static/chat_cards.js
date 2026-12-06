@@ -27,6 +27,13 @@ const DISPATCH_STATUS_LABELS = {
   exited: "Exited",
 };
 
+const DISPATCH_ACTION_LABELS = {
+  dispatched: "Dispatched",
+  sent: "Sent",
+  queued: "Queued",
+  steered: "Steered",
+};
+
 const SAFE_HTTP_URL_RE = new RegExp("^https?:" + String.fromCharCode(47, 47) + "[^\\s<>\"']+$", "i");
 
 export function getDispatchStatusMeta(status) {
@@ -442,14 +449,16 @@ export function renderMessageItemHtml(
     const worktreeName = String(meta.worktree_name || "").trim();
     const branch = String(meta.branch || "").trim();
     const agentLabel = formatAgentLabel(meta.agent_type);
-    const title = String(meta.title || msg.content || "").trim();
-    const targetSuffix = worktreeName || branch;
-    const targetPath =
-      repoName && targetSuffix ? `${repoName} / ${targetSuffix}` : repoName || targetSuffix;
     const childSession =
       childSessionId && state && typeof state.getSessionById === "function"
         ? state.getSessionById(childSessionId)
         : null;
+    const title = String((childSession && childSession.title) || meta.title || msg.content || "").trim();
+    const actionKey = String(meta.action || "dispatched").trim().toLowerCase();
+    const actionLabel = DISPATCH_ACTION_LABELS[actionKey] || "Dispatched";
+    const targetSuffix = worktreeName || branch;
+    const targetPath =
+      repoName && targetSuffix ? `${repoName} / ${targetSuffix}` : repoName || targetSuffix;
     const statusMeta = childSession ? getDispatchStatusMeta(childSession.status) : null;
     const statusHtml = statusMeta
       ? `<span class="chat-dispatch-status status-${escapeHtml(statusMeta.status)}" data-role="dispatch-status" data-testid="dispatch-status-pill">${escapeHtml(statusMeta.label)}</span>`
@@ -459,11 +468,12 @@ export function renderMessageItemHtml(
         class="chat-dispatch-card"
         data-msg-id="${escapeHtml(msg.id)}"
         data-child-session-id="${escapeHtml(childSessionId)}"
+        data-dispatch-action="${escapeHtml(actionKey)}"
         data-testid="chat-dispatch-card"
       >
         <div class="chat-dispatch-main">
           ${DISPATCH_ICON_SVG}
-          <span class="chat-dispatch-label">Dispatched</span>
+          <span class="chat-dispatch-label">${escapeHtml(actionLabel)}</span>
           ${agentLabel ? `<span class="chat-dispatch-badge">${escapeHtml(agentLabel)}</span>` : ""}
           ${targetPath ? `<span class="chat-dispatch-target" title="${escapeHtml(targetPath)}">${escapeHtml(targetPath)}</span>` : ""}
           ${title ? `<span class="chat-dispatch-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>` : ""}

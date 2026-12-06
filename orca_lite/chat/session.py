@@ -25,6 +25,7 @@ from .common import (
     derive_session_title, rewrite_ctl_command,
 )
 from .process import _AppServerUnavailableError, _BaseChatAdapter
+from .queue import SessionQueue
 from .transcripts import load_native_transcript
 
 if TYPE_CHECKING:
@@ -111,7 +112,6 @@ class ChatSession:
         on_session_updated: Optional[SessionUpdatedCallback] = None,
         env_overrides: Optional[Dict[str, str]] = None,
         control_env_provider: Optional[ControlEnvProvider] = None,
-        orca_ctl_enabled_provider: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.record = record
         self.store = store
@@ -119,7 +119,6 @@ class ChatSession:
         self.exit_code: Optional[int] = None
         self._env_overrides = dict(env_overrides or {})
         self._control_env_provider = control_env_provider
-        self._orca_ctl_enabled_provider = orca_ctl_enabled_provider
         self._on_status_change = on_status_change
         self._on_session_updated = on_session_updated
         self._lock = threading.Lock()
@@ -133,6 +132,7 @@ class ChatSession:
         self._use_codex_exec_fallback = False
         self._resume_at_uuid: Optional[str] = record.pending_resume_at.strip() or None
         self._terminating = False
+        self._queue = SessionQueue()
         self.context_usage: Optional[Dict[str, Any]] = None
         self.todos: List[Dict[str, Any]] = []
         self._todos_explanation: str = ""
@@ -172,6 +172,39 @@ class ChatSession:
             raise ConflictError("Chat session has been terminated")
         if self.status in (SessionStatus.RUNNING, SessionStatus.NEEDS_INPUT):
             raise ConflictError(busy_msg)
+
+    def is_accepting_messages(self) -> bool:
+        with self._lock:
+            return not self._terminating and self.status != SessionStatus.EXITED
+
+    def assert_accepting_messages(self) -> None:
+        if not self.is_accepting_messages():
+            raise ConflictError("Chat session has been terminated")
+
+    def validate_queued_input(self, text: str, attachment_ids: Optional[List[str]]) -> List[Dict[str, Any]]:
+        _, _, resolved = self._prepare_turn_input(text, attachment_ids)
+        return [att.to_public_dict() for att in resolved]
+
+    def queue_snapshot(self) -> Dict[str, Any]:
+        return self._queue.snapshot()
+
+    def broadcast_queue_updated(self) -> None:
+        self._broadcast({"type": "queue_updated", "queue": self._queue.snapshot()})
+
+    def broadcast_error(self, message: str) -> None:
+        self._broadcast({"type": "error", "error": message})
+
+    def enqueue_message(self, text: str, **kwargs: Any) -> Dict[str, Any]:
+        return self._queue.enqueue_for_session(self, text, **kwargs)
+
+    def remove_queued_message(self, item_id: str) -> Dict[str, Any]:
+        return self._queue.remove_for_session(self, item_id)
+
+    def steer_queued_message(self, item_id: str) -> Dict[str, Any]:
+        return self._queue.steer_for_session(self, item_id)
+
+    def resume_queue(self) -> Dict[str, Any]:
+        return self._queue.resume_for_session(self)
 
     def summary(self) -> Dict[str, Any]:
         with self._lock:
@@ -228,6 +261,7 @@ class ChatSession:
             "todos": todos,
             "todos_explanation": todos_expl,
             "activity": activity,
+            "queue": self.queue_snapshot(),
         }
 
     def subscribe(self, ws: WebSocketConnection) -> None:
@@ -270,6 +304,8 @@ class ChatSession:
             self._broadcast({"type": "status", "status": new_status.value, "exit_code": exit_code})
             if self._on_status_change is not None:
                 self._on_status_change(sid, wt_id, new_status, exit_code)
+        if new_status == SessionStatus.IDLE:
+            self._queue.schedule_drain(self)
 
     def set_status(self, new_status: SessionStatus, exit_code: Optional[int] = None) -> None:
         changed = cleared_activity = False
@@ -338,15 +374,12 @@ class ChatSession:
         if fields:
             self.update_record_fields(**fields)
 
-    def is_orca_ctl_enabled(self) -> bool:
-        return bool(self._orca_ctl_enabled_provider()) if self._orca_ctl_enabled_provider is not None else True
-
     def adapter_env_overrides(self) -> Dict[str, str]:
         with self._lock:
             rec, merged = self.record, dict(self._env_overrides)
         for key in ORCA_CTL_ENV_KEYS:
             merged.pop(key, None)
-        if not self.is_orca_ctl_enabled() or self._control_env_provider is None:
+        if self._control_env_provider is None:
             return merged
         control_env = self._control_env_provider(rec.id, rec.worktree_id, rec.parent_session_id)
         if not control_env:
@@ -540,7 +573,7 @@ class ChatSession:
     def _prepare_turn_input(
         self, text: str, attachment_ids: Optional[List[str]]
     ) -> Tuple[str, str, List[Attachment]]:
-        adapter_text, title_text, _ = rewrite_ctl_command(text, orca_ctl_enabled=self.is_orca_ctl_enabled())
+        adapter_text, title_text, _ = rewrite_ctl_command(text)
         resolved_attachments = self._resolve_attachments(attachment_ids)
         if not text.strip() and not resolved_attachments:
             raise ValidationError("Message text or attachments are required")
@@ -549,10 +582,13 @@ class ChatSession:
     def send_user_message(
         self, text: str, attachment_ids: Optional[List[str]] = None,
         setting_updates: Optional[Dict[str, Any]] = None, extra_metadata: Optional[Dict[str, Any]] = None,
+        before_send: Optional[Callable[[], None]] = None,
     ) -> ChatMessage:
         if not text.strip() and not attachment_ids:
             raise ValidationError("Message text or attachments are required")
         with self._adapter_lifecycle_lock:
+            if before_send is not None:
+                before_send()
             with self._lock:
                 self._assert_idle_locked("A turn is already in progress; steer or stop it first")
                 prev_record = self.record
@@ -727,6 +763,7 @@ class ChatSession:
             with self._lock:
                 self.context_usage, self.todos, self._todos_explanation = None, [], ""
             self.set_activity("")
+            self._queue.clear()
             self.clear_pending_approvals()
             self.set_status(SessionStatus.IDLE)
             snap = self.snapshot_payload()
@@ -773,6 +810,8 @@ class ChatSession:
             for req_id in pending_ids:
                 self._pending_approvals.pop(req_id, None)
             was_needs_input = self.status == SessionStatus.NEEDS_INPUT
+        if self._queue.pause_if_non_empty():
+            self.broadcast_queue_updated()
         for req_id in pending_ids:
             if adapter is not None:
                 try:
@@ -845,6 +884,7 @@ class ChatSession:
                             exit_code = extra_code
                 finally:
                     self._adapter_lifecycle_lock.release()
+        self._queue.clear()
         self.clear_pending_approvals()
         self.set_status(SessionStatus.EXITED, exit_code=exit_code)
         close_all_sockets(self._subscribers, self._lock, close_code)
@@ -857,14 +897,12 @@ class ChatManager:
         on_status_change: Optional[StatusCallback] = None,
         on_session_updated: Optional[SessionUpdatedCallback] = None,
         control_env_provider: Optional[ControlEnvProvider] = None,
-        orca_ctl_enabled_provider: Optional[Callable[[], bool]] = None,
         attachments: Optional[AttachmentStore] = None,
     ) -> None:
         self._store = store
         self._on_status_change = on_status_change
         self._on_session_updated = on_session_updated
         self._control_env_provider = control_env_provider
-        self._orca_ctl_enabled_provider = orca_ctl_enabled_provider
         self._attachments = attachments
         self._lock = threading.Lock()
         self._sessions: Dict[str, ChatSession] = {}
@@ -876,7 +914,6 @@ class ChatManager:
             record=record, store=self._store, on_status_change=self._on_status_change,
             on_session_updated=self._on_session_updated, env_overrides=env_overrides,
             control_env_provider=self._control_env_provider,
-            orca_ctl_enabled_provider=self._orca_ctl_enabled_provider,
         )
 
     def create_session(

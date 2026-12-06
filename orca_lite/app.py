@@ -171,7 +171,6 @@ class OrcaApp:
             on_status_change=self._on_session_status,
             on_session_updated=self.broadcast_session_updated,
             control_env_provider=self.build_agent_control_env,
-            orca_ctl_enabled_provider=self.is_orca_ctl_enabled,
             attachments=self.attachments,
         )
 
@@ -181,27 +180,6 @@ class OrcaApp:
 
     def gateway_env(self) -> Dict[str, str]:
         return inspect_gateway_env()
-
-    def is_orca_ctl_enabled(self) -> bool:
-        return parse_bool(self.store.get_setting("orca_ctl_enabled", "1"), default=True)
-
-    def get_settings(self) -> Dict[str, Any]:
-        return {"orca_ctl_enabled": self.is_orca_ctl_enabled()}
-
-    def update_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
-        changed = False
-        for key, val in updates.items():
-            if key == "orca_ctl_enabled":
-                if not isinstance(val, bool):
-                    raise ValidationError("orca_ctl_enabled must be a boolean")
-                self.store.set_setting("orca_ctl_enabled", "1" if val else "0")
-                changed = True
-            else:
-                raise ValidationError(f"Unsupported setting: {key}")
-        settings = self.get_settings()
-        if changed:
-            self.event_hub.broadcast({"type": "settings_updated", "settings": settings})
-        return settings
 
     def set_server_url(self, host: str, port: int) -> None:
         clean_host = (host or "").strip()
@@ -217,7 +195,7 @@ class OrcaApp:
         worktree_id: str,
         parent_session_id: str = "",
     ) -> Dict[str, str]:
-        if not self.server_url or not self.is_orca_ctl_enabled():
+        if not self.server_url:
             return {}
         env: Dict[str, str] = {
             "ORCA_LITE_URL": self.server_url,
@@ -372,7 +350,6 @@ class OrcaApp:
             "cli_capabilities": probe_cli_capabilities(force_refresh=refresh),
             "available_models": discover_available_models(self.store, force_refresh=refresh),
             "gateway_env": self.gateway_env(),
-            "settings": self.get_settings(),
         }
 
     def list_repos(self, *, include_git_status: bool = True) -> List[Dict[str, Any]]:
@@ -381,7 +358,15 @@ class OrcaApp:
             for r in self.store.list_repos()
         ]
 
-    def add_repo(self, path: str) -> Dict[str, Any]:
+    def add_repo(
+        self,
+        path: str,
+        *,
+        init: bool = False,
+        default_branch: str = "main",
+    ) -> Dict[str, Any]:
+        if init:
+            git_service.init_repo(path, default_branch=default_branch)
         info = git_service.inspect_repo(path)
         repo = self.store.upsert_repo(info["name"], info["path"], info["default_branch"])
         live_wts = git_service.list_worktrees(repo.path)
@@ -578,6 +563,7 @@ class OrcaApp:
         context_usage = live_chat.context_usage_snapshot() if live_chat is not None else None
         todos = live_chat.todos_snapshot() if live_chat is not None else []
         activity = live_chat.activity_snapshot() if live_chat is not None else ""
+        queue = live_chat.queue_snapshot() if live_chat is not None else {"items": [], "paused": False}
         return {
             "session": self.summarize_session(rec),
             "messages": messages,
@@ -585,6 +571,7 @@ class OrcaApp:
             "context_usage": context_usage,
             "todos": todos,
             "activity": activity,
+            "queue": queue,
         }
 
     def fork_session(
@@ -623,6 +610,71 @@ class OrcaApp:
             "from_session_id": from_sid,
             "from_session_title": from_title,
         }
+
+    def record_cross_session_link(
+        self,
+        from_session_id: Optional[str],
+        target_session_id: str,
+        *,
+        action: str = "sent",
+        target_summary: Optional[Dict[str, Any]] = None,
+        worktree: Optional[Worktree] = None,
+        repo: Optional[Repo] = None,
+    ) -> None:
+        from_sid = (from_session_id or "").strip()
+        if not from_sid or from_sid == target_session_id:
+            return
+        sender_rec = self.store.get_session(from_sid)
+        if sender_rec is None or sender_rec.mode != SessionMode.CHAT.value:
+            return
+        target_rec = self.store.get_session(target_session_id)
+        if target_rec is None and target_summary is None:
+            return
+        resolved_wt = worktree
+        if resolved_wt is None and target_rec is not None:
+            resolved_wt = self.store.get_worktree(target_rec.worktree_id)
+        resolved_repo = repo
+        if resolved_repo is None and resolved_wt is not None:
+            resolved_repo = self.store.get_repo(resolved_wt.repo_id)
+        summary_id = str((target_summary or {}).get("id") or (target_rec.id if target_rec else target_session_id))
+        summary_agent = str(
+            (target_summary or {}).get("agent_type") or (target_rec.agent_type if target_rec else "")
+        )
+        summary_model = str((target_summary or {}).get("model") or (target_rec.model if target_rec else ""))
+        summary_title = str((target_summary or {}).get("title") or (target_rec.title if target_rec else ""))
+        link_meta = {
+            "action": action,
+            "child_session_id": summary_id,
+            "repo_id": resolved_repo.id if resolved_repo is not None else "",
+            "repo_name": resolved_repo.name if resolved_repo is not None else "",
+            "worktree_id": resolved_wt.id if resolved_wt is not None else "",
+            "worktree_name": resolved_wt.name if resolved_wt is not None else "",
+            "branch": resolved_wt.branch if resolved_wt is not None else "",
+            "agent_type": summary_agent,
+            "model": summary_model,
+            "title": summary_title,
+        }
+        try:
+            live_sender = self.chat_manager.get(sender_rec.id)
+            if live_sender is not None:
+                live_sender.append_message(
+                    role="system",
+                    kind="dispatch",
+                    content=summary_title,
+                    metadata=link_meta,
+                    status="done",
+                )
+            else:
+                self.store.append_chat_message(
+                    session_id=sender_rec.id,
+                    role="system",
+                    kind="dispatch",
+                    content=summary_title,
+                    metadata=link_meta,
+                    status="done",
+                )
+        except (sqlite3.IntegrityError, NotFoundError):
+            pass
 
     def dispatch_session(
         self,
@@ -772,39 +824,15 @@ class OrcaApp:
                 self.broadcast_sessions_changed()
             raise
 
-        if parent_rec is not None and parent_rec.mode == SessionMode.CHAT.value:
-            dispatch_meta = {
-                "child_session_id": updated_summary["id"],
-                "repo_id": repo.id,
-                "repo_name": repo.name,
-                "worktree_id": wt.id,
-                "worktree_name": wt.name,
-                "branch": wt.branch,
-                "agent_type": updated_summary["agent_type"],
-                "model": updated_summary["model"],
-                "title": updated_summary["title"],
-            }
-            try:
-                live_parent = self.chat_manager.get(parent_rec.id)
-                if live_parent is not None:
-                    live_parent.append_message(
-                        role="system",
-                        kind="dispatch",
-                        content=updated_summary["title"],
-                        metadata=dispatch_meta,
-                        status="done",
-                    )
-                else:
-                    self.store.append_chat_message(
-                        session_id=parent_rec.id,
-                        role="system",
-                        kind="dispatch",
-                        content=updated_summary["title"],
-                        metadata=dispatch_meta,
-                        status="done",
-                    )
-            except (sqlite3.IntegrityError, NotFoundError):
-                pass
+        if parent_rec is not None:
+            self.record_cross_session_link(
+                parent_rec.id,
+                updated_summary["id"],
+                action="dispatched",
+                target_summary=updated_summary,
+                worktree=wt,
+                repo=repo,
+            )
 
         return {
             "session": updated_summary,

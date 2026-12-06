@@ -137,30 +137,6 @@ export function createSidebarController({ notifications, modals, callbacks }) {
     }
   }
 
-  function renderOrcaCtlToggle() {
-    if (!dom.footerOrcaCtlBtn) {
-      return;
-    }
-    const enabled = state.settings.orca_ctl_enabled !== false;
-    dom.footerOrcaCtlBtn.textContent = enabled ? "orca-ctl: on" : "orca-ctl: off";
-    dom.footerOrcaCtlBtn.classList.toggle("is-on", enabled);
-    dom.footerOrcaCtlBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
-    dom.footerOrcaCtlBtn.disabled = state.togglingOrcaCtl;
-    dom.footerOrcaCtlBtn.title = enabled
-      ? "orca-ctl enabled globally (applies to new/restarted sessions) — click to disable"
-      : "orca-ctl disabled globally (applies to new/restarted sessions) — click to enable";
-  }
-
-  function applySettings(nextSettings) {
-    if (nextSettings && typeof nextSettings === "object") {
-      if (typeof nextSettings.orca_ctl_enabled === "boolean") {
-        state.settings.orca_ctl_enabled = nextSettings.orca_ctl_enabled;
-      }
-    }
-    renderOrcaCtlToggle();
-    callbacks.onSettingsApplied();
-  }
-
   function renderHealth() {
     if (state.health.version) {
       dom.appVersion.textContent = `v${state.health.version}`;
@@ -200,8 +176,6 @@ export function createSidebarController({ notifications, modals, callbacks }) {
       dom.tmuxBadge.className = "meta-badge warn";
       dom.tmuxBadge.title = "Direct PTY backend (tmux not found)";
     }
-
-    renderOrcaCtlToggle();
   }
 
   function renderArchivedFilterButton() {
@@ -655,32 +629,6 @@ export function createSidebarController({ notifications, modals, callbacks }) {
       modals.openEnvModal();
     });
 
-    if (dom.footerOrcaCtlBtn) {
-      dom.footerOrcaCtlBtn.addEventListener("click", async () => {
-        if (state.togglingOrcaCtl) {
-          return;
-        }
-        const nextVal = !(state.settings.orca_ctl_enabled !== false);
-        state.togglingOrcaCtl = true;
-        renderOrcaCtlToggle();
-        try {
-          const res = await api.updateSettings({ orca_ctl_enabled: nextVal });
-          applySettings(res.settings || { orca_ctl_enabled: nextVal });
-          showToast(
-            nextVal
-              ? "orca-ctl enabled (applies to new/restarted sessions)"
-              : "orca-ctl disabled (applies to new/restarted sessions)",
-            "info"
-          );
-        } catch (err) {
-          showToast(err.message || "Failed to update settings", "error");
-        } finally {
-          state.togglingOrcaCtl = false;
-          renderOrcaCtlToggle();
-        }
-      });
-    }
-
     dom.repoList.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") {
         return;
@@ -815,8 +763,6 @@ export function createSidebarController({ notifications, modals, callbacks }) {
     expandPath,
     pruneCollapseState,
     renderHealth,
-    renderOrcaCtlToggle,
-    applySettings,
     renderArchivedFilterButton,
     renderRepos,
     focusInlineRenameInput,
