@@ -27,10 +27,6 @@ export const state = {
     cli_capabilities: {},
     gateway_env: {},
   },
-  settings: {
-    orca_ctl_enabled: true,
-  },
-  togglingOrcaCtl: false,
   repos: [],
   activeWorktreeId: null,
   activeSessionId: null,
@@ -57,7 +53,6 @@ export const dom = {
   appVersion: document.getElementById("app-version"),
   themeToggleBtn: document.getElementById("theme-toggle-btn"),
   footerThemeBtn: document.getElementById("footer-theme-btn"),
-  footerOrcaCtlBtn: document.getElementById("footer-orca-ctl-btn"),
   themeModeLabel: document.getElementById("theme-mode-label"),
   sidebarCollapseBtn: document.getElementById("sidebar-collapse-btn"),
   sidebarExpandBtn: document.getElementById("sidebar-expand-btn"),

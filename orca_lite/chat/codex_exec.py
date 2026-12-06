@@ -82,7 +82,7 @@ class CodexExecAdapter(_BaseChatAdapter):
             perm_flags.append("--dangerously-bypass-approvals-and-sandbox")
         if rec.reasoning_effort:
             perm_flags.extend(["-c", f'model_reasoning_effort="{rec.reasoning_effort}"'])
-        ctl_cfg = _codex_orca_ctl_shell_config(self._session.is_orca_ctl_enabled(), self._env_overrides)
+        ctl_cfg = _codex_orca_ctl_shell_config(self._env_overrides)
         if ctl_cfg is not None:
             perm_flags.extend(["-c", f"developer_instructions={json.dumps(build_orca_ctl_pointer())}"])
             for cfg_key, cfg_val in ctl_cfg.items():

@@ -84,6 +84,36 @@ def validate_worktree_path(wt_path: str, rel_path: str) -> str:
     return candidate.relative_to(root).as_posix()
 
 
+def init_repo(path: str, default_branch: str = "main") -> str:
+    clean_path = (path or "").strip() if isinstance(path, str) else ""
+    if not clean_path or "\x00" in clean_path:
+        raise ValidationError("Repository path is required")
+    clean_branch = validate_branch_name(default_branch or "main")
+    resolved = Path(clean_path).expanduser().resolve()
+    if resolved.parent == resolved:
+        raise ValidationError("Cannot initialize a git repository at filesystem root")
+    try:
+        if resolved == Path.home().resolve():
+            raise ValidationError("Cannot initialize a git repository directly in the home directory")
+    except RuntimeError:
+        pass
+    if resolved.exists() and not resolved.is_dir():
+        raise ValidationError(f"Path exists and is not a directory: {clean_path}")
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValidationError(f"Failed to create repository directory '{resolved}': {exc}") from exc
+    if not (resolved / ".git").exists():
+        proc = _run_git(["init", "-b", clean_branch], cwd=str(resolved))
+        if proc.returncode != 0:
+            _require_ok(_run_git(["init"], cwd=str(resolved)), "Failed to initialize git repository")
+            _require_ok(
+                _run_git(["symbolic-ref", "HEAD", f"refs/heads/{clean_branch}"], cwd=str(resolved)),
+                "Failed to set initial branch",
+            )
+    return str(resolved)
+
+
 def inspect_repo(path: str) -> Dict[str, Any]:
     if not path or "\x00" in path:
         raise ValidationError("Repository path is required")

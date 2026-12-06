@@ -79,13 +79,6 @@ export const api = {
     return request(refresh ? "/api/health?refresh=1" : "/api/health");
   },
 
-  updateSettings(payload) {
-    return request("/api/settings", {
-      method: "PATCH",
-      body: payload,
-    });
-  },
-
   listRepos() {
     return request("/api/repos");
   },
@@ -211,7 +204,7 @@ export const api = {
     return request(`/api/sessions/${encodeURIComponent(sessionId)}/commands${qs}`);
   },
 
-  sendChatMessage(sessionId, { text = "", permission_mode, model, attachment_ids } = {}) {
+  sendChatMessage(sessionId, { text = "", permission_mode, model, attachment_ids, queue_if_busy = false } = {}) {
     const body = { text };
     if (permission_mode) {
       body.permission_mode = permission_mode;
@@ -222,9 +215,43 @@ export const api = {
     if (Array.isArray(attachment_ids) && attachment_ids.length > 0) {
       body.attachment_ids = attachment_ids;
     }
+    if (queue_if_busy) {
+      body.queue_if_busy = true;
+    }
     return request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       body,
+    });
+  },
+
+  queueChatMessage(sessionId, { text = "", attachment_ids, immediate_if_idle = true } = {}) {
+    const body = { text, immediate_if_idle: Boolean(immediate_if_idle) };
+    if (Array.isArray(attachment_ids) && attachment_ids.length > 0) {
+      body.attachment_ids = attachment_ids;
+    }
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/queue`, {
+      method: "POST",
+      body,
+    });
+  },
+
+  removeQueuedMessage(sessionId, itemId) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  steerQueuedMessage(sessionId, itemId) {
+    return request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/steer`,
+      { method: "POST", body: {} }
+    );
+  },
+
+  resumeSessionQueue(sessionId) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/queue/resume`, {
+      method: "POST",
+      body: {},
     });
   },
 

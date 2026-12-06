@@ -50,7 +50,6 @@ const chatManager = new ChatManager({
     return catalog && Array.isArray(catalog[agentType]) ? catalog[agentType] : [];
   },
   getSessionById: findSessionById,
-  isOrcaCtlEnabled: () => state.settings.orca_ctl_enabled !== false,
   onOpenSession: openDispatchedSession,
   async onSessionForked(forkedSession) {
     if (!forkedSession || !forkedSession.id) {
@@ -106,7 +105,6 @@ const modals = createModalsController({
     refreshInspectorData: () => inspector.refreshData(),
     selectWorktree,
     launchAgent,
-    applySettings: (next) => sidebar.applySettings(next),
     renderHealth: () => sidebar.renderHealth(),
     unlockAuth,
     bootstrapApp,
@@ -123,7 +121,6 @@ const sidebar = createSidebarController({
   callbacks: {
     toggleTheme,
     fitVisibleTerminals: () => workspaceStage.fitVisibleTerminals(),
-    onSettingsApplied: () => chatManager.refreshSlashMenus(),
     onToggleShowArchived() {
       reconcileSelection();
       notifications.markVisibleSessionsRead({ rerender: false });
@@ -167,8 +164,6 @@ const eventsSocket = createManagedWebSocket({
       applySessionUpdated(msg.session);
     } else if (msg.type === "sessions_changed") {
       scheduleFleetRefresh();
-    } else if (msg.type === "settings_updated" && msg.settings) {
-      sidebar.applySettings(msg.settings);
     }
   },
   onUnauthorized: handleAuthExpired,
@@ -532,9 +527,6 @@ async function bootstrapApp() {
   try {
     const [health, reposRes] = await Promise.all([api.getHealth(), api.listRepos()]);
     state.health = health;
-    if (health && health.settings) {
-      sidebar.applySettings(health.settings);
-    }
     state.repos = reposRes.repos || [];
     state.fleetLoaded = true;
     reconcileSelection();

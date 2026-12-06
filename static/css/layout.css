@@ -959,31 +959,6 @@
   color: var(--text);
 }
 
-.footer-ctl-btn {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  padding: 0 6px;
-  border-color: var(--border);
-  white-space: nowrap;
-}
-
-.footer-ctl-btn.is-on {
-  border-color: var(--ai-violet-border);
-  background: var(--ai-violet-bg);
-  color: var(--ai-violet);
-}
-
-.footer-ctl-btn.is-on:hover:not(:disabled) {
-  border-color: var(--ai-violet);
-  background: var(--ai-violet-bg);
-  color: var(--ai-violet);
-}
-
-.footer-ctl-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
 .agent-status-strip {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

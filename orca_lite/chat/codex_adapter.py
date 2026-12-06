@@ -94,7 +94,7 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         base_params: Dict[str, Any] = {"cwd": rec.cwd, "approvalPolicy": approval_policy, "sandbox": sandbox}
         if rec.model:
             base_params["model"] = rec.model
-        ctl_cfg = _codex_orca_ctl_shell_config(self._session.is_orca_ctl_enabled(), self._env_overrides)
+        ctl_cfg = _codex_orca_ctl_shell_config(self._env_overrides)
         if ctl_cfg is not None:
             base_params["developerInstructions"] = build_orca_ctl_pointer()
             if ctl_cfg:

@@ -37,12 +37,10 @@ def build_orca_ctl_pointer(skill_path: Optional[str] = None) -> str:
     )
 
 
-def rewrite_ctl_command(text: str, *, orca_ctl_enabled: bool) -> Tuple[str, str, bool]:
+def rewrite_ctl_command(text: str) -> Tuple[str, str, bool]:
     match = _CTL_COMMAND_RE.match(text or "")
     if not match:
         return text, text.strip(), False
-    if not orca_ctl_enabled:
-        raise ValidationError("orca-ctl is disabled; enable the orca-ctl toggle first to use /ctl")
     body = (match.group(1) or "").strip()
     if not body:
         raise ValidationError("Usage: /ctl <instruction>")

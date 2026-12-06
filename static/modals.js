@@ -199,9 +199,6 @@ export function createModalsController({ callbacks }) {
     }
     if (refreshedHealth) {
       state.health = refreshedHealth;
-      if (state.health.settings) {
-        callbacks.applySettings(state.health.settings);
-      }
       callbacks.renderHealth();
     }
     renderEnvModal();
