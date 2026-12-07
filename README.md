@@ -9,14 +9,14 @@
 <h1 align="center">Orca Lite</h1>
 
 <p align="center">
-  <strong>Offline, zero-dependency Agentic Web IDE for Claude Code and Codex.</strong>
+  <strong>Lightweight, zero-dependency Agentic Web IDE for Claude Code and Codex.</strong>
 </p>
 
 <p align="center">
   English | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-Run structured Claude Code and Codex sessions side by side with Git worktrees, diff review, file and image browsing, and companion shell terminals. Built for air-gapped Linux, WSL, and macOS hosts using only the Python 3.8+ standard library and build-free ES modules. Inspired by [stablyai/orca](https://github.com/stablyai/orca).
+Run structured Claude Code and Codex sessions side by side with Git worktrees, diff review, file and image browsing, and companion shell terminals. Runs on Linux, WSL, and macOS using only the Python 3.8+ standard library and build-free ES modules. Inspired by [stablyai/orca](https://github.com/stablyai/orca).
 
 | Dark theme | Light theme |
 | :---: | :---: |
@@ -24,11 +24,11 @@ Run structured Claude Code and Codex sessions side by side with Git worktrees, d
 
 ## Core capabilities
 
-- **Native Claude Code and Codex sessions**: Connects directly to Claude Code (`stream-json`) and Codex (`codex app-server` JSON-RPC 2.0, with `codex exec` fallback) without prompt wrapping. Supports streaming Markdown, offline KaTeX and Mermaid, image attachments, interactive approvals, FIFO follow-up queueing and mid-turn steer, rewind, fork, local transcript import, and companion `tmux`/PTY shells.
-- **Multi-repo Git worktree IDE**: Organizes repositories, Git worktrees, and sessions in a three-pane workspace (`Single` / `Split 2` / `Grid 4`) with Diff / Stage / Commit review, syntax-highlighted code viewing and worktree editing, `@file` chat mentions, and read-only browsing for any host path (compact directory lists and offline image preview via chat links or the `Files` bar).
+- **Native Claude Code and Codex sessions**: Connects directly to Claude Code (`stream-json`) and Codex (`codex app-server` JSON-RPC 2.0, with `codex exec` fallback) without prompt wrapping. Supports streaming Markdown, KaTeX and Mermaid rendering, image attachments, interactive approvals, FIFO follow-up queueing and mid-turn steer, rewind, fork, local transcript import, and companion `tmux`/PTY shells.
+- **Multi-repo Git worktree IDE**: Organizes repositories, Git worktrees, and sessions in a three-pane workspace (`Single` / `Split 2` / `Grid 4`) with Diff / Stage / Commit review, syntax-highlighted code viewing and worktree editing, `@file` chat mentions, and read-only browsing for any host path (compact directory lists and image preview via chat links or the `Files` bar).
 - **Cross-session orchestration (`orca-ctl`)**: Chat sessions receive `orca-ctl` on `PATH` by default so agents can add repositories, dispatch parallel sessions into new or existing worktrees, inspect sibling status, and render cross-session jump cards.
-- **Dynamic discovery, zero hardcoded presets**: Probes installed `claude` and `codex` CLIs, local configs, and gateway environment variables for models, reasoning effort, `/` commands, and `$` skills.
-- **Offline and zero-dependency**: Pure Python 3.8+ stdlib backend (`orca_lite/`) and locally vendored frontend assets (`static/vendor/`). Requires no `node`, `npm`, `pip`, `docker`, `sudo`, or external network access.
+- **Dynamic discovery, zero hardcoded presets**: Probes installed `claude` and `codex` CLIs, local configs, and environment variables for models, reasoning effort, `/` commands, and `$` skills.
+- **Zero-dependency and self-contained**: Pure Python 3.8+ stdlib backend (`orca_lite/`) and locally bundled frontend assets (`static/vendor/`). Requires no `node`, `npm`, `pip`, `docker`, `sudo`, or CDN access.
 
 ## Quickstart
 
@@ -40,7 +40,7 @@ cd orca-lite
 python3 orca_lite.py --host 127.0.0.1 --port 8765
 ```
 
-For air-gapped machines, copy the `orca-lite` directory directly and run `python3 orca_lite.py`. Open `http://127.0.0.1:8765` and unlock with the printed token.
+Open `http://127.0.0.1:8765` in your browser and unlock with the printed token.
 
 ### Upgrading from `orca-web`
 
@@ -50,7 +50,7 @@ Move the SQLite data directory before starting `orca_lite.py` to keep existing r
 mv ~/.orca-web ~/.orca-lite
 ```
 
-### Authentication and internal gateways
+### Authentication and custom gateways
 
 On multi-user hosts, prefer `ORCA_LITE_TOKEN` or a `0600` `--token-file` over passing `--token` on the command line:
 
@@ -59,7 +59,7 @@ export ORCA_LITE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16
 python3 orca_lite.py --host 127.0.0.1 --port 18765
 ```
 
-Child chat and shell sessions inherit internal LLM gateway variables (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`) directly with no API proxying. Open **Env** in the bottom-left sidebar to verify inherited URLs and redacted credentials.
+Child chat and shell sessions inherit custom LLM gateway variables (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`) directly with no API proxying. Open **Env** in the bottom-left sidebar to inspect inherited URLs and redacted credentials.
 
 ## Cross-session orchestration (`orca-ctl`)
 
@@ -80,7 +80,7 @@ orca-lite/
 ├── orca_lite.py          # CLI entrypoint
 ├── orca_lite/            # Pure Python 3.8+ stdlib backend (HTTP/WS, SQLite, Git, Files, PTY)
 │   └── chat/             # Native Claude Code and Codex adapters, discovery, transcript import
-├── static/               # Build-free offline frontend (ES modules, domain CSS, vendored libs)
+├── static/               # Build-free frontend (ES modules, domain CSS, bundled libs)
 ├── bin/orca-ctl          # Agent cross-session CLI
 ├── skills/orca-ctl/      # On-demand agent skill instructions
 ├── scripts/check.py      # Static hygiene and module-boundary gate

@@ -9,14 +9,14 @@
 <h1 align="center">Orca Lite</h1>
 
 <p align="center">
-  <strong>离线、零依赖的 Claude Code 与 Codex Agentic Web IDE。</strong>
+  <strong>轻量、零依赖的 Claude Code 与 Codex Agentic Web IDE。</strong>
 </p>
 
 <p align="center">
   <a href="README.md">English</a> | 简体中文
 </p>
 
-在隔离内网 Linux、WSL 和 macOS 主机上并行运行原生 Claude Code 与 Codex 会话，集成 Git Worktree 管理、Diff 审阅、文件/图片浏览与伴生 Shell 终端。后端仅依赖 Python 3.8+ 标准库，前端采用免构建原生 ES 模块。灵感来自 [stablyai/orca](https://github.com/stablyai/orca)。
+在 Linux、WSL 和 macOS 上并行运行原生 Claude Code 与 Codex 会话，集成 Git Worktree 管理、Diff 审阅、文件/图片浏览与伴生 Shell 终端。后端仅依赖 Python 3.8+ 标准库，前端采用免构建原生 ES 模块。灵感来自 [stablyai/orca](https://github.com/stablyai/orca)。
 
 | 暗色主题（Dark） | 亮色主题（Light） |
 | :---: | :---: |
@@ -24,11 +24,11 @@
 
 ## 核心特性
 
-- **原生 Claude Code 与 Codex 会话**：直连 Claude Code（`stream-json`）与 Codex（`codex app-server` JSON-RPC 2.0，自动回退 `codex exec`），不做 Prompt 包装。支持流式 Markdown、离线 KaTeX/Mermaid、图片附件、交互式审批、FIFO 追问队列与回合中 Steer、Rewind、Fork、本地历史导入，以及 `tmux`/PTY 伴生 Shell。
-- **多仓库 Git Worktree 工作台**：三栏布局（`Single` / `Split 2` / `Grid 4`）统一管理多仓库与多 Worktree，集成 Diff / Stage / Commit 审阅、Worktree 内代码高亮与在线编辑、`@file` 引用，以及任意宿主机路径的只读跳转查看（通过聊天链接或 `Files` 输入框直达简洁目录列表与离线图片预览）。
+- **原生 Claude Code 与 Codex 会话**：直连 Claude Code（`stream-json`）与 Codex（`codex app-server` JSON-RPC 2.0，自动回退 `codex exec`），不做 Prompt 包装。支持流式 Markdown、KaTeX/Mermaid 渲染、图片附件、交互式审批、FIFO 追问队列与回合中 Steer、Rewind、Fork、本地历史导入，以及 `tmux`/PTY 伴生 Shell。
+- **多仓库 Git Worktree 工作台**：三栏布局（`Single` / `Split 2` / `Grid 4`）统一管理多仓库与多 Worktree，集成 Diff / Stage / Commit 审阅、Worktree 内代码高亮与在线编辑、`@file` 引用，以及任意宿主机路径的只读跳转查看（通过聊天链接或 `Files` 输入框直达简洁目录列表与图片预览）。
 - **跨会话协同编排（`orca-ctl`）**：聊天会话默认在 `PATH` 中注入 `orca-ctl`，支持注册仓库、跨仓库/Worktree 并行派发子会话、查询兄弟会话进度以及跨会话跳转卡片。
-- **动态发现，零硬编码预设**：直接从本机已安装的 `claude` / `codex`、本地配置与网关环境变量探测模型、推理强度、`/` 命令与 `$` 技能。
-- **完全离线、零外部依赖**：纯 Python 3.8+ 标准库后端（`orca_lite/`）搭配本地打包的前端依赖（`static/vendor/`），无需 `node`、`npm`、`pip`、`docker`、`sudo` 或外网访问。
+- **动态发现，零硬编码预设**：直接从本机已安装的 `claude` / `codex`、本地配置与环境变量探测模型、推理强度、`/` 命令与 `$` 技能。
+- **零外部依赖、开箱即用**：纯 Python 3.8+ 标准库后端（`orca_lite/`）搭配本地打包的前端依赖（`static/vendor/`），无需 `node`、`npm`、`pip`、`docker`、`sudo` 或外部 CDN。
 
 ## 快速上手
 
@@ -40,7 +40,7 @@ cd orca-lite
 python3 orca_lite.py --host 127.0.0.1 --port 8765
 ```
 
-在离线环境中直接拷贝 `orca-lite` 目录并运行 `python3 orca_lite.py`，浏览器打开 `http://127.0.0.1:8765` 输入终端打印的 Token 解锁即可。
+浏览器打开 `http://127.0.0.1:8765`，输入终端打印的 Token 解锁即可。
 
 ### 从 `orca-web` 升级迁移
 
@@ -50,7 +50,7 @@ python3 orca_lite.py --host 127.0.0.1 --port 8765
 mv ~/.orca-web ~/.orca-lite
 ```
 
-### 鉴权与内网网关
+### 鉴权与自定义网关
 
 共享主机上优先使用环境变量 `ORCA_LITE_TOKEN` 或 `0600` 权限的 `--token-file`，避免 `--token` 暴露在进程列表中：
 
@@ -59,7 +59,7 @@ export ORCA_LITE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16
 python3 orca_lite.py --host 127.0.0.1 --port 18765
 ```
 
-子会话自动继承宿主机 LLM 网关环境变量（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_BASE_URL`、`OPENAI_API_KEY`），不做中间代理。点击左下角 **Env** 可核验继承的 URL 与脱敏凭据。
+子会话自动继承自定义 LLM 网关环境变量（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_BASE_URL`、`OPENAI_API_KEY`），不做中间代理。点击左下角 **Env** 可核验继承的 URL 与脱敏凭据。
 
 ## 跨会话协同编排（`orca-ctl`）
 
@@ -80,7 +80,7 @@ orca-lite/
 ├── orca_lite.py          # CLI 启动入口
 ├── orca_lite/            # 纯 Python 3.8+ 标准库后端（HTTP/WS、SQLite、Git、文件、PTY）
 │   └── chat/             # 原生 Claude Code 与 Codex 适配器、动态发现与历史导入
-├── static/               # 免构建离线前端（ES 模块、分域样式表、本地第三方库）
+├── static/               # 免构建前端（ES 模块、分域样式表、本地打包依赖）
 ├── bin/orca-ctl          # Agent 跨会话命令行工具
 ├── skills/orca-ctl/      # orca-ctl 按需说明文档
 ├── scripts/check.py      # 静态卫生与模块边界门禁
