@@ -705,3 +705,151 @@ body.is-resizing-inspector * {
   color: var(--text-muted);
   text-align: center;
 }
+
+.dir-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.dir-crumb-btn {
+  border: none;
+  border-radius: 4px;
+  padding: 2px 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.dir-crumb-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.dir-crumb-btn.is-current {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.dir-crumb-sep {
+  color: var(--text-faint);
+  user-select: none;
+  padding: 0 1px;
+}
+
+.dir-viewer-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 0 16px;
+  background: var(--bg-workspace);
+}
+
+.dir-viewer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 14px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dir-viewer-row:hover {
+  background: var(--bg-hover);
+}
+
+.dir-viewer-row:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+  background: var(--bg-hover);
+}
+
+.dir-viewer-row.is-dir .dir-viewer-name {
+  font-weight: 500;
+}
+
+.dir-row-icon {
+  flex-shrink: 0;
+}
+
+.dir-folder-icon {
+  color: var(--working);
+}
+
+.dir-file-icon {
+  color: var(--text-faint);
+}
+
+.dir-viewer-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dir-viewer-size {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.dir-viewer-truncated {
+  padding: 8px 14px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
+
+.code-image-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background-color: var(--bg-workspace);
+  background-image:
+    linear-gradient(45deg, var(--bg-hover) 25%, transparent 25%, transparent 75%, var(--bg-hover) 75%, var(--bg-hover)),
+    linear-gradient(45deg, var(--bg-hover) 25%, transparent 25%, transparent 75%, var(--bg-hover) 75%, var(--bg-hover));
+  background-size: 16px 16px;
+  background-position: 0 0, 8px 8px;
+}
+
+.code-image-el {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+  cursor: zoom-in;
+}
+
+.code-image-stage.is-actual {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.code-image-stage.is-actual .code-image-el {
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  cursor: zoom-out;
+}

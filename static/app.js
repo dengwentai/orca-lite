@@ -73,6 +73,8 @@ const chatManager = new ChatManager({
 
 const codeViewerManager = new CodeViewerManager({
   onMentionInChat: (wtId, text) => workspaceStage.mentionInChat(wtId, text),
+  onOpenFile: (wtId, path, opts) => workspaceStage.openFileTab(wtId, path, opts || {}),
+  onNavigatePath: (tabId, nextPath, opts) => workspaceStage.navigateFileTab(tabId, nextPath, opts),
   onSaved(worktreeId, path) {
     showToast(`Saved ${path}`, "success");
     if (state.activeWorktreeId === worktreeId) {

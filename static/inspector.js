@@ -94,7 +94,16 @@ function renderTreeNodes(dirPath, depth, explorerState, activeFilePath) {
     .join("");
 }
 
+function isDirectPathQuery(query) {
+  const trimmed = String(query || "").trim();
+  return trimmed.startsWith("/") || trimmed.startsWith("~/") || trimmed === "~";
+}
+
 function renderSearchResults(explorerState, activeFilePath) {
+  const trimmed = (explorerState.searchQuery || "").trim();
+  if (isDirectPathQuery(trimmed)) {
+    return `<div class="inspector-empty">Press Enter to open <span class="mono">${escapeHtml(trimmed)}</span></div>`;
+  }
   if (explorerState.searchLoading && explorerState.searchResults.length === 0) {
     return `<div class="inspector-empty">Searching files...</div>`;
   }
@@ -157,7 +166,7 @@ function renderFileExplorer(container, { activeWorktree, explorerState, activeFi
         <input
           type="search"
           class="file-search-input"
-          placeholder="Search files in worktree..."
+          placeholder="Search files or open /path..."
           autocomplete="off"
           value="${escapeHtml(explorerState.searchQuery || "")}"
           data-action="file-search-input"
@@ -358,6 +367,13 @@ export function createInspectorController({ callbacks }) {
     clearSearchTimer();
     const trimmed = query.trim();
     if (!trimmed) {
+      fileExplorer.searchResults = [];
+      fileExplorer.searchLoading = false;
+      render();
+      return;
+    }
+    if (isDirectPathQuery(trimmed)) {
+      fileSearchSeq += 1;
       fileExplorer.searchResults = [];
       fileExplorer.searchLoading = false;
       render();
@@ -722,6 +738,26 @@ export function createInspectorController({ callbacks }) {
     dom.inspectorBody.addEventListener("input", (event) => {
       if (event.target.dataset.action === "file-search-input") {
         handleFileExplorerSearch(event.target.value);
+      }
+    });
+
+    dom.inspectorBody.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.target.dataset.action !== "file-search-input") {
+        return;
+      }
+      const trimmed = event.target.value.trim();
+      if (!isDirectPathQuery(trimmed)) {
+        return;
+      }
+      event.preventDefault();
+      clearSearchTimer();
+      fileSearchSeq += 1;
+      fileExplorer.searchQuery = "";
+      fileExplorer.searchResults = [];
+      fileExplorer.searchLoading = false;
+      render();
+      if (state.activeWorktreeId) {
+        callbacks.openFileTab(state.activeWorktreeId, trimmed);
       }
     });
 

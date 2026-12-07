@@ -7,7 +7,10 @@ from pathlib import Path
 import stat
 import time
 import unittest
+from unittest import mock
+from urllib.parse import quote
 
+from orca_lite import file_service
 from orca_lite.app import OrcaApp
 from orca_lite.chat.common import _build_tool_metadata, _summarize_codex_item_data
 from orca_lite.chat.discovery import _probe_claude_models, _probe_codex_models
@@ -936,6 +939,240 @@ class TestDiscoveryAndFiles(ChatTestBase):
         title, msgs = load_native_transcript("claude", "sess-main-1", cwd_str)
         self.assertEqual(title, "Main root prompt")
         self.assertEqual([m["content"] for m in msgs], ["Main root prompt", "Main reply"])
+
+    def test_external_fs_view_directory_files_images_tilde_and_errors(self) -> None:
+        ext_dir = self.tmp_dir / "external_browse"
+        ext_dir.mkdir()
+        (ext_dir / "zeta_dir").mkdir()
+        (ext_dir / "AlphaDir").mkdir()
+        notes_file = ext_dir / "notes.md"
+        notes_file.write_text("# Hello\nWorld\n", encoding="utf-8")
+        png_file = ext_dir / "photo.png"
+        png_file.write_bytes(SAMPLE_PNG)
+        svg_file = ext_dir / "vector.svg"
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+        svg_file.write_bytes(svg_bytes)
+        (ext_dir / "dangling.txt").symlink_to(ext_dir / "missing_target.txt")
+
+        st, _, dir_view = self.request("GET", f"/api/fs/view?path={quote(str(ext_dir), safe='')}")
+        self.assertEqual(st, 200)
+        self.assertEqual(dir_view["kind"], "dir")
+        self.assertEqual(dir_view["path"], os.path.realpath(ext_dir))
+        self.assertEqual(dir_view["parent"], os.path.realpath(ext_dir.parent))
+        self.assertFalse(dir_view["truncated"])
+        names = [e["name"] for e in dir_view["entries"]]
+        self.assertEqual(names, ["AlphaDir", "zeta_dir", "notes.md", "photo.png", "vector.svg"])
+        self.assertEqual([e["type"] for e in dir_view["entries"][:2]], ["dir", "dir"])
+        self.assertEqual([e["size"] for e in dir_view["entries"][:2]], [None, None])
+        self.assertEqual(dir_view["entries"][2]["type"], "file")
+        self.assertEqual(dir_view["entries"][2]["size"], len("# Hello\nWorld\n"))
+
+        st_root, _, root_view = self.request("GET", f"/api/fs/view?path={quote('/', safe='')}")
+        self.assertEqual(st_root, 200)
+        self.assertEqual(root_view["kind"], "dir")
+        self.assertIsNone(root_view["parent"])
+
+        trunc_dir = self.tmp_dir / "external_trunc"
+        trunc_dir.mkdir()
+        for name in ("dir_b", "Dir_A", "dir_c"):
+            (trunc_dir / name).mkdir()
+        for idx in range(4):
+            (trunc_dir / f"file_{idx}.txt").write_text(f"f{idx}", encoding="utf-8")
+        with mock.patch.object(file_service, "_MAX_EXTERNAL_DIR_ENTRIES", 5):
+            st_tr, _, tr_view = self.request("GET", f"/api/fs/view?path={quote(str(trunc_dir), safe='')}")
+        self.assertEqual(st_tr, 200)
+        self.assertTrue(tr_view["truncated"])
+        self.assertEqual(len(tr_view["entries"]), 5)
+        self.assertEqual([e["name"] for e in tr_view["entries"][:3]], ["Dir_A", "dir_b", "dir_c"])
+
+        st_txt, _, txt_view = self.request("GET", f"/api/fs/view?path={quote(str(notes_file), safe='')}")
+        self.assertEqual(st_txt, 200)
+        self.assertEqual(txt_view["kind"], "file")
+        self.assertFalse(txt_view["is_binary"])
+        self.assertEqual(txt_view["language"], "markdown")
+        self.assertEqual(txt_view["line_count"], 2)
+        self.assertEqual(txt_view["content"], "# Hello\nWorld\n")
+
+        home_file = self.fake_home / "tilde_note.txt"
+        home_file.write_text("from home\n", encoding="utf-8")
+        st_tilde, _, tilde_view = self.request("GET", f"/api/fs/view?path={quote('~/tilde_note.txt', safe='')}")
+        self.assertEqual(st_tilde, 200)
+        self.assertEqual(tilde_view["kind"], "file")
+        self.assertEqual(tilde_view["path"], os.path.realpath(home_file))
+        self.assertEqual(tilde_view["content"], "from home\n")
+
+        st_png, _, png_view = self.request("GET", f"/api/fs/view?path={quote(str(png_file), safe='')}")
+        self.assertEqual(st_png, 200)
+        self.assertEqual(png_view["kind"], "image")
+        self.assertEqual(png_view["media_type"], "image/png")
+        self.assertTrue(png_view["is_binary"])
+        self.assertEqual(png_view["language"], "image")
+        self.assertEqual(png_view["content"], "")
+        self.assertEqual(png_view["size"], len(SAMPLE_PNG))
+
+        st_svg, _, svg_view = self.request("GET", f"/api/fs/view?path={quote(str(svg_file), safe='')}")
+        self.assertEqual(st_svg, 200)
+        self.assertEqual(svg_view["kind"], "image")
+        self.assertEqual(svg_view["media_type"], "image/svg+xml")
+        self.assertTrue(svg_view["is_binary"])
+        self.assertEqual(svg_view["content"], "")
+
+        if hasattr(os, "mkfifo"):
+            fifo_path = self.tmp_dir / "pipe_node"
+            os.mkfifo(fifo_path)
+            st_fifo, _, _ = self.request("GET", f"/api/fs/view?path={quote(str(fifo_path), safe='')}")
+            self.assertEqual(st_fifo, 400)
+            st_fifo_raw, _, _ = self.request_bytes("GET", f"/api/fs/raw?path={quote(str(fifo_path), safe='')}")
+            self.assertEqual(st_fifo_raw, 400)
+
+        missing_path = self.tmp_dir / "does_not_exist_anywhere.txt"
+        st_404, _, _ = self.request("GET", f"/api/fs/view?path={quote(str(missing_path), safe='')}")
+        self.assertEqual(st_404, 404)
+
+        st_rel, _, _ = self.request("GET", "/api/fs/view?path=relative/file.txt")
+        self.assertEqual(st_rel, 400)
+
+        st_null, _, _ = self.request("GET", "/api/fs/view?path=%2Ftmp%2Fbad%00file")
+        self.assertEqual(st_null, 403)
+
+    def test_raw_image_endpoints_worktree_allow_dir_and_security(self) -> None:
+        (self.repo_dir / "src" / "sub").mkdir(parents=True)
+        (self.repo_dir / "src" / "sub" / "deep.py").write_text("x = 1\n", encoding="utf-8")
+        assets_dir = self.repo_dir / "assets"
+        assets_dir.mkdir()
+        (assets_dir / "pic.png").write_bytes(SAMPLE_PNG)
+        (assets_dir / "readme.txt").write_text("plain text\n", encoding="utf-8")
+
+        outside_png = self.tmp_dir / "outside_pic.png"
+        outside_png.write_bytes(SAMPLE_PNG)
+        outside_svg = self.tmp_dir / "outside_icon.svg"
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        outside_svg.write_bytes(svg_bytes)
+        outside_py = self.tmp_dir / "outside_code.py"
+        outside_py.write_text("print(1)\n", encoding="utf-8")
+        (assets_dir / "escape.png").symlink_to(outside_png)
+
+        st_no_dir, _, _ = self.request("GET", f"/api/worktrees/{self.wt_id}/file?path=src")
+        self.assertEqual(st_no_dir, 400)
+
+        st_dir, _, src_dir = self.request("GET", f"/api/worktrees/{self.wt_id}/file?path=src&allow_dir=1")
+        self.assertEqual(st_dir, 200)
+        self.assertEqual(src_dir["kind"], "dir")
+        self.assertEqual(src_dir["path"], "src")
+        self.assertEqual(src_dir["parent"], "")
+        self.assertFalse(src_dir["truncated"])
+        self.assertEqual([e["name"] for e in src_dir["entries"]], ["sub"])
+
+        st_sub, _, sub_dir = self.request("GET", f"/api/worktrees/{self.wt_id}/file?path=src/sub&allow_dir=1")
+        self.assertEqual(st_sub, 200)
+        self.assertEqual(sub_dir["kind"], "dir")
+        self.assertEqual(sub_dir["parent"], "src")
+
+        st_wt_root, _, wt_root = self.request("GET", f"/api/worktrees/{self.wt_id}/file?path=&allow_dir=1")
+        self.assertEqual(st_wt_root, 200)
+        self.assertEqual(wt_root["kind"], "dir")
+        self.assertEqual(wt_root["path"], "")
+        self.assertIsNone(wt_root["parent"])
+
+        st_wt_img_meta, _, wt_img_meta = self.request("GET", f"/api/worktrees/{self.wt_id}/file?path=assets/pic.png")
+        self.assertEqual(st_wt_img_meta, 200)
+        self.assertEqual(wt_img_meta["kind"], "image")
+        self.assertEqual(wt_img_meta["media_type"], "image/png")
+
+        st_wt_raw, wt_hdrs, wt_bytes = self.request_bytes(
+            "GET", f"/api/worktrees/{self.wt_id}/file/raw?path=assets/pic.png"
+        )
+        self.assertEqual(st_wt_raw, 200)
+        self.assertEqual(wt_bytes, SAMPLE_PNG)
+        self.assertEqual(wt_hdrs.get("content-type"), "image/png")
+        self.assertEqual(wt_hdrs.get("cache-control"), "no-store")
+        self.assertEqual(wt_hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(wt_hdrs.get("content-security-policy"), "default-src 'none'; sandbox")
+
+        st_fs_raw, fs_hdrs, fs_bytes = self.request_bytes(
+            "GET", f"/api/fs/raw?path={quote(str(outside_svg), safe='')}"
+        )
+        self.assertEqual(st_fs_raw, 200)
+        self.assertEqual(fs_bytes, svg_bytes)
+        self.assertEqual(fs_hdrs.get("content-type"), "image/svg+xml")
+        self.assertEqual(fs_hdrs.get("cache-control"), "no-store")
+        self.assertEqual(fs_hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(fs_hdrs.get("content-security-policy"), "default-src 'none'; sandbox")
+
+        st_415_wt, _, _ = self.request_bytes("GET", f"/api/worktrees/{self.wt_id}/file/raw?path=assets/readme.txt")
+        self.assertEqual(st_415_wt, 415)
+        st_415_fs, _, _ = self.request_bytes("GET", f"/api/fs/raw?path={quote(str(outside_py), safe='')}")
+        self.assertEqual(st_415_fs, 415)
+
+        with mock.patch.object(file_service, "_MAX_IMAGE_BYTES", 8):
+            st_413_fs, _, _ = self.request_bytes("GET", f"/api/fs/raw?path={quote(str(outside_png), safe='')}")
+            self.assertEqual(st_413_fs, 413)
+            st_413_wt, _, _ = self.request_bytes(
+                "GET", f"/api/worktrees/{self.wt_id}/file/raw?path=assets/pic.png"
+            )
+            self.assertEqual(st_413_wt, 413)
+
+        for bad_path in ("../outside_pic.png", "/etc/passwd", ".git/config.png", "assets/escape.png"):
+            st_esc, _, _ = self.request_bytes(
+                "GET", f"/api/worktrees/{self.wt_id}/file/raw?path={quote(bad_path, safe='')}"
+            )
+            self.assertEqual(st_esc, 403, f"Expected 403 for worktree raw path {bad_path}, got {st_esc}")
+
+        for method, ep in (
+            ("PUT", "/api/fs/view"),
+            ("POST", "/api/fs/view"),
+            ("DELETE", "/api/fs/view"),
+            ("PUT", "/api/fs/file"),
+            ("PUT", "/api/fs/raw"),
+        ):
+            st_mut, _, _ = self.request(method, ep, body={"path": str(outside_py), "content": "nope"})
+            self.assertIn(st_mut, (404, 405), f"Expected 404/405 for {method} {ep}, got {st_mut}")
+
+        st_unauth_view, _, _ = self.request(
+            "GET", f"/api/fs/view?path={quote(str(outside_py), safe='')}", auth=False
+        )
+        self.assertEqual(st_unauth_view, 401)
+        st_unauth_raw, _, _ = self.request_bytes(
+            "GET", f"/api/fs/raw?path={quote(str(outside_png), safe='')}", auth=False
+        )
+        self.assertEqual(st_unauth_raw, 401)
+        st_unauth_wt_raw, _, _ = self.request_bytes(
+            "GET", f"/api/worktrees/{self.wt_id}/file/raw?path=assets/pic.png", auth=False
+        )
+        self.assertEqual(st_unauth_wt_raw, 401)
+
+        st_login, login_hdrs, _ = self.request(
+            "POST", "/api/auth/login", body={"token": self.auth_token}, auth=False
+        )
+        self.assertEqual(st_login, 200)
+        cookie_hdr = login_hdrs["set-cookie"].split(";", 1)[0]
+        st_cookie_raw, _, cookie_bytes = self.request_bytes(
+            "GET",
+            f"/api/fs/raw?path={quote(str(outside_png), safe='')}",
+            headers={"Cookie": cookie_hdr},
+            auth=False,
+        )
+        self.assertEqual(st_cookie_raw, 200)
+        self.assertEqual(cookie_bytes, SAMPLE_PNG)
+
+        loop_a = self.repo_dir / "loop_a.png"
+        loop_b = self.repo_dir / "loop_b.png"
+        try:
+            os.symlink("loop_b.png", loop_a)
+            os.symlink("loop_a.png", loop_b)
+            st_ls, _, ls_body = self.request("GET", f"/api/worktrees/{self.wt_id}/files")
+            self.assertEqual(st_ls, 200)
+            self.assertNotIn("loop_a.png", [e["name"] for e in ls_body["entries"]])
+            st_lf, _, _ = self.request("GET", f"/api/worktrees/{self.wt_id}/file?path=loop_a.png")
+            self.assertEqual(st_lf, 400)
+            st_ld, _, _ = self.request("GET", f"/api/worktrees/{self.wt_id}/file?path=loop_a.png&allow_dir=1")
+            self.assertEqual(st_ld, 400)
+            st_lr, _, _ = self.request_bytes("GET", f"/api/worktrees/{self.wt_id}/file/raw?path=loop_a.png")
+            self.assertEqual(st_lr, 400)
+        finally:
+            for p in (loop_a, loop_b):
+                if p.is_symlink():
+                    p.unlink()
 
 
 if __name__ == "__main__":

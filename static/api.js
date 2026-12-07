@@ -352,10 +352,35 @@ export const api = {
     return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/files${suffix}`);
   },
 
-  readWorktreeFile(worktreeId, path) {
+  readWorktreeFile(worktreeId, path, { allowDir = false } = {}) {
     const params = new URLSearchParams();
     params.set("path", path);
+    if (allowDir) {
+      params.set("allow_dir", "1");
+    }
     return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/file?${params.toString()}`);
+  },
+
+  viewExternalPath(absPath) {
+    return request(`/api/fs/view?path=${encodeURIComponent(absPath)}`);
+  },
+
+  externalRawUrl(absPath, cacheBust = "") {
+    const params = new URLSearchParams();
+    params.set("path", absPath);
+    if (cacheBust !== "" && cacheBust !== null && cacheBust !== undefined) {
+      params.set("t", String(cacheBust));
+    }
+    return `/api/fs/raw?${params.toString()}`;
+  },
+
+  worktreeRawUrl(worktreeId, relPath, cacheBust = "") {
+    const params = new URLSearchParams();
+    params.set("path", relPath);
+    if (cacheBust !== "" && cacheBust !== null && cacheBust !== undefined) {
+      params.set("t", String(cacheBust));
+    }
+    return `/api/worktrees/${encodeURIComponent(worktreeId)}/file/raw?${params.toString()}`;
   },
 
   writeWorktreeFile(worktreeId, path, content) {
