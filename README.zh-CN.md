@@ -16,7 +16,7 @@
   <a href="README.md">English</a> | 简体中文
 </p>
 
-用于在隔离内网 Linux、WSL 和 macOS 环境中并行运行原生 Claude Code 与 Codex 对话会话，并集成 Git Worktree、Diff 审阅、代码浏览与伴生 Shell 终端。后端仅使用 Python 3.8+ 标准库，前端采用免构建的原生 ES 模块。灵感来自 [stablyai/orca](https://github.com/stablyai/orca)。
+在隔离内网 Linux、WSL 和 macOS 主机上并行运行原生 Claude Code 与 Codex 会话，集成 Git Worktree 管理、Diff 审阅、文件/图片浏览与伴生 Shell 终端。后端仅依赖 Python 3.8+ 标准库，前端采用免构建原生 ES 模块。灵感来自 [stablyai/orca](https://github.com/stablyai/orca)。
 
 | 暗色主题（Dark） | 亮色主题（Light） |
 | :---: | :---: |
@@ -24,15 +24,11 @@
 
 ## 核心特性
 
-- **原生 Agent 协议直连，不做 Prompt 包装**
-  - **Claude Code**：直连双向 stream-json 协议，支持流式 Markdown、图片附件（粘贴、拖拽、文件选择、灯箱预览）、可折叠思考过程与回合耗时汇总、可展开工具卡片（`Read` / `Edit` / `Bash`）、交互式审批与问答卡片、两档权限模式（`Full Access` / `Read Only`）、回合中 **Steer**、确认式 **Rewind**、回合末 **Fork**，以及动态模型与推理强度切换。
-  - **Codex**：直连 `codex app-server` JSON-RPC 2.0（自动兼容回退到 `codex exec --json`），支持流式输出、原生图片附件、工具与子 Agent 卡片、交互式审批、回合中 **Steer**、确认式 **Rewind**、回合末 **Fork**，以及动态模型与推理强度切换。
-  - **伴生 Shell 终端**：在聊天与代码查看标签页旁直接打开 `Shell`（本机默认 POSIX Shell）或 `+ Custom` 自定义命令终端，自动优先使用 `tmux` 持久化，无 `tmux` 时回退到直连 PTY。
-- **100% 动态发现，零硬编码模型或命令**：直接探测本机已安装的 `claude` 与 `codex` 可执行程序、本地配置与网关环境变量，动态加载模型列表、推理强度、`/` 斜杠命令与 `$` 技能；同时支持手输内网自定义模型 ID。
-- **三栏 Worktree IDE 布局**：支持多仓库与多 Git Worktree 管理、`Single` / `Split 2` / `Grid 4` 分屏、可横向滚动的标签栏、离线语法高亮代码浏览器（支持选中行发送 `@file:L10-L24` 到对话、在线保存并对大文件自动只读保护），以及右侧 Unified Diff / Stage / Commit 面板。
-- **清晰的会话历史与后台提醒**：按首条提示词自动生成标题，支持侧边栏内联重命名与直接关闭，自动折叠已完成回合的中间工具步骤，提供回合锚点导航条，对后台完成的会话弹出未读 `Done` 提醒，并支持导入本地 Claude 与 Codex 历史对话。
-- **完全离线的 KaTeX 与 Mermaid**：支持行内与块级 LaTeX 公式（`$...$`、`$$...$$`、`\(...\)`、`\[...\]`）且不会误解析 `$4/$20` 类价格文本；支持离线渲染 `mermaid` 图表，跟随 Dark/Light 主题同步并支持源码/图表切换。
-- **零外部运行时依赖**：纯 Python 3.8+ 标准库后端（`orca_lite/`）搭配本地打包的 `xterm.js`、`KaTeX` 与 `Mermaid`（`static/vendor/`）。无需 `node`、`npm`、`pip`、`docker`、`sudo` 或外网 CDN。
+- **原生 Claude Code 与 Codex 会话**：直连 Claude Code（`stream-json`）与 Codex（`codex app-server` JSON-RPC 2.0，自动回退 `codex exec`），不做 Prompt 包装。支持流式 Markdown、离线 KaTeX/Mermaid、图片附件、交互式审批、FIFO 追问队列与回合中 Steer、Rewind、Fork、本地历史导入，以及 `tmux`/PTY 伴生 Shell。
+- **多仓库 Git Worktree 工作台**：三栏布局（`Single` / `Split 2` / `Grid 4`）统一管理多仓库与多 Worktree，集成 Diff / Stage / Commit 审阅、Worktree 内代码高亮与在线编辑、`@file` 引用，以及任意宿主机路径的只读跳转查看（通过聊天链接或 `Files` 输入框直达简洁目录列表与离线图片预览）。
+- **跨会话协同编排（`orca-ctl`）**：聊天会话默认在 `PATH` 中注入 `orca-ctl`，支持注册仓库、跨仓库/Worktree 并行派发子会话、查询兄弟会话进度以及跨会话跳转卡片。
+- **动态发现，零硬编码预设**：直接从本机已安装的 `claude` / `codex`、本地配置与网关环境变量探测模型、推理强度、`/` 命令与 `$` 技能。
+- **完全离线、零外部依赖**：纯 Python 3.8+ 标准库后端（`orca_lite/`）搭配本地打包的前端依赖（`static/vendor/`），无需 `node`、`npm`、`pip`、`docker`、`sudo` 或外网访问。
 
 ## 快速上手
 
@@ -44,70 +40,47 @@ cd orca-lite
 python3 orca_lite.py --host 127.0.0.1 --port 8765
 ```
 
-在离线环境中，直接打包拷贝 `orca-lite` 目录（例如 `tar -czf orca-lite.tar.gz orca-lite`）并运行 `python3 orca_lite.py`。随后在浏览器打开 `http://127.0.0.1:8765`，输入终端打印的 Token 解锁即可。
+在离线环境中直接拷贝 `orca-lite` 目录并运行 `python3 orca_lite.py`，浏览器打开 `http://127.0.0.1:8765` 输入终端打印的 Token 解锁即可。
 
 ### 从 `orca-web` 升级迁移
 
-会话历史和仓库配置保存在 SQLite 中。启动 `orca_lite.py` 前移动默认数据目录即可无缝保留所有既有数据：
+启动 `orca_lite.py` 前移动原 SQLite 数据目录即可保留既有仓库与历史会话：
 
 ```bash
 mv ~/.orca-web ~/.orca-lite
 ```
 
-### 共享主机安全鉴权配置
+### 鉴权与内网网关
 
-在多用户共享主机上，避免通过命令行 `--token` 传参（会暴露在进程列表中），推荐使用环境变量或 `0600` 权限文件：
+共享主机上优先使用环境变量 `ORCA_LITE_TOKEN` 或 `0600` 权限的 `--token-file`，避免 `--token` 暴露在进程列表中：
 
 ```bash
 export ORCA_LITE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 python3 orca_lite.py --host 127.0.0.1 --port 18765
 ```
 
-或者使用文件：
-
-```bash
-python3 orca_lite.py --host 127.0.0.1 --port 18765 --token-file ~/.orca-lite/token
-```
-
-### 内网 LLM 网关环境变量
-
-启动 `orca_lite.py` 前在 Shell 配置文件中设置网关环境变量，子会话会自动继承，中间不做 API 转发：
-
-```bash
-export ANTHROPIC_BASE_URL="http://<internal-gateway>/anthropic"
-export ANTHROPIC_AUTH_TOKEN="<internal-token>"
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-
-export OPENAI_BASE_URL="http://<internal-gateway>/v1"
-export OPENAI_API_KEY="<internal-key>"
-```
-
-点击左下角 **Env** 可随时检查当前继承的网关地址，敏感 Token 与代理口令均会自动脱敏。
+子会话自动继承宿主机 LLM 网关环境变量（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_BASE_URL`、`OPENAI_API_KEY`），不做中间代理。点击左下角 **Env** 可核验继承的 URL 与脱敏凭据。
 
 ## 跨会话协同编排（`orca-ctl`）
 
-左下角全局 **orca-ctl** 开关开启时（默认开启），所有聊天会话都会在 `PATH` 中注入 `orca-ctl`，支持跨仓库、跨 Worktree 派发子会话和查询进度。Agent 按需读取 [`skills/orca-ctl/SKILL.md`](skills/orca-ctl/SKILL.md)，用户也可以在输入框直接使用 `/ctl <指令>`。
+聊天会话默认注入 `orca-ctl`，按需加载 [`skills/orca-ctl/SKILL.md`](skills/orca-ctl/SKILL.md)，并支持在输入框直接使用 `/ctl <指令>`：
 
 ```bash
-# 在当前仓库新建一个 worktree 并派发给 Codex 并行修复
+# 在当前仓库新建 worktree 并派发给 Codex 并行处理
 orca-ctl dispatch --new-worktree fix-auth --agent codex --prompt "修复 token 比较逻辑并补充单元测试"
 
-# 查看另一个会话（或通过 $ORCA_LITE_PARENT_SESSION_ID 查看父会话）的最近对话轮次
+# 查看其他会话（或通过 $ORCA_LITE_PARENT_SESSION_ID 查看父会话）的最近轮次
 orca-ctl status <session_id>
 ```
 
 ## 目录结构
-
-模块边界、无环依赖与离线约束由 `scripts/check.py` 静态守护：
 
 ```text
 orca-lite/
 ├── orca_lite.py          # CLI 启动入口
 ├── orca_lite/            # 纯 Python 3.8+ 标准库后端（HTTP/WS、SQLite、Git、文件、PTY）
 │   └── chat/             # 原生 Claude Code 与 Codex 适配器、动态发现与历史导入
-├── static/               # 免构建离线前端（原生 ES 模块、SVG 图标精灵表）
-│   ├── css/              # 按功能拆分的样式表
-│   └── vendor/           # 本地打包的 xterm.js、KaTeX、Mermaid
+├── static/               # 免构建离线前端（ES 模块、分域样式表、本地第三方库）
 ├── bin/orca-ctl          # Agent 跨会话命令行工具
 ├── skills/orca-ctl/      # orca-ctl 按需说明文档
 ├── scripts/check.py      # 静态卫生与模块边界门禁
@@ -128,28 +101,15 @@ orca-lite/
 
 ## 安全机制
 
-- 默认仅绑定 `127.0.0.1` 回环地址。
-- 全接口采用恒定时间 Token 比对，登录 Cookie 启用 `HttpOnly; SameSite=Strict`。
-- 校验 `Origin` 阻止跨端口 CSWSH / CSRF，并拦截非 JSON 的 `POST` / `PUT` / `PATCH` 请求。
-- 自动以 `0700` / `0600` 仅属主权限创建 `~/.orca-lite` 与 `orca.db`。
-- `/api/health` 与 **Env** 面板自动脱敏网关 Token 与代理 URL 中的凭据。
+- 默认仅绑定 `127.0.0.1`，全接口采用恒定时间 Token 校验与 `HttpOnly; SameSite=Strict` Cookie。
+- 校验 `Origin` 阻止跨端口 CSWSH / CSRF，拦截非 JSON 的 `POST` / `PUT` / `PATCH` 请求。
+- 文件写入（`PUT`）严格限制在已注册 Worktree 内部；任意宿主机路径浏览（`/api/fs/*`）严格只读，图片原字节输出强制携带 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`。
+- 以 `0700` / `0600` 仅属主权限创建 `~/.orca-lite` 与 `orca.db`，**Env** 面板自动脱敏网关与代理凭据。
 
 ## 开发与验证
 
-运行静态卫生与模块边界门禁：
-
 ```bash
 python3 scripts/check.py
-```
-
-运行单元测试（开启所有警告）：
-
-```bash
 python3 -W default -m unittest discover -s tests -v
-```
-
-本地调试建议使用临时端口与独立临时数据库，避免污染 `~/.orca-lite/orca.db`：
-
-```bash
 python3 orca_lite.py --host 127.0.0.1 --port 18765 --db "$(mktemp -u)" --no-tmux
 ```
