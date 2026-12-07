@@ -36,6 +36,10 @@ __all__ = [
 _MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
 _MUTATING_METHODS = frozenset({"POST", "DELETE", "PUT", "PATCH"})
 _TOKEN_LOG_RE = re.compile(r"([?&]token=)[^&\s\"']+", re.IGNORECASE)
+_RAW_IMAGE_HEADERS = [
+    ("X-Content-Type-Options", "nosniff"),
+    ("Content-Security-Policy", "default-src 'none'; sandbox"),
+]
 
 _MIME_OVERRIDES = {
     ".js": "application/javascript; charset=utf-8",
@@ -637,10 +641,11 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["api", "worktrees"] and parts[3] == "file":
             wt = app.require_worktree(parts[2])
             if method == "GET":
-                rel_path = query.get("path", [None])[0]
-                if not isinstance(rel_path, str) or not rel_path.strip():
+                allow_dir = parse_bool(query.get("allow_dir", [None])[0], default=False)
+                rel_path = query.get("path", ["" if allow_dir else None])[0]
+                if not isinstance(rel_path, str) or (not allow_dir and not rel_path.strip()):
                     raise ValidationError("path query parameter is required")
-                self._send_json(HTTPStatus.OK, file_service.read_file(wt.path, rel_path))
+                self._send_json(HTTPStatus.OK, file_service.read_file(wt.path, rel_path, allow_dir=allow_dir))
                 return True
             if method == "PUT":
                 body = self._read_json_body()
@@ -650,6 +655,36 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
                     raise ValidationError("content must be a string")
                 self._send_json(HTTPStatus.OK, file_service.write_file(wt.path, rel_path, content))
                 return True
+
+        if (
+            len(parts) == 5
+            and parts[:2] == ["api", "worktrees"]
+            and parts[3] == "file"
+            and parts[4] == "raw"
+            and method == "GET"
+        ):
+            wt = app.require_worktree(parts[2])
+            rel_path = query.get("path", [None])[0]
+            if not isinstance(rel_path, str) or not rel_path.strip():
+                raise ValidationError("path query parameter is required")
+            mime, data = file_service.read_worktree_image(wt.path, rel_path)
+            self._send_bytes(data, mime, "no-store", _RAW_IMAGE_HEADERS)
+            return True
+
+        if parts == ["api", "fs", "view"] and method == "GET":
+            raw_path = query.get("path", [None])[0]
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValidationError("path query parameter is required")
+            self._send_json(HTTPStatus.OK, file_service.view_external_path(raw_path))
+            return True
+
+        if parts == ["api", "fs", "raw"] and method == "GET":
+            raw_path = query.get("path", [None])[0]
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValidationError("path query parameter is required")
+            mime, data = file_service.read_external_image(raw_path)
+            self._send_bytes(data, mime, "no-store", _RAW_IMAGE_HEADERS)
+            return True
         return False
 
     def _handle_git_api(self, method: str, parts: List[str], query: Dict[str, List[str]]) -> bool:

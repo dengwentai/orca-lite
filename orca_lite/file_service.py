@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path, PurePosixPath
+import stat
 import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -10,8 +11,21 @@ from .models import NotFoundError, ValidationError
 
 _MAX_READ_BYTES = 512 * 1024
 _MAX_WRITE_BYTES = 2 * 1024 * 1024
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_EXTERNAL_DIR_ENTRIES = 500
 _BINARY_PROBE_BYTES = 8192
 _ALWAYS_SKIP_DIRS = frozenset({".git"})
+
+_IMAGE_MIME_BY_EXT: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+}
 
 _LANGUAGE_BY_EXT: Dict[str, str] = {
     ".py": "python",
@@ -117,7 +131,11 @@ def _resolve_inside(
 
     rel_posix = PurePosixPath(*parts).as_posix()
     raw_target = root / rel_posix
-    resolved_target = raw_target.resolve()
+    try:
+        resolved_target = raw_target.resolve()
+        resolved_parent = raw_target.parent.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValidationError(f"Unable to resolve path: {exc}") from exc
 
     if resolved_target != root and root not in resolved_target.parents:
         raise ValidationError("Path escapes worktree root", status_code=403)
@@ -126,7 +144,6 @@ def _resolve_inside(
     if _is_inside_git_dir(root, resolved_target):
         raise ValidationError("Access to .git directory is forbidden", status_code=403)
 
-    resolved_parent = raw_target.parent.resolve()
     if resolved_parent != root and root not in resolved_parent.parents:
         raise ValidationError("Parent directory escapes worktree root", status_code=403)
     if _is_inside_git_dir(root, resolved_parent):
@@ -174,7 +191,7 @@ def list_directory(worktree_path: str, rel_dir: str = "") -> Dict[str, Any]:
                 entry_path = Path(entry.path)
                 try:
                     resolved_entry = entry_path.resolve()
-                except OSError:
+                except (OSError, RuntimeError):
                     continue
                 if resolved_entry != root and root not in resolved_entry.parents:
                     continue
@@ -294,7 +311,7 @@ def search_files(worktree_path: str, query: str = "", limit: int = 60) -> Dict[s
         candidate = root / rel_path
         try:
             resolved = candidate.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         if resolved != root and root not in resolved.parents:
             continue
@@ -315,15 +332,46 @@ def search_files(worktree_path: str, query: str = "", limit: int = 60) -> Dict[s
     return {"dir": "", "query": query, "entries": entries}
 
 
-def read_file(worktree_path: str, rel_path: str) -> Dict[str, Any]:
-    _, candidate, canonical_rel = _resolve_inside(worktree_path, rel_path, allow_root=False)
-    if not candidate.exists():
-        raise NotFoundError(f"File not found: {rel_path}")
-    if not candidate.is_file():
-        raise ValidationError(f"Path is not a regular file: {rel_path}")
+def _resolve_external_path(raw_path: str) -> Path:
+    if not isinstance(raw_path, str):
+        raise ValidationError("Path must be a string")
+    if "\x00" in raw_path:
+        raise ValidationError("Invalid null byte in path", status_code=403)
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValidationError("Path is required")
+    expanded = os.path.expanduser(cleaned)
+    if not os.path.isabs(expanded):
+        raise ValidationError("Absolute path is required")
+    return Path(os.path.realpath(expanded))
+
+
+def _read_regular_file(candidate: Path, display_path: str) -> Dict[str, Any]:
+    try:
+        stat_res = candidate.stat()
+    except FileNotFoundError as exc:
+        raise NotFoundError(f"File not found: {display_path}") from exc
+    except OSError as exc:
+        raise ValidationError(f"Unable to read file: {exc}") from exc
+
+    if not stat.S_ISREG(stat_res.st_mode):
+        raise ValidationError(f"Path is not a regular file: {display_path}")
+
+    mime = _IMAGE_MIME_BY_EXT.get(candidate.suffix.lower())
+    if mime is not None and stat_res.st_size <= _MAX_IMAGE_BYTES:
+        return {
+            "kind": "image",
+            "path": display_path,
+            "size": stat_res.st_size,
+            "media_type": mime,
+            "is_binary": True,
+            "line_count": 0,
+            "truncated": False,
+            "language": "image",
+            "content": "",
+        }
 
     try:
-        size = candidate.stat().st_size
         with open(candidate, "rb") as fh:
             raw = fh.read(_MAX_READ_BYTES + 1)
     except OSError as exc:
@@ -331,8 +379,9 @@ def read_file(worktree_path: str, rel_path: str) -> Dict[str, Any]:
 
     if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
         return {
-            "path": canonical_rel,
-            "size": size,
+            "kind": "file",
+            "path": display_path,
+            "size": stat_res.st_size,
             "line_count": 0,
             "is_binary": True,
             "truncated": False,
@@ -344,14 +393,135 @@ def read_file(worktree_path: str, rel_path: str) -> Dict[str, Any]:
     data = raw[:_MAX_READ_BYTES]
     content = data.decode("utf-8", errors="replace")
     return {
-        "path": canonical_rel,
-        "size": size,
+        "kind": "file",
+        "path": display_path,
+        "size": stat_res.st_size,
         "line_count": len(content.splitlines()),
         "is_binary": False,
         "truncated": truncated,
         "language": infer_language(candidate.name),
         "content": content,
     }
+
+
+def read_file(worktree_path: str, rel_path: str, allow_dir: bool = False) -> Dict[str, Any]:
+    _, candidate, canonical_rel = _resolve_inside(worktree_path, rel_path, allow_root=allow_dir)
+    if not candidate.exists():
+        raise NotFoundError(f"File not found: {rel_path}")
+    if candidate.is_dir():
+        if not allow_dir:
+            raise ValidationError(f"Path is not a regular file: {rel_path}")
+        listing = list_directory(worktree_path, rel_dir=canonical_rel)
+        parent: Optional[str] = None
+        if canonical_rel:
+            raw_parent = PurePosixPath(canonical_rel).parent.as_posix()
+            parent = "" if raw_parent == "." else raw_parent
+        return {
+            "kind": "dir",
+            "path": canonical_rel,
+            "parent": parent,
+            "entries": listing["entries"],
+            "truncated": False,
+        }
+    return _read_regular_file(candidate, canonical_rel)
+
+
+def view_external_path(raw_path: str) -> Dict[str, Any]:
+    target = _resolve_external_path(raw_path)
+    try:
+        st = os.stat(target)
+    except FileNotFoundError as exc:
+        raise NotFoundError(f"Path not found: {raw_path}") from exc
+    except OSError as exc:
+        raise ValidationError(f"Unable to access path: {exc}") from exc
+
+    if stat.S_ISDIR(st.st_mode):
+        entries: List[Dict[str, Any]] = []
+        truncated = False
+        max_scan = max(_MAX_EXTERNAL_DIR_ENTRIES * 10, _MAX_EXTERNAL_DIR_ENTRIES + 1)
+        try:
+            with os.scandir(target) as it:
+                for entry in it:
+                    try:
+                        entry_st = entry.stat(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    is_dir = stat.S_ISDIR(entry_st.st_mode)
+                    is_reg = stat.S_ISREG(entry_st.st_mode)
+                    if not is_dir and not is_reg:
+                        continue
+                    if len(entries) >= max_scan:
+                        truncated = True
+                        break
+                    entries.append(
+                        {
+                            "name": entry.name,
+                            "path": str(target / entry.name),
+                            "type": "dir" if is_dir else "file",
+                            "size": None if is_dir else entry_st.st_size,
+                        }
+                    )
+        except OSError as exc:
+            raise ValidationError(f"Unable to read directory: {exc}") from exc
+
+        entries.sort(key=lambda item: (0 if item["type"] == "dir" else 1, item["name"].lower()))
+        if len(entries) > _MAX_EXTERNAL_DIR_ENTRIES:
+            truncated = True
+            entries = entries[:_MAX_EXTERNAL_DIR_ENTRIES]
+
+        parent = None if str(target) == str(target.parent) else str(target.parent)
+        return {
+            "kind": "dir",
+            "path": str(target),
+            "parent": parent,
+            "entries": entries,
+            "truncated": truncated,
+        }
+
+    if stat.S_ISREG(st.st_mode):
+        return _read_regular_file(target, str(target))
+
+    raise ValidationError(f"Path is not a regular file or directory: {raw_path}")
+
+
+def read_raw_image(candidate: Path, display_path: str) -> Tuple[str, bytes]:
+    try:
+        st = os.stat(candidate)
+    except FileNotFoundError as exc:
+        raise NotFoundError(f"File not found: {display_path}") from exc
+    except OSError as exc:
+        raise ValidationError(f"Unable to access file: {exc}") from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        raise ValidationError(f"Path is not a regular file: {display_path}")
+
+    mime = _IMAGE_MIME_BY_EXT.get(candidate.suffix.lower())
+    if mime is None:
+        raise ValidationError("Unsupported image format", status_code=415)
+
+    if st.st_size > _MAX_IMAGE_BYTES:
+        raise ValidationError("Image exceeds maximum size of 10MB", status_code=413)
+
+    try:
+        with open(candidate, "rb") as fh:
+            data = fh.read(_MAX_IMAGE_BYTES + 1)
+    except OSError as exc:
+        raise ValidationError(f"Unable to read file: {exc}") from exc
+
+    if len(data) > _MAX_IMAGE_BYTES:
+        raise ValidationError("Image exceeds maximum size of 10MB", status_code=413)
+
+    return mime, data
+
+
+def read_worktree_image(worktree_path: str, rel_path: str) -> Tuple[str, bytes]:
+    _, candidate, canonical_rel = _resolve_inside(worktree_path, rel_path, allow_root=False)
+    return read_raw_image(candidate, canonical_rel)
+
+
+def read_external_image(raw_path: str) -> Tuple[str, bytes]:
+    target = _resolve_external_path(raw_path)
+    return read_raw_image(target, str(target))
 
 
 def write_file(worktree_path: str, rel_path: str, content: str) -> Dict[str, Any]:

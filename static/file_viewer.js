@@ -1,6 +1,10 @@
 import { api } from "./api.js";
+import { renderIcon } from "./icons.js";
 import { escapeHtml, highlightCodeLines, normalizeLanguage } from "./markdown.js";
 import { copyTextToClipboard } from "./ui_utils.js";
+
+const DIR_FOLDER_SVG = renderIcon("icon-folder", { size: 13, cls: "dir-row-icon dir-folder-icon" });
+const DIR_FILE_SVG = renderIcon("icon-file", { size: 13, cls: "dir-row-icon dir-file-icon" });
 
 function formatBytes(size) {
   const bytes = Number(size || 0);
@@ -14,10 +18,11 @@ function formatBytes(size) {
 }
 
 class CodeViewerPane {
-  constructor({ id, worktreeId, path }, callbacks = {}) {
+  constructor({ id, worktreeId, path, scope = "worktree" }, callbacks = {}) {
     this.id = id;
     this.worktreeId = worktreeId;
     this.path = path;
+    this.scope = scope === "external" ? "external" : "worktree";
     this.callbacks = callbacks;
     this.disposed = false;
     this.loading = true;
@@ -29,6 +34,11 @@ class CodeViewerPane {
     this.selStart = null;
     this.selEnd = null;
     this.lastRenderedPath = "";
+    this.loadSeq = 0;
+    this.imageActualSize = false;
+    this.imageNonce = Date.now();
+    this.imageDimensions = "";
+    this.imageError = "";
 
     this.hostEl = document.createElement("div");
     this.hostEl.className = "code-viewer-root";
@@ -57,32 +67,64 @@ class CodeViewerPane {
   }
 
   async load() {
+    const seq = ++this.loadSeq;
     this.loading = true;
     this.error = "";
+    this.imageError = "";
+    this.imageDimensions = "";
     this.render();
     try {
-      const data = await api.readWorktreeFile(this.worktreeId, this.path);
-      if (this.disposed) {
+      const data =
+        this.scope === "external"
+          ? await api.viewExternalPath(this.path)
+          : await api.readWorktreeFile(this.worktreeId, this.path, { allowDir: true });
+      if (this.disposed || seq !== this.loadSeq) {
         return;
       }
+      if (this.scope === "external" && data && data.path && data.path !== this.path) {
+        this.path = data.path;
+        this.callbacks.onNavigatePath?.(this.id, this.path, { preserveAlias: true });
+      }
       this.fileData = data;
-      if (data && data.truncated) {
+      this.navigatedDir = Boolean(data && data.kind === "dir");
+      if (
+        data &&
+        (data.truncated ||
+          data.kind === "dir" ||
+          data.kind === "image" ||
+          this.scope === "external")
+      ) {
         this.editing = false;
       }
-      this.draftContent = data.content || "";
+      if (data && data.kind === "image") {
+        this.imageNonce = Date.now();
+      }
+      this.draftContent = (data && data.content) || "";
       this.loading = false;
       this.render();
-      if (this.selStart) {
+      if (this.selStart && (!data || !data.kind || data.kind === "file")) {
         this.scrollSelectionIntoView();
       }
     } catch (err) {
-      if (this.disposed) {
+      if (this.disposed || seq !== this.loadSeq) {
         return;
       }
       this.loading = false;
       this.error = err.message || "Failed to read file";
       this.render();
     }
+  }
+
+  navigateTo(nextPath) {
+    this.path = nextPath;
+    this.fileData = null;
+    this.navigatedDir = true;
+    this.editing = false;
+    this.selStart = null;
+    this.selEnd = null;
+    this.imageActualSize = false;
+    this.callbacks.onNavigatePath?.(this.id, nextPath);
+    this.load();
   }
 
   setSelection(lineStart, lineEnd = lineStart) {
@@ -121,8 +163,38 @@ class CodeViewerPane {
     return `@${this.path}`;
   }
 
+  getImageRawUrl() {
+    return this.scope === "external"
+      ? api.externalRawUrl(this.path, this.imageNonce)
+      : api.worktreeRawUrl(this.worktreeId, this.path, this.imageNonce);
+  }
+
+  toggleImageZoom() {
+    this.imageActualSize = !this.imageActualSize;
+    const stage = this.hostEl.querySelector(".code-image-stage");
+    if (stage) {
+      stage.classList.toggle("is-actual", this.imageActualSize);
+    }
+    const btn = this.hostEl.querySelector('button[data-action="toggle-image-zoom"]');
+    if (btn) {
+      btn.textContent = this.imageActualSize ? "Fit" : "100%";
+      btn.title = this.imageActualSize ? "Fit image to pane" : "View actual size (100%)";
+    }
+  }
+
+  canEdit() {
+    return Boolean(
+      this.scope !== "external" &&
+        this.fileData &&
+        this.fileData.kind !== "dir" &&
+        this.fileData.kind !== "image" &&
+        !this.fileData.is_binary &&
+        !this.fileData.truncated
+    );
+  }
+
   startEdit() {
-    if (!this.fileData || this.fileData.is_binary || this.fileData.truncated) {
+    if (!this.canEdit()) {
       return;
     }
     this.editing = true;
@@ -132,13 +204,7 @@ class CodeViewerPane {
   }
 
   async saveEdit() {
-    if (
-      this.saving ||
-      !this.editing ||
-      !this.fileData ||
-      this.fileData.is_binary ||
-      this.fileData.truncated
-    ) {
+    if (this.saving || !this.editing || !this.canEdit()) {
       return;
     }
     const ta = this.hostEl.querySelector('[data-testid="code-editor-textarea"]');
@@ -175,6 +241,99 @@ class CodeViewerPane {
     }
   }
 
+  renderDirBreadcrumb() {
+    const isExternal = this.scope === "external";
+    const parts = String(this.path || "")
+      .split("/")
+      .filter(Boolean);
+    const crumbs = [];
+
+    if (isExternal) {
+      const startsWithSlash = String(this.path || "").startsWith("/");
+      if (startsWithSlash) {
+        crumbs.push(
+          `<button type="button" class="dir-crumb-btn${parts.length === 0 ? " is-current" : ""}" data-action="dir-navigate" data-path="/">/</button>`
+        );
+      }
+      let acc = "";
+      parts.forEach((part, idx) => {
+        acc = startsWithSlash ? `${acc}/${part}` : acc ? `${acc}/${part}` : part;
+        const isLast = idx === parts.length - 1;
+        if (startsWithSlash || idx > 0) {
+          crumbs.push(`<span class="dir-crumb-sep" aria-hidden="true">&#8250;</span>`);
+        }
+        crumbs.push(
+          `<button type="button" class="dir-crumb-btn${isLast ? " is-current" : ""}" data-action="dir-navigate" data-path="${escapeHtml(acc)}">${escapeHtml(part)}</button>`
+        );
+      });
+    } else {
+      crumbs.push(
+        `<button type="button" class="dir-crumb-btn${parts.length === 0 ? " is-current" : ""}" data-action="dir-navigate" data-path="">root</button>`
+      );
+      let acc = "";
+      parts.forEach((part, idx) => {
+        acc = acc ? `${acc}/${part}` : part;
+        const isLast = idx === parts.length - 1;
+        crumbs.push(`<span class="dir-crumb-sep" aria-hidden="true">&#8250;</span>`);
+        crumbs.push(
+          `<button type="button" class="dir-crumb-btn${isLast ? " is-current" : ""}" data-action="dir-navigate" data-path="${escapeHtml(acc)}">${escapeHtml(part)}</button>`
+        );
+      });
+    }
+
+    return `<nav class="dir-breadcrumb mono" aria-label="Directory path">${crumbs.join("")}</nav>`;
+  }
+
+  renderDirBody() {
+    const entries = Array.isArray(this.fileData.entries) ? this.fileData.entries : [];
+    const hasParent = this.fileData.parent !== null && this.fileData.parent !== undefined;
+    const rows = [];
+
+    if (hasParent) {
+      rows.push(`
+        <button type="button" class="dir-viewer-row is-dir is-parent" data-action="dir-navigate" data-path="${escapeHtml(this.fileData.parent)}" data-testid="dir-row-parent">
+          ${DIR_FOLDER_SVG}
+          <span class="dir-viewer-name mono">..</span>
+        </button>
+      `);
+    }
+
+    for (const entry of entries) {
+      if (entry.type === "dir") {
+        rows.push(`
+          <button type="button" class="dir-viewer-row is-dir" data-action="dir-navigate" data-path="${escapeHtml(entry.path)}" title="${escapeHtml(entry.path)}">
+            ${DIR_FOLDER_SVG}
+            <span class="dir-viewer-name">${escapeHtml(entry.name)}/</span>
+          </button>
+        `);
+      } else {
+        rows.push(`
+          <button type="button" class="dir-viewer-row is-file" data-action="dir-open-file" data-path="${escapeHtml(entry.path)}" title="${escapeHtml(entry.path)}">
+            ${DIR_FILE_SVG}
+            <span class="dir-viewer-name">${escapeHtml(entry.name)}</span>
+            <span class="dir-viewer-size">${escapeHtml(formatBytes(entry.size))}</span>
+          </button>
+        `);
+      }
+    }
+
+    const emptyHtml =
+      entries.length === 0
+        ? `<div class="code-viewer-placeholder muted">Empty directory</div>`
+        : "";
+    const truncatedHtml = this.fileData.truncated
+      ? `<div class="dir-viewer-truncated">Showing first ${entries.length} entries.</div>`
+      : "";
+
+    return `
+      <div class="dir-viewer-list" data-testid="dir-viewer-list">
+        ${rows.join("")}
+        ${emptyHtml}
+        ${truncatedHtml}
+      </div>
+    `;
+  }
+
   bindEvents() {
     this.hostEl.addEventListener("click", (event) => {
       const lineBtn = event.target.closest('[data-action="select-code-line"]');
@@ -199,10 +358,29 @@ class CodeViewerPane {
       }
       const action = actionEl.dataset.action;
 
+      if (action === "dir-navigate") {
+        this.navigateTo(actionEl.dataset.path ?? "");
+        return;
+      }
+
+      if (action === "dir-open-file") {
+        const nextPath = actionEl.dataset.path;
+        if (nextPath) {
+          this.callbacks.onOpenFile?.(this.worktreeId, nextPath, { scope: this.scope });
+        }
+        return;
+      }
+
+      if (action === "toggle-image-zoom") {
+        this.toggleImageZoom();
+        return;
+      }
+
       if (action === "copy-file-path") {
-        copyTextToClipboard(this.path).then(() => {
+        const textToCopy = this.path || ".";
+        copyTextToClipboard(textToCopy).then(() => {
           if (this.callbacks.onToast) {
-            this.callbacks.onToast(`Copied ${this.path}`, "info");
+            this.callbacks.onToast(`Copied ${textToCopy}`, "info");
           }
         });
         return;
@@ -258,10 +436,16 @@ class CodeViewerPane {
   }
 
   render() {
-    const prevScrollEl = this.hostEl.querySelector(".code-scroll");
+    const prevScrollEl = this.hostEl.querySelector(".code-scroll, .dir-viewer-list");
     const preserveScroll = Boolean(prevScrollEl && this.lastRenderedPath === this.path);
     const prevScrollTop = preserveScroll ? prevScrollEl.scrollTop : 0;
     const prevScrollLeft = preserveScroll ? prevScrollEl.scrollLeft : 0;
+
+    const isExternal = this.scope === "external";
+    const readOnlyBadge = isExternal ? `<span class="meta-badge">Read-only</span>` : "";
+    const kind = this.fileData ? this.fileData.kind || "file" : "file";
+    const isDir = !this.loading && !this.error && Boolean(this.fileData && kind === "dir");
+    const isImage = !this.loading && !this.error && Boolean(this.fileData && kind === "image");
 
     const lang = this.fileData ? normalizeLanguage(this.fileData.language) : "text";
     const lineCount = this.fileData ? this.fileData.line_count ?? 0 : 0;
@@ -274,7 +458,7 @@ class CodeViewerPane {
       : "@ Mention";
 
     const isTruncated = Boolean(this.fileData && this.fileData.truncated);
-    const canEdit = Boolean(this.fileData && !this.fileData.is_binary && !isTruncated);
+    const canEdit = this.canEdit();
     const editControls = canEdit
       ? this.editing
         ? `
@@ -285,82 +469,196 @@ class CodeViewerPane {
       : "";
 
     const truncatedBannerHtml =
-      !this.loading && !this.error && this.fileData && !this.fileData.is_binary && isTruncated
+      !this.loading &&
+      !this.error &&
+      !isDir &&
+      !isImage &&
+      this.fileData &&
+      !this.fileData.is_binary &&
+      isTruncated
         ? `<div class="code-truncated-banner" data-testid="code-truncated-banner">File truncated at 512 KB (read-only preview)</div>`
         : "";
 
+    let headerMetaHtml = "";
+    let headerActionsHtml = "";
     let bodyHtml = "";
-    if (this.loading) {
-      bodyHtml = `<div class="code-viewer-placeholder">Loading ${escapeHtml(this.path)}...</div>`;
-    } else if (this.error) {
-      bodyHtml = `
-        <div class="code-viewer-placeholder">
-          <p class="form-error">${escapeHtml(this.error)}</p>
-          <button type="button" class="btn btn-secondary btn-xs" data-action="reload-file">Retry</button>
-        </div>
+
+    if (isDir) {
+      headerMetaHtml = `
+        ${this.renderDirBreadcrumb()}
+        ${readOnlyBadge}
       `;
-    } else if (this.fileData && this.fileData.is_binary) {
-      bodyHtml = `
-        <div class="code-viewer-placeholder" data-testid="code-binary-placeholder">
-          <strong>Binary file</strong>
-          <p class="muted">${escapeHtml(this.path)} (${escapeHtml(sizeText)}) cannot be displayed as text.</p>
-        </div>
+      headerActionsHtml = `
+        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-file-path" title="Copy directory path">Copy path</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="reload-file" title="Refresh directory">Refresh</button>
       `;
-    } else if (this.editing && canEdit) {
-      bodyHtml = `
-        <textarea
-          class="code-editor-textarea"
-          spellcheck="false"
-          data-testid="code-editor-textarea"
-        >${escapeHtml(this.draftContent)}</textarea>
+      bodyHtml = this.renderDirBody();
+    } else if (isImage) {
+      const imageStatText = `${this.imageDimensions ? `${this.imageDimensions} · ` : ""}${sizeText}`;
+      const zoomLabel = this.imageActualSize ? "Fit" : "100%";
+      const zoomTitle = this.imageActualSize ? "Fit image to pane" : "View actual size (100%)";
+      headerMetaHtml = `
+        <span class="code-viewer-path mono" title="${escapeHtml(this.path)}">${escapeHtml(this.path)}</span>
+        ${readOnlyBadge}
+        <span class="meta-badge">image</span>
+        <span class="code-viewer-stat" data-role="image-stat">${escapeHtml(imageStatText)}</span>
       `;
+      headerActionsHtml = `
+        <button type="button" class="btn btn-secondary btn-xs" data-action="toggle-image-zoom" title="${escapeHtml(zoomTitle)}">${zoomLabel}</button>
+        <button
+          type="button"
+          class="btn btn-secondary btn-xs"
+          data-action="mention-selection"
+          data-testid="send-selection-to-chat-btn"
+          title="Insert file reference into active Chat composer"
+        >@ Mention</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-file-path" title="Copy file path">Copy path</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="reload-file" title="Refresh image">Refresh</button>
+      `;
+      if (this.imageError) {
+        bodyHtml = `
+          <div class="code-viewer-placeholder" data-testid="code-image-error">
+            <p class="form-error">${escapeHtml(this.imageError)}</p>
+            <button type="button" class="btn btn-secondary btn-xs" data-action="reload-file">Retry</button>
+          </div>
+        `;
+      } else {
+        const rawUrl = this.getImageRawUrl();
+        bodyHtml = `
+          <div class="code-image-stage${this.imageActualSize ? " is-actual" : ""}" data-testid="code-image-preview">
+            <img class="code-image-el" data-action="toggle-image-zoom" src="${escapeHtml(rawUrl)}" alt="${escapeHtml(this.path)}">
+          </div>
+        `;
+      }
+    } else if (this.navigatedDir && (this.loading || this.error)) {
+      const displayPath = this.path || ".";
+      headerMetaHtml = `
+        ${this.renderDirBreadcrumb()}
+        ${readOnlyBadge}
+      `;
+      headerActionsHtml = `
+        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-file-path" title="Copy directory path">Copy path</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="reload-file" title="Refresh directory">Refresh</button>
+      `;
+      bodyHtml = this.loading
+        ? `<div class="code-viewer-placeholder">Loading ${escapeHtml(displayPath)}...</div>`
+        : `
+          <div class="code-viewer-placeholder">
+            <p class="form-error">${escapeHtml(this.error)}</p>
+            <button type="button" class="btn btn-secondary btn-xs" data-action="reload-file">Retry</button>
+          </div>
+        `;
     } else {
-      const highlightedLines = highlightCodeLines(this.fileData ? this.fileData.content || "" : "", lang);
-      const rowsHtml = highlightedLines
-        .map((lineHtml, idx) => {
-          const lineNum = idx + 1;
-          const selected = hasSelection && lineNum >= minLine && lineNum <= maxLine ? " selected" : "";
-          return `
-            <tr class="code-line${selected}" data-code-line="${lineNum}">
-              <td class="code-gutter" data-action="select-code-line" data-line="${lineNum}" title="Click to select line ${lineNum} (Shift-click for range)">${lineNum}</td>
-              <td class="code-cell">${lineHtml || " "}</td>
-            </tr>
-          `;
-        })
-        .join("");
-      bodyHtml = `
-        <div class="code-scroll" data-testid="code-viewer-content">
-          <table class="code-table"><tbody>${rowsHtml}</tbody></table>
-        </div>
+      const displayPath = this.path || ".";
+      headerMetaHtml = `
+        <span class="code-viewer-path mono" title="${escapeHtml(displayPath)}">${escapeHtml(displayPath)}</span>
+        ${readOnlyBadge}
+        ${this.fileData ? `<span class="meta-badge">${escapeHtml(lang)}</span>` : ""}
+        ${this.fileData && !this.fileData.is_binary ? `<span class="code-viewer-stat">${lineCount} lines · ${escapeHtml(sizeText)}</span>` : ""}
       `;
+      headerActionsHtml = `
+        <button
+          type="button"
+          class="btn ${hasSelection ? "btn-primary" : "btn-secondary"} btn-xs"
+          data-action="mention-selection"
+          data-testid="send-selection-to-chat-btn"
+          title="Insert file reference into active Chat composer"
+        >${escapeHtml(mentionLabel)}</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-file-path" title="Copy file path">Copy path</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="reload-file" title="Reload file">Refresh</button>
+        ${editControls}
+      `;
+
+      if (this.loading) {
+        bodyHtml = `<div class="code-viewer-placeholder">Loading ${escapeHtml(displayPath)}...</div>`;
+      } else if (this.error) {
+        bodyHtml = `
+          <div class="code-viewer-placeholder">
+            <p class="form-error">${escapeHtml(this.error)}</p>
+            <button type="button" class="btn btn-secondary btn-xs" data-action="reload-file">Retry</button>
+          </div>
+        `;
+      } else if (this.fileData && this.fileData.is_binary) {
+        bodyHtml = `
+          <div class="code-viewer-placeholder" data-testid="code-binary-placeholder">
+            <strong>Binary file</strong>
+            <p class="muted">${escapeHtml(displayPath)} (${escapeHtml(sizeText)}) cannot be displayed as text.</p>
+          </div>
+        `;
+      } else if (this.editing && canEdit) {
+        bodyHtml = `
+          <textarea
+            class="code-editor-textarea"
+            spellcheck="false"
+            data-testid="code-editor-textarea"
+          >${escapeHtml(this.draftContent)}</textarea>
+        `;
+      } else {
+        const highlightedLines = highlightCodeLines(this.fileData ? this.fileData.content || "" : "", lang);
+        const rowsHtml = highlightedLines
+          .map((lineHtml, idx) => {
+            const lineNum = idx + 1;
+            const selected = hasSelection && lineNum >= minLine && lineNum <= maxLine ? " selected" : "";
+            return `
+              <tr class="code-line${selected}" data-code-line="${lineNum}">
+                <td class="code-gutter" data-action="select-code-line" data-line="${lineNum}" title="Click to select line ${lineNum} (Shift-click for range)">${lineNum}</td>
+                <td class="code-cell">${lineHtml || " "}</td>
+              </tr>
+            `;
+          })
+          .join("");
+        bodyHtml = `
+          <div class="code-scroll" data-testid="code-viewer-content">
+            <table class="code-table"><tbody>${rowsHtml}</tbody></table>
+          </div>
+        `;
+      }
     }
 
     this.hostEl.innerHTML = `
       <div class="code-viewer-header">
-        <div class="code-viewer-meta">
-          <span class="code-viewer-path mono" title="${escapeHtml(this.path)}">${escapeHtml(this.path)}</span>
-          ${this.fileData ? `<span class="meta-badge">${escapeHtml(lang)}</span>` : ""}
-          ${this.fileData && !this.fileData.is_binary ? `<span class="code-viewer-stat">${lineCount} lines · ${escapeHtml(sizeText)}</span>` : ""}
-        </div>
-        <div class="code-viewer-actions">
-          <button
-            type="button"
-            class="btn ${hasSelection ? "btn-primary" : "btn-secondary"} btn-xs"
-            data-action="mention-selection"
-            data-testid="send-selection-to-chat-btn"
-            title="Insert file reference into active Chat composer"
-          >${escapeHtml(mentionLabel)}</button>
-          <button type="button" class="btn btn-ghost btn-xs" data-action="copy-file-path" title="Copy relative file path">Copy path</button>
-          ${editControls}
-        </div>
+        <div class="code-viewer-meta">${headerMetaHtml}</div>
+        <div class="code-viewer-actions">${headerActionsHtml}</div>
       </div>
       ${truncatedBannerHtml}
       <div class="code-viewer-body">${bodyHtml}</div>
     `;
 
+    if (isImage && !this.imageError) {
+      const imgEl = this.hostEl.querySelector(".code-image-el");
+      const imgSeq = this.loadSeq;
+      if (imgEl) {
+        const isCurrentImg = () =>
+          !this.disposed &&
+          imgSeq === this.loadSeq &&
+          this.hostEl.querySelector(".code-image-el") === imgEl;
+        const syncDims = () => {
+          if (!isCurrentImg() || !imgEl.naturalWidth || !imgEl.naturalHeight) {
+            return;
+          }
+          this.imageDimensions = `${imgEl.naturalWidth}×${imgEl.naturalHeight}`;
+          const statEl = this.hostEl.querySelector('[data-role="image-stat"]');
+          if (statEl) {
+            statEl.textContent = `${this.imageDimensions} · ${sizeText}`;
+          }
+        };
+        imgEl.addEventListener("load", syncDims);
+        imgEl.addEventListener("error", () => {
+          if (!isCurrentImg()) {
+            return;
+          }
+          this.imageError = "Failed to load image preview.";
+          this.render();
+        });
+        if (imgEl.complete && imgEl.naturalWidth) {
+          syncDims();
+        }
+      }
+    }
+
     this.lastRenderedPath = this.path;
     if (preserveScroll) {
-      const nextScrollEl = this.hostEl.querySelector(".code-scroll");
+      const nextScrollEl = this.hostEl.querySelector(".code-scroll, .dir-viewer-list");
       if (nextScrollEl) {
         nextScrollEl.scrollTop = prevScrollTop;
         nextScrollEl.scrollLeft = prevScrollLeft;

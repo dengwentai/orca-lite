@@ -120,13 +120,14 @@ export function createWorkspaceStageController({
         const visible = visibleIds.has(item.id) ? " visible-in-grid" : "";
 
         if (item.kind === "file") {
+          const pathLabel = item.path || item.title;
           return `
             <div
               class="session-tab session-tab-file${active}${visible}"
               data-action="select-item"
               data-item-id="${escapeHtml(item.id)}"
               data-testid="file-tab-${escapeHtml(item.path)}"
-              title="${escapeHtml(item.path)}"
+              title="${escapeHtml(pathLabel)}"
             >
               ${FILE_TAB_SVG}
               <span class="session-tab-title">${escapeHtml(item.title)}</span>
@@ -210,6 +211,13 @@ export function createWorkspaceStageController({
       }
       paneEl.classList.toggle("focused", item.id === state.activeItemId);
       if (item.kind === "file") {
+        paneEl.dataset.testid = `file-pane-${item.path}`;
+        const titleEl = paneEl.querySelector("[data-pane-title]");
+        if (titleEl) {
+          const label = item.path || item.title;
+          titleEl.textContent = label;
+          titleEl.title = label;
+        }
         continue;
       }
       const session = item.session;
@@ -358,12 +366,13 @@ export function createWorkspaceStageController({
       paneEl.dataset.paneSlot = String(i);
 
       if (item.kind === "file") {
+        const pathLabel = item.path || item.title;
         paneEl.dataset.testid = `file-pane-${item.path}`;
         paneEl.innerHTML = `
           <div class="pane-header">
             <div class="pane-title-group">
               ${FILE_TAB_SVG}
-              <span class="pane-title mono" data-pane-title>${escapeHtml(item.path)}</span>
+              <span class="pane-title mono" data-pane-title title="${escapeHtml(pathLabel)}">${escapeHtml(pathLabel)}</span>
             </div>
             <button
               type="button"
@@ -474,14 +483,73 @@ export function createWorkspaceStageController({
     }
   }
 
-  function openFileTab(worktreeId, relPath, { lineStart = null, lineEnd = null } = {}) {
+  function normalizePosixAbsPath(rawPath) {
+    const stack = [];
+    for (const part of String(rawPath || "").split("/")) {
+      if (!part || part === ".") {
+        continue;
+      }
+      if (part === "..") {
+        stack.pop();
+      } else {
+        stack.push(part);
+      }
+    }
+    return `/${stack.join("/")}`;
+  }
+
+  function matchWorktreePath(entry, absPath) {
+    if (!entry || !entry.worktree || !entry.worktree.path) {
+      return null;
+    }
+    const wtRoot = normalizePosixAbsPath(String(entry.worktree.path));
+    const roots = [wtRoot];
+    if (wtRoot.startsWith("/private/")) {
+      roots.push(wtRoot.slice("/private".length));
+    } else if (wtRoot.startsWith("/")) {
+      roots.push(`/private${wtRoot}`);
+    }
+    const normalized = normalizePosixAbsPath(absPath);
+    for (const root of roots) {
+      if (normalized === root) {
+        return "";
+      }
+      const prefix = `${root}/`;
+      if (normalized.startsWith(prefix)) {
+        return normalized.slice(prefix.length);
+      }
+    }
+    return null;
+  }
+
+  function formatFileTabTitle(scope, path, worktreeId) {
+    if (scope === "external") {
+      if (!path || path === "/") {
+        return "/";
+      }
+      if (path === "~") {
+        return "~";
+      }
+      const parts = path.split("/").filter(Boolean);
+      return parts[parts.length - 1] || path;
+    }
+    if (!path) {
+      const entry = getAllWorktrees().find((e) => e.worktree.id === worktreeId);
+      return (entry && (entry.worktree.name || entry.worktree.branch || entry.repo.name)) || "/";
+    }
+    const parts = path.split("/").filter(Boolean);
+    return parts[parts.length - 1] || path;
+  }
+
+  function openFileTab(worktreeId, relPath, { lineStart = null, lineEnd = null, scope = null } = {}) {
     const targetWtId = worktreeId || state.activeWorktreeId;
-    if (!targetWtId || !relPath) {
+    if (!targetWtId || relPath === null || relPath === undefined) {
       return;
     }
-    const targetEntry =
-      getAllWorktrees().find((e) => e.worktree.id === targetWtId) || getActiveContext();
     let rawPath = String(relPath).trim();
+    if (!rawPath && scope !== "worktree") {
+      return;
+    }
     if (rawPath.toLowerCase().startsWith("file://")) {
       rawPath = rawPath.slice(7);
       try {
@@ -490,50 +558,105 @@ export function createWorkspaceStageController({
         return;
       }
     }
-    if (targetEntry && targetEntry.worktree && targetEntry.worktree.path) {
-      const wtRoot = String(targetEntry.worktree.path).replace(/\/+$/, "");
-      const roots = [wtRoot];
-      if (wtRoot.startsWith("/private/")) {
-        roots.push(wtRoot.slice("/private".length));
-      } else if (wtRoot.startsWith("/")) {
-        roots.push(`/private${wtRoot}`);
-      }
-      for (const root of roots) {
-        const prefix = `${root}/`;
-        if (root && rawPath.startsWith(prefix)) {
-          rawPath = rawPath.slice(prefix.length);
+
+    const isAbsoluteOrTilde =
+      rawPath.startsWith("/") || rawPath.startsWith("~/") || rawPath === "~";
+    if (rawPath.startsWith("/")) {
+      rawPath = normalizePosixAbsPath(rawPath);
+    }
+
+    let matched = null;
+    if (scope !== "external" && rawPath.startsWith("/")) {
+      const candidates = getAllWorktrees()
+        .slice()
+        .sort((a, b) => {
+          const lenDiff =
+            String((b.worktree && b.worktree.path) || "").length -
+            String((a.worktree && a.worktree.path) || "").length;
+          if (lenDiff !== 0) {
+            return lenDiff;
+          }
+          if (a.worktree && a.worktree.id === targetWtId) {
+            return -1;
+          }
+          if (b.worktree && b.worktree.id === targetWtId) {
+            return 1;
+          }
+          return 0;
+        });
+      for (const entry of candidates) {
+        const matchedRel = matchWorktreePath(entry, rawPath);
+        if (matchedRel !== null) {
+          matched = { entry, relPath: matchedRel };
           break;
         }
       }
     }
-    const cleanPath = rawPath.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
-    if (!cleanPath) {
-      return;
+
+    let resolvedScope = "worktree";
+    let resolvedWtId = targetWtId;
+    let resolvedPath = "";
+
+    if (matched) {
+      resolvedScope = "worktree";
+      resolvedWtId = matched.entry.worktree.id;
+      resolvedPath = matched.relPath;
+    } else if (scope === "external" || isAbsoluteOrTilde) {
+      resolvedScope = "external";
+      resolvedWtId = targetWtId;
+      if (rawPath.length > 1) {
+        const stripped = rawPath.replace(/\/+$/, "");
+        resolvedPath = stripped || (rawPath.startsWith("/") ? "/" : "~");
+      } else {
+        resolvedPath = rawPath;
+      }
+    } else {
+      resolvedScope = "worktree";
+      resolvedWtId = targetWtId;
+      resolvedPath = rawPath.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "").replace(/\/+$/, "");
+      if (!resolvedPath && scope !== "worktree") {
+        return;
+      }
     }
-    const fileId = `file:${targetWtId}:${cleanPath}`;
-    const list = state.openFilesByWorktree.get(targetWtId) || [];
-    let existing = list.find((f) => f.id === fileId);
+
+    const list = state.openFilesByWorktree.get(resolvedWtId) || [];
+    let existing = list.find(
+      (f) =>
+        (f.scope || "worktree") === resolvedScope &&
+        (f.path === resolvedPath || (f.aliasPath && f.aliasPath === resolvedPath))
+    );
     if (!existing) {
-      const parts = cleanPath.split("/");
+      const baseId =
+        resolvedScope === "external"
+          ? `extfile:${resolvedWtId}:${resolvedPath}`
+          : `file:${resolvedWtId}:${resolvedPath}`;
+      let fileId = baseId;
+      let suffix = 1;
+      while (list.some((f) => f.id === fileId)) {
+        fileId = `${baseId}#${suffix}`;
+        suffix += 1;
+      }
       existing = {
         id: fileId,
         kind: "file",
-        worktreeId: targetWtId,
-        path: cleanPath,
-        title: parts[parts.length - 1] || cleanPath,
+        scope: resolvedScope,
+        worktreeId: resolvedWtId,
+        path: resolvedPath,
+        aliasPath: resolvedScope === "external" && resolvedPath.startsWith("~") ? resolvedPath : null,
+        title: formatFileTabTitle(resolvedScope, resolvedPath, resolvedWtId),
       };
       list.push(existing);
-      state.openFilesByWorktree.set(targetWtId, list);
+      state.openFilesByWorktree.set(resolvedWtId, list);
     }
 
-    const switchedWorktree = state.activeWorktreeId !== targetWtId;
+    const switchedWorktree = state.activeWorktreeId !== resolvedWtId;
     if (switchedWorktree) {
-      state.activeWorktreeId = targetWtId;
+      state.activeWorktreeId = resolvedWtId;
       const targetSessions = getActiveWorktreeSessions();
       if (!targetSessions.some((s) => s.id === state.activeSessionId)) {
         state.activeSessionId = targetSessions[0] ? targetSessions[0].id : null;
       }
-      inspector.resetForWorktree(targetWtId);
+      inspector.resetForWorktree(resolvedWtId);
     }
     state.activeItemId = existing.id;
     ensureItemVisible(existing.id, { companionId: state.activeSessionId });
@@ -548,10 +671,34 @@ export function createWorkspaceStageController({
     if (switchedWorktree) {
       inspector.refreshData();
     }
-    inspector.revealFileInExplorer(targetWtId, cleanPath);
+    if (resolvedScope === "worktree" && resolvedPath) {
+      inspector.revealFileInExplorer(resolvedWtId, resolvedPath);
+    }
     if (lineStart) {
       codeViewerManager.selectLines(existing.id, lineStart, lineEnd || lineStart);
     }
+  }
+
+  function navigateFileTab(tabId, nextPath, { preserveAlias = false } = {}) {
+    let updatedTab = null;
+    for (const [wtId, list] of state.openFilesByWorktree.entries()) {
+      const found = list.find((f) => f.id === tabId);
+      if (found) {
+        found.path = nextPath;
+        if (!preserveAlias) {
+          found.aliasPath = null;
+        }
+        found.title = formatFileTabTitle(found.scope || "worktree", nextPath, wtId);
+        updatedTab = found;
+        break;
+      }
+    }
+    if (!updatedTab) {
+      return;
+    }
+    renderSessionTabs();
+    updatePaneMetadataInPlace();
+    inspector.renderIfFilesTab();
   }
 
   function closeFileTab(fileId) {
@@ -836,6 +983,7 @@ export function createWorkspaceStageController({
     renderTerminalStage,
     selectWorkspaceItem,
     openFileTab,
+    navigateFileTab,
     closeFileTab,
     mentionInChat,
     bindEvents,
