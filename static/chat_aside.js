@@ -24,9 +24,6 @@ const cloneAside = (aside) =>
     ? { ...aside, messages: Array.isArray(aside.messages) ? aside.messages.map(cloneMessage).filter(Boolean) : [] }
     : null;
 
-const countQaPairs = (messages) =>
-  (Array.isArray(messages) ? messages : []).filter((m) => m?.role === "user" && m.kind === "text").length;
-
 function truncateInline(text, maxLen) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   return !clean ? "" : clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
@@ -113,7 +110,7 @@ function renderMessageAsidesHtml(
       : "";
 
     parts.push(
-      `<div class="chat-aside-card${isExpanded ? " open" : ""}${isRunning ? " is-running" : ""}" data-testid="chat-aside-card" data-aside-id="${id}"><div class="chat-aside-row"><button type="button" class="chat-aside-toggle" data-action="toggle-aside" data-aside-id="${id}" aria-expanded="${isExpanded ? "true" : "false"}">${CHEVRON_SVG}<span class="chat-aside-label">Aside</span>${preview ? `<span class="chat-aside-preview">${escapeHtml(preview)}</span>` : ""}<span class="chat-aside-count">${countQaPairs(aside.messages)} Q&amp;A</span>${isRunning ? `<span class="chat-aside-head-spinner">${SPINNER_SVG}</span>` : ""}</button><div class="chat-aside-row-right">${isExpanded ? `<span class="chat-aside-readonly-pill">Read-only</span>` : ""}<button type="button" class="icon-btn icon-btn-xs icon-btn-danger chat-aside-delete-btn" data-action="delete-aside" data-aside-id="${id}" data-testid="chat-aside-delete-btn" title="Delete aside" aria-label="Delete aside"${isSubmitting ? " disabled" : ""}>&times;</button></div></div>${bodyHtml}</div>`
+      `<div class="chat-aside-card${isExpanded ? " open" : ""}${isRunning ? " is-running" : ""}" data-testid="chat-aside-card" data-aside-id="${id}"><div class="chat-aside-row"><button type="button" class="chat-aside-toggle" data-action="toggle-aside" data-aside-id="${id}" aria-expanded="${isExpanded ? "true" : "false"}">${CHEVRON_SVG}<span class="chat-aside-label">Side chat</span>${preview ? `<span class="chat-aside-preview">${escapeHtml(preview)}</span>` : ""}${isRunning ? `<span class="chat-aside-head-spinner">${SPINNER_SVG}</span>` : ""}</button><div class="chat-aside-row-right">${isExpanded ? `<span class="chat-aside-readonly-pill">Read-only</span>` : ""}<button type="button" class="icon-btn icon-btn-xs icon-btn-danger chat-aside-delete-btn" data-action="delete-aside" data-aside-id="${id}" data-testid="chat-aside-delete-btn" title="Delete side chat" aria-label="Delete side chat"${isSubmitting ? " disabled" : ""}>&times;</button></div></div>${bodyHtml}</div>`
     );
   }
 
@@ -122,7 +119,7 @@ function renderMessageAsidesHtml(
     const draftQuote = String(draft.quote || "").trim();
     const dis = isDraftSubmitting ? " disabled" : "";
     parts.push(
-      `<div class="chat-aside-composer" data-testid="chat-aside-draft"><div class="chat-aside-composer-head"><span class="chat-aside-label">Ask aside</span><span class="chat-aside-readonly-pill">Read-only aside</span></div>${draftQuote ? `<blockquote class="chat-aside-quote" title="${escapeHtml(draftQuote)}">${escapeHtml(draftQuote)}</blockquote>` : ""}<textarea class="chat-aside-input" rows="2" data-testid="chat-aside-draft-input" placeholder="Ask a question about this excerpt..."${dis}>${escapeHtml(draft.text || "")}</textarea><div class="chat-aside-composer-actions"><span class="chat-aside-hint">Enter to ask · Shift+Enter newline · Esc cancel</span><div class="chat-aside-composer-btns"><button type="button" class="btn btn-ghost btn-xs" data-action="cancel-aside-draft" data-testid="chat-aside-draft-cancel"${dis}>Cancel</button><button type="button" class="btn btn-primary btn-xs" data-action="submit-aside-draft" data-testid="chat-aside-draft-submit"${dis}>${isDraftSubmitting ? "Asking..." : "Ask"}</button></div></div></div>`
+      `<div class="chat-aside-composer" data-testid="chat-aside-draft"><div class="chat-aside-composer-head"><span class="chat-aside-label">Side chat</span><span class="chat-aside-readonly-pill">Read-only</span></div>${draftQuote ? `<blockquote class="chat-aside-quote" title="${escapeHtml(draftQuote)}">${escapeHtml(draftQuote)}</blockquote>` : ""}<textarea class="chat-aside-input" rows="2" data-testid="chat-aside-draft-input" placeholder="Ask a question about this excerpt..."${dis}>${escapeHtml(draft.text || "")}</textarea><div class="chat-aside-composer-actions"><span class="chat-aside-hint">Enter to ask · Shift+Enter newline · Esc cancel</span><div class="chat-aside-composer-btns"><button type="button" class="btn btn-ghost btn-xs" data-action="cancel-aside-draft" data-testid="chat-aside-draft-cancel"${dis}>Cancel</button><button type="button" class="btn btn-primary btn-xs" data-action="submit-aside-draft" data-testid="chat-aside-draft-submit"${dis}>${isDraftSubmitting ? "Asking..." : "Ask"}</button></div></div></div>`
     );
   }
 
@@ -181,7 +178,7 @@ export function createAsideController({
   triggerBtn.type = "button";
   triggerBtn.className = "chat-aside-trigger hidden";
   triggerBtn.dataset.testid = "chat-aside-trigger";
-  triggerBtn.textContent = "Ask aside";
+  triggerBtn.textContent = "Side chat";
   hostEl?.appendChild(triggerBtn);
 
   const findAside = (id) => asides.find((item) => item.id === id) || null;
@@ -384,7 +381,7 @@ export function createAsideController({
           if (saved) expandedIds.add(saved.id);
         }
       } catch (err) {
-        if (!disposed) onToast?.(err.message || "Failed to create aside", "error");
+        if (!disposed) onToast?.(err.message || "Failed to create side chat", "error");
       }
     });
   }
@@ -410,7 +407,7 @@ export function createAsideController({
           if (saved) expandedIds.add(asideId);
         }
       } catch (err) {
-        if (!disposed) onToast?.(err.message || "Failed to send aside message", "error");
+        if (!disposed) onToast?.(err.message || "Failed to send side chat message", "error");
       }
     });
   }
@@ -425,7 +422,7 @@ export function createAsideController({
         if (!disposed) removeAside(asideId);
       } catch (err) {
         if (err?.status === 404) removeAside(asideId);
-        else if (!disposed) onToast?.(err.message || "Failed to delete aside", "error");
+        else if (!disposed) onToast?.(err.message || "Failed to delete side chat", "error");
       }
     });
   }
