@@ -34,10 +34,13 @@
 }
 
 .chat-aside-hl {
-  background: transparent;
+  background: var(--aside-hl-bg);
   color: inherit;
-  border-bottom: 1.5px solid var(--border-strong);
-  border-radius: 1px;
+  border-bottom: 2px solid var(--aside-hl-line);
+  border-radius: 2px;
+  padding: 0 1px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
@@ -46,8 +49,8 @@
 .chat-aside-hl.is-hover,
 .chat-aside-hl.is-active,
 .chat-aside-hl.is-draft {
-  background: var(--bg-hover);
-  border-bottom-color: var(--text-muted);
+  background: var(--aside-hl-bg-active);
+  border-bottom-color: var(--aside-hl-line-active);
 }
 
 .chat-aside-layer {
@@ -79,10 +82,10 @@
 }
 
 .chat-aside-marker-bar {
-  width: 2.5px;
-  height: 12px;
+  width: 3px;
+  height: 14px;
   border-radius: 999px;
-  background: var(--border-strong);
+  background: var(--aside-hl-line);
   transition: background 0.12s ease, width 0.12s ease, height 0.12s ease;
 }
 
@@ -93,8 +96,9 @@
 
 .chat-aside-marker:hover .chat-aside-marker-bar,
 .chat-aside-marker.is-active .chat-aside-marker-bar {
-  background: var(--text-muted);
-  height: 14px;
+  background: var(--aside-hl-line-active);
+  width: 3.5px;
+  height: 16px;
 }
 
 .chat-aside-marker:focus-visible {

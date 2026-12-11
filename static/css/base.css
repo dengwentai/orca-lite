@@ -35,6 +35,10 @@
   --ai-violet-bg: rgba(167, 139, 250, 0.14);
   --ai-violet-border: rgba(167, 139, 250, 0.28);
   --working: #eab308;
+  --aside-hl-bg: rgba(234, 179, 8, 0.16);
+  --aside-hl-bg-active: rgba(234, 179, 8, 0.30);
+  --aside-hl-line: rgba(234, 179, 8, 0.72);
+  --aside-hl-line-active: #eab308;
   --amber: #f97316;
   --amber-bg: rgba(249, 115, 22, 0.14);
   --amber-border: rgba(249, 115, 22, 0.34);
@@ -106,6 +110,10 @@
   --ai-violet-bg: rgba(109, 40, 217, 0.08);
   --ai-violet-border: rgba(109, 40, 217, 0.22);
   --working: #ca8a04;
+  --aside-hl-bg: rgba(234, 179, 8, 0.22);
+  --aside-hl-bg-active: rgba(234, 179, 8, 0.38);
+  --aside-hl-line: rgba(202, 138, 4, 0.75);
+  --aside-hl-line-active: #ca8a04;
   --amber: #ea580c;
   --amber-bg: rgba(234, 88, 12, 0.1);
   --amber-border: rgba(234, 88, 12, 0.3);
