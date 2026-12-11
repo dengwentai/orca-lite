@@ -33,7 +33,121 @@ function derivePreviewSnippet(aside) {
   const rawQuote = String(aside?.quote || "").trim();
   if (!rawQuote) return "";
   const firstLine = rawQuote.split("\n").find((line) => line.trim()) || rawQuote;
-  return truncateInline(firstLine, 84);
+  return truncateInline(firstLine, 72);
+}
+
+function normalizeMatchText(text) {
+  return String(text || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function pickMatchOffset(offsets, occurrenceIndex) {
+  if (!offsets.length) return null;
+  if (typeof occurrenceIndex === "number" && Number.isInteger(occurrenceIndex) && occurrenceIndex >= 0) {
+    return offsets[Math.min(occurrenceIndex, offsets.length - 1)];
+  }
+  return offsets[0];
+}
+
+function countQuoteOccurrencesBeforeRange(proseEl, range, quote) {
+  if (!proseEl || !range) return 0;
+  const firstLine = String(quote || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .find(Boolean);
+  const needle = normalizeMatchText(firstLine || quote);
+  if (needle.length < 2) return 0;
+  try {
+    const prefixRange = document.createRange();
+    prefixRange.selectNodeContents(proseEl);
+    prefixRange.setEnd(range.startContainer, range.startOffset);
+    const prefixNorm = normalizeMatchText(prefixRange.toString());
+    let count = 0;
+    let pos = 0;
+    while (pos <= prefixNorm.length - needle.length) {
+      const hit = prefixNorm.indexOf(needle, pos);
+      if (hit === -1) break;
+      count += 1;
+      pos = hit + needle.length;
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+function findTextRangeOffsetTop(proseEl, proseTop, needle, occurrenceIndex) {
+  const lowerNeedle = needle.toLowerCase();
+  if (!lowerNeedle || lowerNeedle.length !== needle.length) return null;
+  const matches = [];
+  const walker = document.createTreeWalker(proseEl, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    const raw = node.nodeValue || "";
+    const lowerRaw = raw.toLowerCase();
+    if (lowerRaw.length !== raw.length) {
+      node = walker.nextNode();
+      continue;
+    }
+    let searchFrom = 0;
+    while (searchFrom <= lowerRaw.length - lowerNeedle.length) {
+      const idx = lowerRaw.indexOf(lowerNeedle, searchFrom);
+      if (idx === -1) break;
+      const end = Math.min(raw.length, idx + lowerNeedle.length);
+      if (idx >= 0 && end > idx && end <= raw.length) {
+        try {
+          const range = document.createRange();
+          range.setStart(node, idx);
+          range.setEnd(node, end);
+          const rects = range.getClientRects();
+          const rect = rects.length > 0 ? rects[0] : range.getBoundingClientRect();
+          if (rect && (rect.width > 0 || rect.height > 0)) {
+            matches.push(Math.max(0, rect.top - proseTop));
+          }
+        } catch {}
+      }
+      searchFrom = idx + Math.max(1, lowerNeedle.length);
+    }
+    node = walker.nextNode();
+  }
+  return pickMatchOffset(matches, occurrenceIndex);
+}
+
+function findQuoteOffsetTop(proseEl, quote, occurrenceIndex = null) {
+  if (!proseEl) return 0;
+  const proseRect = proseEl.getBoundingClientRect();
+  const rawLines = String(quote || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const firstLine = rawLines[0] || "";
+  const normFull = normalizeMatchText(quote);
+  const normFirst = normalizeMatchText(firstLine);
+  if (!normFirst) return 0;
+
+  const directNeedle = firstLine.slice(0, 48).trim();
+  if (directNeedle.length >= 2) {
+    const exactOffset = findTextRangeOffsetTop(proseEl, proseRect.top, directNeedle, occurrenceIndex);
+    if (exactOffset !== null) return exactOffset;
+  }
+
+  const blocks = Array.from(
+    proseEl.querySelectorAll("p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, tr, .md-code-block")
+  );
+  const probes = [normFull, normFirst, normFirst.slice(0, 40), normFirst.slice(0, 18)].filter(
+    (p, i, arr) => p.length >= 2 && arr.indexOf(p) === i
+  );
+  for (const probe of probes) {
+    const matched = blocks.filter((el) => normalizeMatchText(el.textContent).includes(probe));
+    const leafMatches = matched.filter((el) => !matched.some((other) => other !== el && el.contains(other)));
+    const offsets = [];
+    for (const el of leafMatches) {
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 0 || rect.width > 0) offsets.push(Math.max(0, rect.top - proseRect.top));
+    }
+    const chosen = pickMatchOffset(offsets, occurrenceIndex);
+    if (chosen !== null) return chosen;
+  }
+  return 0;
 }
 
 function hasSettledReplyAfterLatestUser(messages) {
@@ -106,11 +220,17 @@ function renderMessageAsidesHtml(
     const quoteText = String(aside.quote || "").trim();
 
     const bodyHtml = isExpanded
-      ? `<div class="chat-aside-body" data-testid="chat-aside-body">${quoteText ? `<blockquote class="chat-aside-quote" title="${escapeHtml(quoteText)}">${escapeHtml(quoteText)}</blockquote>` : ""}<div class="chat-aside-messages">${renderAsideMessagesHtml(aside)}</div><div class="chat-aside-followup"><textarea class="chat-aside-input" rows="1" data-aside-followup-input="${id}" data-testid="chat-aside-followup-input" placeholder="Follow up..."${isSubmitting ? " disabled" : ""}>${escapeHtml(followUpText)}</textarea><button type="button" class="btn btn-primary btn-xs chat-aside-send-btn" data-action="send-aside-followup" data-aside-id="${id}" data-testid="chat-aside-followup-send"${isRunning || isSubmitting ? " disabled" : ""}>${isSubmitting ? "Sending..." : "Send"}</button></div></div>`
+      ? `<div class="chat-aside-body" data-testid="chat-aside-body">${quoteText ? `<blockquote class="chat-aside-quote" title="${escapeHtml(quoteText)}">${escapeHtml(quoteText)}</blockquote>` : ""}<div class="chat-aside-messages">${renderAsideMessagesHtml(aside)}</div><div class="chat-aside-followup"><textarea class="chat-aside-input" rows="1" data-aside-followup-input="${id}" data-testid="chat-aside-followup-input" placeholder="Follow up..."${isSubmitting ? " disabled" : ""}>${escapeHtml(followUpText)}</textarea><button type="button" class="btn btn-secondary btn-xs chat-aside-send-btn" data-action="send-aside-followup" data-aside-id="${id}" data-testid="chat-aside-followup-send"${isRunning || isSubmitting ? " disabled" : ""}>${isSubmitting ? "..." : "Send"}</button></div></div>`
       : "";
 
+    const headContent = isExpanded
+      ? `<span class="chat-aside-label">Side chat</span>`
+      : preview
+        ? `<span class="chat-aside-preview">${escapeHtml(preview)}</span>`
+        : `<span class="chat-aside-label">Side chat</span>`;
+
     parts.push(
-      `<div class="chat-aside-card${isExpanded ? " open" : ""}${isRunning ? " is-running" : ""}" data-testid="chat-aside-card" data-aside-id="${id}"><div class="chat-aside-row"><button type="button" class="chat-aside-toggle" data-action="toggle-aside" data-aside-id="${id}" aria-expanded="${isExpanded ? "true" : "false"}">${CHEVRON_SVG}<span class="chat-aside-label">Side chat</span>${preview ? `<span class="chat-aside-preview">${escapeHtml(preview)}</span>` : ""}${isRunning ? `<span class="chat-aside-head-spinner">${SPINNER_SVG}</span>` : ""}</button><div class="chat-aside-row-right">${isExpanded ? `<span class="chat-aside-readonly-pill">Read-only</span>` : ""}<button type="button" class="icon-btn icon-btn-xs icon-btn-danger chat-aside-delete-btn" data-action="delete-aside" data-aside-id="${id}" data-testid="chat-aside-delete-btn" title="Delete side chat" aria-label="Delete side chat"${isSubmitting ? " disabled" : ""}>&times;</button></div></div>${bodyHtml}</div>`
+      `<div class="chat-aside-card${isExpanded ? " open" : ""}${isRunning ? " is-running" : ""}" data-testid="chat-aside-card" data-aside-id="${id}"><div class="chat-aside-row"><button type="button" class="chat-aside-toggle" data-action="toggle-aside" data-aside-id="${id}" title="Side chat" aria-expanded="${isExpanded ? "true" : "false"}">${CHEVRON_SVG}${headContent}${isRunning ? `<span class="chat-aside-head-spinner">${SPINNER_SVG}</span>` : ""}</button><div class="chat-aside-row-right"><button type="button" class="icon-btn icon-btn-xs icon-btn-danger chat-aside-delete-btn" data-action="delete-aside" data-aside-id="${id}" data-testid="chat-aside-delete-btn" title="Delete side chat" aria-label="Delete side chat"${isSubmitting ? " disabled" : ""}>&times;</button></div></div>${bodyHtml}</div>`
     );
   }
 
@@ -119,7 +239,7 @@ function renderMessageAsidesHtml(
     const draftQuote = String(draft.quote || "").trim();
     const dis = isDraftSubmitting ? " disabled" : "";
     parts.push(
-      `<div class="chat-aside-composer" data-testid="chat-aside-draft"><div class="chat-aside-composer-head"><span class="chat-aside-label">Side chat</span><span class="chat-aside-readonly-pill">Read-only</span></div>${draftQuote ? `<blockquote class="chat-aside-quote" title="${escapeHtml(draftQuote)}">${escapeHtml(draftQuote)}</blockquote>` : ""}<textarea class="chat-aside-input" rows="2" data-testid="chat-aside-draft-input" placeholder="Ask a question about this excerpt..."${dis}>${escapeHtml(draft.text || "")}</textarea><div class="chat-aside-composer-actions"><span class="chat-aside-hint">Enter to ask · Shift+Enter newline · Esc cancel</span><div class="chat-aside-composer-btns"><button type="button" class="btn btn-ghost btn-xs" data-action="cancel-aside-draft" data-testid="chat-aside-draft-cancel"${dis}>Cancel</button><button type="button" class="btn btn-primary btn-xs" data-action="submit-aside-draft" data-testid="chat-aside-draft-submit"${dis}>${isDraftSubmitting ? "Asking..." : "Ask"}</button></div></div></div>`
+      `<div class="chat-aside-composer" data-testid="chat-aside-draft"><div class="chat-aside-composer-head"><span class="chat-aside-label">Side chat</span></div>${draftQuote ? `<blockquote class="chat-aside-quote" title="${escapeHtml(draftQuote)}">${escapeHtml(draftQuote)}</blockquote>` : ""}<textarea class="chat-aside-input" rows="2" data-testid="chat-aside-draft-input" placeholder="Ask about this..."${dis}>${escapeHtml(draft.text || "")}</textarea><div class="chat-aside-composer-actions"><button type="button" class="btn btn-ghost btn-xs" data-action="cancel-aside-draft" data-testid="chat-aside-draft-cancel"${dis}>Cancel</button><button type="button" class="btn btn-primary btn-xs" data-action="submit-aside-draft" data-testid="chat-aside-draft-submit"${dis}>${isDraftSubmitting ? "Asking..." : "Ask"}</button></div></div>`
     );
   }
 
@@ -170,8 +290,10 @@ export function createAsideController({
   const deletedAsideIds = new Set();
   let draft = null;
   const followUpDrafts = new Map();
+  const preferredOccurrences = new Map();
   const submittingIds = new Set();
   let pendingSelection = null;
+  let layoutRafId = 0;
   let disposed = false;
 
   const triggerBtn = document.createElement("button");
@@ -189,6 +311,7 @@ export function createAsideController({
     asides = asides.filter((item) => item.id !== asideId);
     expandedIds.delete(asideId);
     followUpDrafts.delete(asideId);
+    preferredOccurrences.delete(asideId);
     submittingIds.delete(asideId);
   }
 
@@ -212,6 +335,7 @@ export function createAsideController({
     if (!msgEl) return false;
     msgEl.innerHTML = renderMarkdown(msg.content || "");
     onRenderMermaid?.(msgEl);
+    scheduleSyncLayout();
     return true;
   }
 
@@ -232,19 +356,88 @@ export function createAsideController({
     triggerBtn.classList.add("hidden");
   }
 
-  function getEligibleAnchorMessageId() {
+  function getEligibleAnchorMessageIds() {
+    const ids = new Set();
     const session = getSession();
-    if (!session || session.status === "exited" || isTurnActive()) return "";
-    const messages = getMessages();
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const msg = messages[i];
+    if (!session || session.status === "exited" || isTurnActive()) return ids;
+    for (const msg of getMessages()) {
       if (!msg || msg.role !== "assistant" || msg.kind !== "text" || isActiveMsgStatus(msg.status)) continue;
       const parentToolId =
         typeof msg.metadata?.parent_tool_use_id === "string" ? msg.metadata.parent_tool_use_id.trim() : "";
       if (parentToolId || !String(msg.content || "").trim()) continue;
-      return String(msg.id);
+      ids.add(String(msg.id));
     }
-    return "";
+    return ids;
+  }
+
+  function syncLayout() {
+    if (disposed || !timelineEl) return;
+    const rows = timelineEl.querySelectorAll(".chat-turn > .chat-msg-assistant.has-asides");
+    for (const msgEl of rows) {
+      const proseEl = msgEl.querySelector(':scope > .md-prose[data-role="prose"]');
+      const stackEl = msgEl.querySelector(':scope > .chat-aside-stack');
+      if (!proseEl || !stackEl) continue;
+      const children = Array.from(stackEl.children);
+      if (children.length === 0) continue;
+
+      const proseRect = proseEl.getBoundingClientRect();
+      const stackRect = stackEl.getBoundingClientRect();
+      const isSideBySide =
+        proseRect.width > 0 && stackRect.width > 0 && stackRect.left >= proseRect.right - 2;
+      if (!isSideBySide) {
+        for (const el of children) {
+          el.style.marginTop = "";
+          el.style.order = "";
+        }
+        continue;
+      }
+
+      for (const el of children) {
+        el.style.marginTop = "";
+      }
+
+      const items = children.map((el, idx) => {
+        const asideId = el.dataset.asideId || "";
+        const aside = asideId ? findAside(asideId) : null;
+        const quote = aside ? aside.quote : draft?.quote || "";
+        const occ = aside
+          ? preferredOccurrences.has(aside.id)
+            ? preferredOccurrences.get(aside.id)
+            : null
+          : typeof draft?.occurrenceIndex === "number"
+            ? draft.occurrenceIndex
+            : null;
+        return {
+          el,
+          idx,
+          targetTop: findQuoteOffsetTop(proseEl, quote, occ),
+        };
+      });
+
+      items.sort((a, b) => a.targetTop - b.targetTop || a.idx - b.idx);
+      let cursorY = 0;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        item.el.style.order = String(i);
+        const minTop = i === 0 ? 0 : cursorY + 8;
+        const desiredTop = Math.max(minTop, Math.round(item.targetTop));
+        const mt = desiredTop - cursorY;
+        item.el.style.marginTop = mt > 0 ? `${mt}px` : "";
+        cursorY = desiredTop + item.el.offsetHeight;
+      }
+    }
+  }
+
+  function scheduleSyncLayout() {
+    if (disposed || layoutRafId) return;
+    if (typeof requestAnimationFrame !== "function") {
+      syncLayout();
+      return;
+    }
+    layoutRafId = requestAnimationFrame(() => {
+      layoutRafId = 0;
+      syncLayout();
+    });
   }
 
   function upsertAside(rawAside, { fromHttp = false } = {}) {
@@ -290,14 +483,18 @@ export function createAsideController({
     const validIds = new Set(asides.map((a) => a.id));
     for (const id of expandedIds) if (!validIds.has(id)) expandedIds.delete(id);
     for (const id of followUpDrafts.keys()) if (!validIds.has(id)) followUpDrafts.delete(id);
+    for (const id of preferredOccurrences.keys()) if (!validIds.has(id)) preferredOccurrences.delete(id);
     if (draft && !getMessages().some((m) => m?.id === draft.messageId)) draft = null;
     hideTrigger();
   }
 
-  function isElementInsideEligibleProse(el, eligibleId) {
-    if (!el || !timelineEl?.contains(el) || el.closest(".chat-aside-stack")) return false;
-    const msgEl = el.closest('.md-prose[data-role="prose"]')?.closest("[data-msg-id]");
-    return Boolean(msgEl && msgEl.dataset.msgId === eligibleId);
+  function resolveEligibleProse(el, eligibleIds) {
+    if (!el || !timelineEl?.contains(el) || el.closest(".chat-aside-stack")) return null;
+    const proseEl = el.closest('.md-prose[data-role="prose"]');
+    const msgEl = proseEl?.closest("[data-msg-id]");
+    const msgId = msgEl?.dataset?.msgId || "";
+    if (!msgId || !eligibleIds.has(msgId)) return null;
+    return { msgId, proseEl };
   }
 
   function positionTriggerForSelection(sel, fallbackEl) {
@@ -327,30 +524,43 @@ export function createAsideController({
 
   function handleTimelineMouseUp(event) {
     if (disposed || event.target?.closest?.('[data-testid="chat-aside-trigger"]')) return;
-    const eligibleId = getEligibleAnchorMessageId();
-    if (!eligibleId) return hideTrigger();
+    const eligibleIds = getEligibleAnchorMessageIds();
+    if (eligibleIds.size === 0) return hideTrigger();
     const sel = window.getSelection?.();
     const trimmed = String(sel?.toString() || "").trim();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0 || trimmed.length < 2) return hideTrigger();
     const range = sel.getRangeAt(0);
     const anchorEl = nodeToElement(sel.anchorNode || range.startContainer);
     const focusEl = nodeToElement(sel.focusNode || range.endContainer);
-    if (!isElementInsideEligibleProse(anchorEl, eligibleId) || !isElementInsideEligibleProse(focusEl, eligibleId)) {
+    const anchorHit = resolveEligibleProse(anchorEl, eligibleIds);
+    const focusHit = resolveEligibleProse(focusEl, eligibleIds);
+    if (!anchorHit || !focusHit || anchorHit.msgId !== focusHit.msgId) {
       return hideTrigger();
     }
-    pendingSelection = { messageId: eligibleId, quote: trimmed.slice(0, 2000) };
+    const quote = trimmed.slice(0, 2000);
+    const occurrenceIndex = countQuoteOccurrencesBeforeRange(anchorHit.proseEl, range, quote);
+    pendingSelection = {
+      messageId: anchorHit.msgId,
+      quote,
+      occurrenceIndex,
+    };
     positionTriggerForSelection(sel, anchorEl);
   }
 
   function openDraftFromPending() {
     if (!pendingSelection) return hideTrigger();
-    draft = { messageId: pendingSelection.messageId, quote: pendingSelection.quote, text: "" };
+    draft = {
+      messageId: pendingSelection.messageId,
+      quote: pendingSelection.quote,
+      occurrenceIndex: pendingSelection.occurrenceIndex || 0,
+      text: "",
+    };
     hideTrigger();
     window.getSelection?.()?.removeAllRanges?.();
     rerender();
     const inputEl = timelineEl?.querySelector('[data-testid="chat-aside-draft-input"]');
     if (inputEl) {
-      inputEl.focus();
+      inputEl.focus({ preventScroll: true });
       inputEl.scrollIntoView?.({ block: "nearest" });
     }
   }
@@ -370,13 +580,14 @@ export function createAsideController({
     }
     const session = getSession();
     if (!session?.id) return;
-    const { messageId, quote } = draft;
+    const { messageId, quote, occurrenceIndex } = draft;
     await withSubmitting(DRAFT_SUBMIT_KEY, async () => {
       try {
         const res = await api.createChatAside(session.id, { message_id: messageId, quote, prompt });
         if (disposed) return;
         draft = null;
         if (res?.aside?.id) {
+          if (typeof occurrenceIndex === "number") preferredOccurrences.set(res.aside.id, occurrenceIndex);
           const saved = upsertAside(res.aside, { fromHttp: true });
           if (saved) expandedIds.add(saved.id);
         }
@@ -433,6 +644,7 @@ export function createAsideController({
       case "aside_created": {
         if (!event.aside?.id) return false;
         if (submittingIds.has(DRAFT_SUBMIT_KEY) && draft?.messageId === event.aside.anchor_message_id) {
+          if (typeof draft.occurrenceIndex === "number") preferredOccurrences.set(event.aside.id, draft.occurrenceIndex);
           draft = null;
           expandedIds.add(event.aside.id);
         } else if (event.aside.status === "running") {
@@ -549,15 +761,25 @@ export function createAsideController({
     }
   }
 
+  function autoSizeTextarea(el) {
+    if (!el) return;
+    const prev = el.offsetHeight;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(120, el.scrollHeight)}px`;
+    if (el.offsetHeight !== prev) scheduleSyncLayout();
+  }
+
   function handleInput(target) {
     if (!target || typeof target.matches !== "function") return false;
     if (target.matches('[data-testid="chat-aside-draft-input"]')) {
       if (draft) draft.text = target.value;
+      autoSizeTextarea(target);
       return true;
     }
     if (target.matches("[data-aside-followup-input]")) {
       const asideId = target.dataset.asideFollowupInput;
       if (asideId) followUpDrafts.set(asideId, target.value);
+      autoSizeTextarea(target);
       return true;
     }
     return false;
@@ -614,8 +836,20 @@ export function createAsideController({
   ];
   for (const [el, evt, fn, opts] of listeners) el?.addEventListener(evt, fn, opts);
 
+  let resizeObserver = null;
+  if (timelineEl && typeof ResizeObserver === "function") {
+    resizeObserver = new ResizeObserver(() => scheduleSyncLayout());
+    resizeObserver.observe(timelineEl);
+  }
+
   function dispose() {
     disposed = true;
+    if (layoutRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(layoutRafId);
+      layoutRafId = 0;
+    }
+    resizeObserver?.disconnect();
+    resizeObserver = null;
     hideTrigger();
     for (const [el, evt, fn, opts] of listeners) el?.removeEventListener(evt, fn, opts);
     triggerBtn.remove();
@@ -628,6 +862,7 @@ export function createAsideController({
     handleInput,
     handleKeyDown,
     renderForMessage,
+    syncLayout,
     hideTrigger,
     dispose,
   };

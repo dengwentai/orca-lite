@@ -540,6 +540,36 @@ class TestChatAside(ChatTestBase):
             declined = [e for e in entries_decline if e["kind"] == "server_response" and e["id"] == 991]
             self.assertEqual(len(declined), 1)
             self.assertEqual(declined[0]["result"], {"answers": {}})
+
+            self._run_main_turn(ws_chat, sid, "Second Codex turn")
+            st_early, _, early_body = self.request(
+                "POST",
+                f"/api/sessions/{sid}/asides",
+                body={
+                    "message_id": asst_msg["id"],
+                    "quote": "Inspect app.py",
+                    "prompt": "Revisit turn one?",
+                },
+            )
+            self.assertEqual(st_early, 201)
+            early_id = early_body["aside"]["id"]
+            self.assertEqual(early_body["aside"]["anchor_message_id"], asst_msg["id"])
+            self.drain_until(
+                ws_chat,
+                lambda msg, _: (
+                    msg.get("type") == "aside_status"
+                    and msg.get("aside_id") == early_id
+                    and msg.get("status") == "idle"
+                ),
+                timeout=6.0,
+            )
+            entries_early = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            fork_rpcs = [e for e in entries_early if e["kind"] == "rpc" and e["method"] == "thread/fork"]
+            self.assertEqual(len(fork_rpcs), 2)
+            self.assertNotIn("lastTurnId", fork_rpcs[0]["params"])
+            self.assertTrue(str(fork_rpcs[1]["params"].get("lastTurnId") or "").endswith("_1"))
+            self.assertEqual(fork_rpcs[1]["params"]["approvalPolicy"], "never")
+            self.assertEqual(fork_rpcs[1]["params"]["sandbox"], "read-only")
         finally:
             ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
@@ -635,13 +665,83 @@ class TestChatAside(ChatTestBase):
             asst_1 = self._run_main_turn(ws_a, sid_a, "Turn one")
             asst_2 = self._run_main_turn(ws_a, sid_a, "Turn two")
 
-            st_old, _, err_old = self.request(
+            st_old, _, old_body = self.request(
                 "POST",
                 f"/api/sessions/{sid_a}/asides",
-                body={"message_id": asst_1["id"], "quote": "Turn one", "prompt": "Why?"},
+                body={"message_id": asst_1["id"], "quote": "Turn one", "prompt": "Why turn one?"},
             )
-            self.assertEqual(st_old, 400)
-            self.assertIn("latest completed assistant", err_old["error"].lower())
+            self.assertEqual(st_old, 201)
+            old_aside_id = old_body["aside"]["id"]
+            self.assertEqual(old_body["aside"]["anchor_message_id"], asst_1["id"])
+            self.drain_until(
+                ws_a,
+                lambda msg, _: (
+                    msg.get("type") == "aside_status"
+                    and msg.get("aside_id") == old_aside_id
+                    and msg.get("status") == "idle"
+                ),
+                timeout=6.0,
+            )
+            val_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            early_spawns = [e for e in val_entries if e["kind"] == "spawn" and "--fork-session" in e["argv"]]
+            self.assertTrue(early_spawns)
+            early_argv = early_spawns[-1]["argv"]
+            self.assertIn("--resume-session-at", early_argv)
+            self.assertEqual(
+                early_argv[early_argv.index("--resume-session-at") + 1],
+                "uuid_claude_main_01_1",
+            )
+
+            self._run_main_turn(ws_a, sid_a, "Turn three to rewind")
+            user_msgs_rw = [m for m in self.app.store.list_chat_messages(sid_a) if m.role == "user"]
+            st_rw, _, _ = self.request(
+                "POST",
+                f"/api/sessions/{sid_a}/rewind",
+                body={"message_id": user_msgs_rw[-1].id},
+            )
+            self.assertEqual(st_rw, 200)
+            self.app.store.update_chat_message(asst_1["id"], metadata={})
+            st_rw_early, _, rw_early_body = self.request(
+                "POST",
+                f"/api/sessions/{sid_a}/asides",
+                body={"message_id": asst_1["id"], "quote": "Turn one", "prompt": "After rewind without uuid?"},
+            )
+            self.assertEqual(st_rw_early, 201)
+            rw_early_id = rw_early_body["aside"]["id"]
+            self.drain_until(
+                ws_a,
+                lambda msg, _: (
+                    msg.get("type") == "aside_status"
+                    and msg.get("aside_id") == rw_early_id
+                    and msg.get("status") == "idle"
+                ),
+                timeout=6.0,
+            )
+            rw_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            rw_spawns = [e for e in rw_entries if e["kind"] == "spawn" and "--fork-session" in e["argv"]]
+            rw_argv = rw_spawns[-1]["argv"]
+            self.assertIn("--resume-session-at", rw_argv)
+            self.assertEqual(
+                rw_argv[rw_argv.index("--resume-session-at") + 1],
+                "uuid_claude_main_01_2",
+            )
+
+            user_msgs = [m for m in self.app.store.list_chat_messages(sid_a) if m.role == "user"]
+            st_user, _, err_user = self.request(
+                "POST",
+                f"/api/sessions/{sid_a}/asides",
+                body={"message_id": user_msgs[0].id, "quote": "Turn one", "prompt": "Why?"},
+            )
+            self.assertEqual(st_user, 400)
+            self.assertIn("completed assistant response", err_user["error"].lower())
+
+            st_missing, _, err_missing = self.request(
+                "POST",
+                f"/api/sessions/{sid_a}/asides",
+                body={"message_id": "msg_nonexistent", "quote": "Turn one", "prompt": "Why?"},
+            )
+            self.assertEqual(st_missing, 400)
+            self.assertIn("completed assistant response", err_missing["error"].lower())
 
             for bad_body in (
                 {"message_id": asst_2["id"], "quote": "   ", "prompt": "Why?"},

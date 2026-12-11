@@ -681,7 +681,7 @@ export function renderMessageItemHtml(
         ? state.renderAsidesHtml(msg.id)
         : "";
     return `
-      <div class="chat-msg chat-msg-assistant${isIntermediate ? " is-intermediate" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-assistant">
+      <div class="chat-msg chat-msg-assistant${isIntermediate ? " is-intermediate" : ""}${asidesHtml ? " has-asides" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-assistant">
         <div class="md-prose" data-role="prose">${renderMarkdown(msg.content || "")}</div>
         ${asidesHtml}
       </div>
