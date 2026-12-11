@@ -6,13 +6,11 @@ import os
 import unittest
 
 from orca_lite.chat.codex_adapter import CodexAppServerAdapter
-from orca_lite.chat.codex_exec import CodexExecAdapter
 from orca_lite.models import PermissionMode
 
 from tests.fake_clis import (
     create_mock_claude,
     create_mock_codex_app_server,
-    create_mock_codex_exec_only,
     write_codex_script,
 )
 from tests.helpers import ChatTestBase, RawWSClient, SAMPLE_PNG
@@ -108,9 +106,21 @@ class TestCodexChat(ChatTestBase):
             ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
 
-    def test_codex_exec_json_automatic_fallback(self) -> None:
-        log_file = self.tmp_dir / "codex_exec_log.jsonl"
-        create_mock_codex_exec_only(self.fake_bin, log_file)
+    def test_codex_app_server_unavailable_returns_error_without_exec_fallback(self) -> None:
+        log_file = self.tmp_dir / "codex_no_app_server_log.jsonl"
+        write_codex_script(
+            self.fake_bin,
+            """
+            record({"argv": args})
+            if args and args[0] == "app-server":
+                sys.stderr.write("error: unrecognized subcommand 'app-server'\\n")
+                sys.exit(2)
+            sys.exit(1)
+            """,
+            version="codex-cli 0.140.0",
+            log_file=log_file,
+            app_server_help=False,
+        )
 
         status, _, created = self.request(
             "POST",
@@ -120,42 +130,23 @@ class TestCodexChat(ChatTestBase):
         self.assertEqual(status, 201)
         sid = created["session"]["id"]
 
-        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
         try:
-            ws_chat.recv_json(timeout=3.0)
-            status, _, _ = self.request(
+            st_send, _, err_body = self.request(
                 "POST",
                 f"/api/sessions/{sid}/messages",
                 body={"text": "Explain app.py"},
             )
-            self.assertEqual(status, 202)
-            self.drain_until(
-                ws_chat,
-                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
-                timeout=6.0,
-            )
+            self.assertEqual(st_send, 400)
+            self.assertIn("app-server", err_body["error"].lower())
 
             _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
-            self.assertEqual(state["session"]["provider_session_id"], "thr_exec_fallback_99")
-            assistant_texts = [m["content"] for m in state["messages"] if m["role"] == "assistant" and m["kind"] == "text"]
-            self.assertIn("Exec fallback reply: Explain app.py", assistant_texts)
+            self.assertEqual(state["session"]["status"], "idle")
+            self.assertEqual(state["messages"], [])
 
-            status, _, _ = self.request(
-                "POST",
-                f"/api/sessions/{sid}/messages",
-                body={"text": "Second turn"},
-            )
-            self.assertEqual(status, 202)
-            self.drain_until(
-                ws_chat,
-                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
-                timeout=6.0,
-            )
             calls = [json.loads(line)["argv"] for line in log_file.read_text(encoding="utf-8").splitlines() if line]
-            self.assertTrue(any(argv[:2] == ["exec", "--json"] for argv in calls))
-            self.assertTrue(any(argv[:3] == ["exec", "resume", "--json"] and "thr_exec_fallback_99" in argv for argv in calls))
+            self.assertTrue(any(argv and argv[0] == "app-server" for argv in calls))
+            self.assertFalse(any(argv and argv[0] == "exec" for argv in calls))
         finally:
-            ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
 
     def test_codex_app_server_ignores_user_message_passes_resume_policy_and_safe_interrupt(self) -> None:
@@ -275,107 +266,6 @@ class TestCodexChat(ChatTestBase):
             turn_rpc = next(r for r in rpcs if r.get("method") == "turn/start")
             self.assertEqual(turn_rpc["params"]["approvalPolicy"], "on-request")
             self.assertEqual(turn_rpc["params"]["sandbox"], "read-only")
-        finally:
-            ws_chat.close()
-            self.request("DELETE", f"/api/sessions/{sid}")
-
-    def test_codex_exec_drains_large_stderr_without_deadlock_and_enforces_flags_and_concurrency(self) -> None:
-        log_file = self.tmp_dir / "codex_exec_stderr_log.jsonl"
-        write_codex_script(
-            self.fake_bin,
-            """
-            record({"argv": args})
-            if args and args[0] == "app-server":
-                sys.stderr.write("error: unrecognized subcommand 'app-server'\\n")
-                sys.exit(2)
-            if args and args[0] == "exec":
-                prompt = sys.stdin.read().strip()
-                if "SLOW_TURN" in prompt:
-                    time.sleep(0.35)
-                else:
-                    chunk = ("stderr-progress-line-" + ("x" * 100) + "\\n") * 1200
-                    sys.stderr.write(chunk)
-                    sys.stderr.flush()
-                for ev in (
-                    {"type": "thread.started", "thread_id": "thr_exec_128k"},
-                    {"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "Drained: " + prompt}},
-                    {"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 5}},
-                ):
-                    emit(ev)
-                sys.exit(0)
-            sys.exit(1)
-            """,
-            version="codex-cli 0.140.0",
-            log_file=log_file,
-            extra_imports="time",
-            app_server_help=False,
-        )
-
-        status, _, created = self.request(
-            "POST",
-            "/api/sessions",
-            body={
-                "worktree_id": self.wt_id,
-                "agent_type": "codex",
-                "permission_mode": PermissionMode.READ_ONLY.value,
-            },
-        )
-        self.assertEqual(status, 201)
-        sid = created["session"]["id"]
-
-        ws_chat = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
-        try:
-            ws_chat.recv_json(timeout=3.0)
-            status, _, _ = self.request(
-                "POST",
-                f"/api/sessions/{sid}/messages",
-                body={"text": "Emit huge stderr"},
-            )
-            self.assertEqual(status, 202)
-            self.drain_until(
-                ws_chat,
-                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
-                timeout=6.0,
-            )
-            _, _, state = self.request("GET", f"/api/sessions/{sid}/messages")
-            texts = [m["content"] for m in state["messages"] if m["role"] == "assistant" and m["kind"] == "text"]
-            self.assertIn("Drained: Emit huge stderr", texts)
-
-            status, _, _ = self.request(
-                "POST",
-                f"/api/sessions/{sid}/messages",
-                body={"text": "SLOW_TURN"},
-            )
-            self.assertEqual(status, 202)
-            status_conflict, _, conflict_body = self.request(
-                "POST",
-                f"/api/sessions/{sid}/messages",
-                body={"text": "Concurrent turn"},
-            )
-            self.assertEqual(status_conflict, 409)
-            self.assertIn("already in progress", conflict_body["error"].lower())
-
-            self.drain_until(
-                ws_chat,
-                lambda msg, _: msg.get("type") == "status" and msg.get("status") == "idle",
-                timeout=6.0,
-            )
-
-            calls = [json.loads(line)["argv"] for line in log_file.read_text(encoding="utf-8").splitlines() if line]
-            new_call = next(argv for argv in calls if argv[:2] == ["exec", "--json"])
-            resume_call = next(argv for argv in calls if argv[:3] == ["exec", "resume", "--json"])
-            self.assertIn("--sandbox", new_call)
-            self.assertIn("read-only", new_call)
-            self.assertNotIn("--sandbox", resume_call)
-            self.assertIn("-c", resume_call)
-            self.assertIn('sandbox_mode="read-only"', resume_call)
-
-            live = self.app.chat_manager.get(sid)
-            assert live is not None
-            live.update_record_fields(permission_mode=PermissionMode.FULL.value)
-            exec_adapter = CodexExecAdapter(live)
-            full_resume_argv = exec_adapter._build_argv()
-            self.assertIn("--dangerously-bypass-approvals-and-sandbox", full_resume_argv)
         finally:
             ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
@@ -644,7 +534,7 @@ class TestCodexChat(ChatTestBase):
             ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
 
-    def test_codex_app_server_and_exec_image_attachments(self) -> None:
+    def test_codex_app_server_image_attachments(self) -> None:
         log_file = self.tmp_dir / "codex_img_log.jsonl"
         create_mock_codex_app_server(self.fake_bin, log_file)
 
@@ -722,14 +612,6 @@ class TestCodexChat(ChatTestBase):
                     {"type": "localImage", "path": att1_record.disk_path},
                 ],
             )
-
-            live = self.app.chat_manager.get(sid)
-            assert live is not None
-            exec_adapter = CodexExecAdapter(live)
-            exec_argv = exec_adapter._build_argv(attachments=[att1_record])
-            self.assertIn("--image", exec_argv)
-            img_idx = exec_argv.index("--image")
-            self.assertEqual(exec_argv[img_idx + 1], att1_record.disk_path)
         finally:
             ws_chat.close()
             self.request("DELETE", f"/api/sessions/{sid}")
@@ -1154,65 +1036,6 @@ class TestCodexChat(ChatTestBase):
             clear_tool = next(m for m in tools if "seq 10" in m["content"])
             self.assertEqual(clear_tool["metadata"]["output"], "short final")
             self.assertNotIn("output_truncated", clear_tool["metadata"])
-        finally:
-            ws.close()
-            self.request("DELETE", f"/api/sessions/{sid}")
-
-    def test_codex_exec_truncation_finalization_and_clean_interrupt(self) -> None:
-        write_codex_script(
-            self.fake_bin,
-            """
-            if args == ["app-server", "--help"] or args == ["app-server"]:
-                sys.exit(1)
-            prompt = sys.stdin.read().strip()
-            emit({"type": "thread.started", "thread_id": "thr_exec_hard"})
-            if "HANG_INTERRUPT" in prompt:
-                emit({"type": "item.started", "item": {"id": "it_hang", "type": "agent_message", "text": "Working..."}})
-                time.sleep(30)
-            else:
-                emit({"type": "item.started", "item": {"id": "it_big", "type": "command_execution", "command": "cat huge", "aggregated_output": "Z" * 160000}})
-                emit({"type": "item.started", "item": {"id": "it_open", "type": "agent_message", "text": "Partial stream"}})
-                emit({"type": "turn.completed", "usage": {}})
-            """,
-            version="codex-cli 0.175.0",
-            extra_imports="time",
-            app_server_help=False,
-        )
-        st, _, created = self.request(
-            "POST",
-            "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "codex"},
-        )
-        self.assertEqual(st, 201)
-        sid = created["session"]["id"]
-        ws = RawWSClient(self.host, self.port, f"/ws/chat/{sid}?token={self.auth_token}")
-        try:
-            ws.recv_json(timeout=3.0)
-            st_send, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "Run huge"})
-            self.assertEqual(st_send, 202)
-            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
-            _, _, state1 = self.request("GET", f"/api/sessions/{sid}/messages")
-            tool_msg = next(m for m in state1["messages"] if m["kind"] == "tool_use")
-            self.assertTrue(tool_msg["metadata"].get("output_truncated"))
-            self.assertLessEqual(len(tool_msg["metadata"]["output"].encode("utf-8")), 131072)
-            self.assertEqual(tool_msg["status"], "done")
-            open_msg = next(m for m in state1["messages"] if m["role"] == "assistant" and m["kind"] == "text")
-            self.assertEqual(open_msg["status"], "done")
-
-            st_send2, _, _ = self.request("POST", f"/api/sessions/{sid}/messages", body={"text": "HANG_INTERRUPT"})
-            self.assertEqual(st_send2, 202)
-            self.drain_until(
-                ws,
-                lambda m, _: m.get("type") == "message_added" and m["message"].get("content") == "Working...",
-                timeout=5.0,
-            )
-            st_intr, _, _ = self.request("POST", f"/api/sessions/{sid}/interrupt", body={})
-            self.assertEqual(st_intr, 200)
-            self.drain_until(ws, lambda m, _: m.get("type") == "status" and m.get("status") == "idle", timeout=6.0)
-            _, _, state2 = self.request("GET", f"/api/sessions/{sid}/messages")
-            self.assertFalse(any(m["kind"] == "error" for m in state2["messages"]))
-            hang_msg = next(m for m in state2["messages"] if m["content"] == "Working...")
-            self.assertEqual(hang_msg["status"], "done")
         finally:
             ws.close()
             self.request("DELETE", f"/api/sessions/{sid}")

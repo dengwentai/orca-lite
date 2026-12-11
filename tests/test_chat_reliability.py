@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -13,20 +11,18 @@ from typing import Any, Dict, List, Optional
 
 from orca_lite.chat.claude_adapter import ClaudeStreamAdapter
 from orca_lite.chat.codex_adapter import CodexAppServerAdapter
-from orca_lite.chat.codex_exec import CodexExecAdapter
 from orca_lite.chat.process import _BaseChatAdapter, _close_proc_pipes, _kill_process_group, _spawn_pipe_process, _write_json_line
 from orca_lite.chat.session import ChatManager
 from orca_lite.models import (
     Attachment,
     PendingApproval,
-    PermissionMode,
     SessionStatus,
     ValidationError,
     utc_now_iso,
 )
 from orca_lite.store import Store
 
-from tests.fake_clis import create_mock_claude, create_mock_codex_exec_only, write_codex_script
+from tests.fake_clis import create_mock_claude, create_mock_codex_app_server, write_codex_script
 from tests.helpers import ChatTestBase, RawWSClient, create_legacy_v1_db
 
 
@@ -238,32 +234,6 @@ class TestChatReliability(ChatTestBase):
             self.app.chat_manager.terminate_session(session.record.id)
             self.app.store.delete_session(session.record.id)
 
-    def test_codex_exec_read_only_resume_uses_config_override_and_double_dash(self) -> None:
-        create_mock_codex_exec_only(self.fake_bin, self.tmp_dir / "cx_ro.jsonl")
-        session = self.app.chat_manager.create_session(
-            worktree_id=self.wt_id,
-            cwd=str(self.repo_dir),
-            agent_type="codex",
-            permission_mode=PermissionMode.READ_ONLY.value,
-        )
-        self.app.store.create_session(session.record)
-        try:
-            adapter = CodexExecAdapter(session)
-            initial_argv = adapter._build_argv()
-            self.assertIn("--sandbox", initial_argv)
-            self.assertIn("read-only", initial_argv)
-            self.assertEqual(initial_argv[-2:], ["--", "-"])
-
-            session.update_record_fields(provider_session_id="thr_exec_resume_1")
-            resume_argv = adapter._build_argv()
-            self.assertNotIn("--sandbox", resume_argv)
-            self.assertIn("-c", resume_argv)
-            self.assertIn('sandbox_mode="read-only"', resume_argv)
-            self.assertEqual(resume_argv[-3:], ["--", "thr_exec_resume_1", "-"])
-        finally:
-            self.app.chat_manager.terminate_session(session.record.id)
-            self.app.store.delete_session(session.record.id)
-
     def test_codex_permissions_approval_response_shapes_and_allow_session(self) -> None:
         log_file = self.tmp_dir / "codex_perms_log.jsonl"
         write_codex_script(
@@ -427,7 +397,7 @@ class TestChatReliability(ChatTestBase):
 
     def test_security_rejects_flag_injection_and_null_bytes_and_rolls_back_failed_send_settings(self) -> None:
         create_mock_claude(self.fake_bin, self.tmp_dir / "sec_cl.jsonl")
-        create_mock_codex_exec_only(self.fake_bin, self.tmp_dir / "sec_cx.jsonl")
+        create_mock_codex_app_server(self.fake_bin, self.tmp_dir / "sec_cx.jsonl")
 
         for bad_sid in ("--dangerously-bypass-approvals-and-sandbox", "-x", "sid\x00bad", "sid\nline"):
             st, _, _ = self.request(
@@ -540,52 +510,6 @@ class TestChatReliability(ChatTestBase):
 
             adapter.send_user_message("fast turn without msg id", user_msg_id=None)
             self.assertIsNone(adapter._turn_id)
-        finally:
-            self.app.chat_manager.terminate_session(session.record.id)
-            self.app.store.delete_session(session.record.id)
-
-    def test_codex_exec_immediate_followup_on_idle_never_hits_409(self) -> None:
-        log_file = self.tmp_dir / "codex_exec_rapid_log.jsonl"
-        create_mock_codex_exec_only(self.fake_bin, log_file)
-
-        turn2_result: List[Any] = []
-        turn2_done = threading.Event()
-        idle_count = 0
-
-        def _on_status(sid: str, wt_id: str, st: SessionStatus, exit_code: Optional[int]) -> None:
-            nonlocal idle_count
-            if st != SessionStatus.IDLE:
-                return
-            idle_count += 1
-            if idle_count == 1:
-                try:
-                    live_sess = self.app.chat_manager.get(sid)
-                    assert live_sess is not None
-                    live_sess.send_user_message("Immediate turn two")
-                    turn2_result.append("ok")
-                except Exception as exc:
-                    turn2_result.append(exc)
-            elif idle_count >= 2:
-                turn2_done.set()
-
-        session = self.app.chat_manager.create_session(
-            worktree_id=self.wt_id,
-            cwd=str(self.repo_dir),
-            agent_type="codex",
-        )
-        session._on_status_change = _on_status
-        session._use_codex_exec_fallback = True
-        self.app.store.create_session(session.record)
-        try:
-            session.send_user_message("First exec turn")
-            self.assertTrue(turn2_done.wait(timeout=8.0))
-            self.assertEqual(turn2_result, ["ok"])
-            texts = [
-                m.content
-                for m in self.app.store.list_chat_messages(session.record.id)
-                if m.role == "assistant" and m.kind == "text"
-            ]
-            self.assertIn("Exec fallback reply: Immediate turn two", texts)
         finally:
             self.app.chat_manager.terminate_session(session.record.id)
             self.app.store.delete_session(session.record.id)

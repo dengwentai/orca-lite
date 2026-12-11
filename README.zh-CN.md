@@ -24,7 +24,7 @@
 
 ## 核心特性
 
-- **原生 Claude Code 与 Codex 会话**：直连 Claude Code（`stream-json`）与 Codex（`codex app-server` JSON-RPC 2.0，自动回退 `codex exec`），不做 Prompt 包装。支持流式 Markdown、KaTeX/Mermaid 渲染、图片附件、交互式审批、FIFO 追问队列与回合中 Steer、Rewind、Fork、本地历史导入，以及 `tmux`/PTY 伴生 Shell。
+- **原生 Claude Code 与 Codex 会话**：直连 Claude Code（`stream-json`）与 Codex（`codex app-server` JSON-RPC 2.0），不做 Prompt 包装。支持流式 Markdown、KaTeX/Mermaid 渲染、图片附件、交互式审批、FIFO 追问队列与回合中 Steer、Rewind、Fork、本地历史导入，以及 `tmux`/PTY 伴生 Shell。
 - **多仓库 Git Worktree 工作台**：三栏布局（`Single` / `Split 2` / `Grid 4`）统一管理多仓库与多 Worktree，集成 Diff / Stage / Commit 审阅、Worktree 内代码高亮与在线编辑、`@file` 引用，以及任意宿主机路径的只读跳转查看（通过聊天链接或 `Files` 输入框直达简洁目录列表与图片预览）。
 - **跨会话协同编排（`orca-ctl`）**：聊天会话默认在 `PATH` 中注入 `orca-ctl`，支持注册仓库、跨仓库/Worktree 并行派发子会话、查询兄弟会话进度以及跨会话跳转卡片。
 - **动态发现，零硬编码预设**：直接从本机已安装的 `claude` / `codex`、本地配置与环境变量探测模型、推理强度、`/` 命令与 `$` 技能。

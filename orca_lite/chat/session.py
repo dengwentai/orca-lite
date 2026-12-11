@@ -18,8 +18,7 @@ from ..models import (
 from ..store import Store
 from ..websocket import WebSocketConnection, broadcast_json, close_all_sockets
 from .claude_adapter import ClaudeStreamAdapter
-from .codex_adapter import CodexAppServerAdapter
-from .codex_exec import CodexExecAdapter, fork_codex_thread
+from .codex_adapter import CodexAppServerAdapter, fork_codex_thread
 from .common import (
     ControlEnvProvider, SessionUpdatedCallback, StatusCallback,
     derive_session_title, rewrite_ctl_command,
@@ -129,7 +128,6 @@ class ChatSession:
         self._resolving_approvals: Set[str] = set()
         self._adapter: Optional[_BaseChatAdapter] = None
         self._restart_adapter_on_next_turn = False
-        self._use_codex_exec_fallback = False
         self._resume_at_uuid: Optional[str] = record.pending_resume_at.strip() or None
         self._terminating = False
         self._queue = SessionQueue()
@@ -285,13 +283,13 @@ class ChatSession:
             broadcast_json(targets, payload, self._subscribers, self._lock)
 
     @contextmanager
-    def fork_context(self) -> Iterator[Tuple[SessionRecord, Dict[str, str], bool, str]]:
+    def fork_context(self) -> Iterator[Tuple[SessionRecord, Dict[str, str], str]]:
         with self._adapter_lifecycle_lock:
             with self._lock:
                 self._assert_idle_locked("Stop the active turn before forking")
                 snapshot = (
                     self.record, dict(self._env_overrides),
-                    self._use_codex_exec_fallback, (self._resume_at_uuid or self.record.pending_resume_at or "").strip(),
+                    (self._resume_at_uuid or self.record.pending_resume_at or "").strip(),
                 )
             yield snapshot
 
@@ -503,7 +501,7 @@ class ChatSession:
             if self.status == SessionStatus.EXITED or self._terminating:
                 raise ConflictError("Chat session has been terminated")
             existing, agent_type = self._adapter, self.record.agent_type
-            use_fallback, needs_restart = self._use_codex_exec_fallback, self._restart_adapter_on_next_turn
+            needs_restart = self._restart_adapter_on_next_turn
             self._restart_adapter_on_next_turn = False
         if existing is not None and existing.is_alive() and not needs_restart:
             return existing
@@ -514,22 +512,16 @@ class ChatSession:
             existing.stop()
 
         adapter_env = self.adapter_env_overrides()
-        spawned: Optional[_BaseChatAdapter] = None
+        spawned: _BaseChatAdapter
         if agent_type == AgentType.CLAUDE.value:
             spawned = ClaudeStreamAdapter(self, env_overrides=adapter_env)
             spawned.start()
         elif agent_type == AgentType.CODEX.value:
-            if not use_fallback:
-                primary = CodexAppServerAdapter(self, env_overrides=adapter_env)
-                try:
-                    primary.start()
-                    spawned = primary
-                except _AppServerUnavailableError:
-                    with self._lock:
-                        self._use_codex_exec_fallback = True
-            if spawned is None:
-                spawned = CodexExecAdapter(self, env_overrides=adapter_env)
+            spawned = CodexAppServerAdapter(self, env_overrides=adapter_env)
+            try:
                 spawned.start()
+            except _AppServerUnavailableError as exc:
+                raise ValidationError(str(exc)) from exc
         else:
             raise ValidationError(f"Unsupported chat agent_type: {agent_type}")
 
@@ -679,13 +671,11 @@ class ChatSession:
     def _rewind_codex_unlocked(self, target: ChatMessage, is_first_user_turn: bool) -> None:
         target_turn_id = str(target.metadata.get("turn_id") or "").strip()
         with self._lock:
-            existing, provider_sid, use_exec_fallback = (
-                self._adapter, self.record.provider_session_id, self._use_codex_exec_fallback
-            )
-        if not is_first_user_turn and (not target_turn_id or use_exec_fallback):
+            existing, provider_sid = self._adapter, self.record.provider_session_id
+        if not is_first_user_turn and not target_turn_id:
             raise ValidationError(_CODEX_MID_REWIND_ERROR)
         reverted = False
-        if target_turn_id and not use_exec_fallback:
+        if target_turn_id:
             if existing is not None and existing.is_alive():
                 try:
                     reverted = existing.rewind(target_turn_id)
@@ -1032,7 +1022,7 @@ class ChatManager:
         return last_user, True, list(all_msgs)
 
     def _resolve_fork_provider_state(
-        self, parent_rec: SessionRecord, parent_env: Dict[str, str], use_codex_exec_fallback: bool,
+        self, parent_rec: SessionRecord, parent_env: Dict[str, str],
         parent_resume_at_uuid: str, target_turn_msg: Optional[ChatMessage], is_last_turn: bool,
         included_msgs: List[ChatMessage],
     ) -> Tuple[str, str, str]:
@@ -1040,8 +1030,6 @@ class ChatManager:
         if not source_sid:
             return "", "", ""
         if parent_rec.agent_type == AgentType.CODEX.value:
-            if use_codex_exec_fallback:
-                raise ValidationError("Codex app-server is required to fork sessions")
             last_turn_id: Optional[str] = None
             if not is_last_turn:
                 raw_tid = str(target_turn_msg.metadata.get("turn_id") or "").strip() if target_turn_msg is not None else ""
@@ -1081,12 +1069,12 @@ class ChatManager:
             self._attachments.cleanup_session_attachments if self._attachments is not None else None
         )
         parent = self.get_or_load(session_id)
-        with parent.fork_context() as (parent_rec, parent_env, use_codex_exec_fallback, parent_resume_at_uuid):
+        with parent.fork_context() as (parent_rec, parent_env, parent_resume_at_uuid):
             all_msgs = self._store.list_chat_messages(parent_rec.id)
             clean_turn_msg_id = turn_message_id.strip() if isinstance(turn_message_id, str) else ""
             target_turn_msg, is_last_turn, included_msgs = self._select_fork_slice(all_msgs, clean_turn_msg_id)
             new_provider_sid, pending_fork_sid, pending_fork_resume_at = self._resolve_fork_provider_state(
-                parent_rec, parent_env, use_codex_exec_fallback, parent_resume_at_uuid,
+                parent_rec, parent_env, parent_resume_at_uuid,
                 target_turn_msg, is_last_turn, included_msgs,
             )
             explicit_title = (title or "").strip()

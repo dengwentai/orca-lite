@@ -13,9 +13,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tupl
 from .. import __version__
 from ..models import (
     Attachment, ChatMessage, ConflictError, NotFoundError, PendingApproval,
-    SessionStatus, ValidationError, new_id, resolve_binary, utc_now_iso,
+    PermissionMode, SessionStatus, ValidationError, new_id, resolve_binary, utc_now_iso,
 )
-from .codex_exec import CodexExecAdapter, fork_codex_thread
 from .codex_items import (
     _CodexSubagentRegistry, _activity_for_codex_item_started, _build_codex_input_items,
     _build_subagent_activity_card_meta, _child_op_for_codex_item_started,
@@ -33,8 +32,8 @@ from .common import (
 )
 from .process import (
     _AppServerRpcError, _AppServerUnavailableError, _BaseChatAdapter, _drain_stderr_stream,
-    _finalize_pipe_process, _iter_json_stream, _spawn_pipe_process, _stop_pipe_process,
-    _write_json_line,
+    _finalize_pipe_process, _iter_json_stream, _run_codex_app_server_rpc, _spawn_pipe_process,
+    _stop_pipe_process, _write_json_line,
 )
 
 if TYPE_CHECKING:
@@ -938,4 +937,41 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 self._session.on_adapter_exit(self, exit_code, err_text)
 
 
-__all__ = ["CodexAppServerAdapter", "CodexExecAdapter", "fork_codex_thread"]
+def fork_codex_thread(
+    cwd: str,
+    source_thread_id: str,
+    permission_mode: str = PermissionMode.FULL.value,
+    model: str = "",
+    last_turn_id: Optional[str] = None,
+    env_overrides: Optional[Dict[str, str]] = None,
+) -> str:
+    codex_bin = resolve_binary("codex")
+    if not codex_bin:
+        raise ValidationError("Executable not found on PATH: codex")
+    approval_policy, sandbox = _codex_permission_policy(permission_mode)
+    fork_params: Dict[str, Any] = {
+        "threadId": source_thread_id,
+        "cwd": cwd,
+        "approvalPolicy": approval_policy,
+        "sandbox": sandbox,
+    }
+    if model:
+        fork_params["model"] = model
+    if last_turn_id:
+        fork_params["lastTurnId"] = last_turn_id
+    try:
+        res = _run_codex_app_server_rpc(
+            codex_bin, "thread/fork", fork_params, cwd=cwd, env_overrides=env_overrides, timeout=8.0
+        )
+    except _AppServerRpcError as exc:
+        raise ValidationError(f"Codex fork failed: {exc}") from exc
+    except _AppServerUnavailableError as exc:
+        raise ValidationError(str(exc)) from exc
+    thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+    new_thread_id = str(thread_obj.get("id") or res.get("threadId") or res.get("id") or "").strip()
+    if not new_thread_id:
+        raise ValidationError("Codex fork did not return a new thread ID")
+    return new_thread_id
+
+
+__all__ = ["CodexAppServerAdapter", "fork_codex_thread"]

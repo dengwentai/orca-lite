@@ -8,14 +8,13 @@ import unittest
 from typing import Any, List, Optional
 
 from orca_lite.chat.claude_adapter import ClaudeStreamAdapter
-from orca_lite.chat.codex_exec import CodexExecAdapter
 from orca_lite.chat.common import _build_tool_metadata, _summarize_codex_item_data
 from orca_lite.chat.process import _BaseChatAdapter
 from orca_lite.models import ConflictError, SessionStatus
 
 from tests.fake_clis import (
     create_mock_claude,
-    create_mock_codex_exec_only,
+    create_mock_codex_app_server,
     write_claude_script,
     write_codex_script,
 )
@@ -117,7 +116,7 @@ class TestChatLifecycle(ChatTestBase):
 
     def test_agent_mode_validation_and_unknown_agent_rejection(self) -> None:
         create_mock_claude(self.fake_bin, self.tmp_dir / "cl_rej.jsonl")
-        create_mock_codex_exec_only(self.fake_bin, self.tmp_dir / "cx_rej.jsonl")
+        create_mock_codex_app_server(self.fake_bin, self.tmp_dir / "cx_rej.jsonl")
 
         status, _, health = self.request("GET", "/api/health")
         self.assertEqual(status, 200)
@@ -146,30 +145,6 @@ class TestChatLifecycle(ChatTestBase):
             body={"worktree_id": self.wt_id, "agent_type": "shell", "mode": "chat"},
         )
         self.assertEqual(st_shell_chat, 400)
-
-        status, _, created = self.request(
-            "POST",
-            "/api/sessions",
-            body={"worktree_id": self.wt_id, "agent_type": "codex"},
-        )
-        self.assertEqual(status, 201)
-        sid = created["session"]["id"]
-        try:
-            live = self.app.chat_manager.get(sid)
-            assert live is not None
-            live._use_codex_exec_fallback = True
-            live._adapter = CodexExecAdapter(live)
-            live._adapter.start()
-            live.set_status(SessionStatus.RUNNING)
-            st_exec_steer, _, err_exec = self.request(
-                "POST",
-                f"/api/sessions/{sid}/steer",
-                body={"text": "Steer exec"},
-            )
-            self.assertEqual(st_exec_steer, 400)
-            self.assertIn("app-server", err_exec["error"].lower())
-        finally:
-            self.request("DELETE", f"/api/sessions/{sid}")
 
     def test_review_regressions_concurrency_rollback_resolved_model_interrupt_and_refresh(self) -> None:
         log_file = self.tmp_dir / "claude_review_log.jsonl"
