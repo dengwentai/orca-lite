@@ -254,6 +254,9 @@ class SessionRecord:
     pending_resume_at: str = ""
     archived: bool = False
     parent_session_id: str = ""
+    aside_anchor_session_id: str = ""
+    aside_anchor_message_id: str = ""
+    aside_quote: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)

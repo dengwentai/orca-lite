@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from ..models import Attachment, SessionStatus, ValidationError
+from ..models import Attachment, ChatMessage, SessionRecord, SessionStatus, ValidationError
 from .codex_items import _extract_codex_item_payload
 from .process import _BaseChatAdapter
 
@@ -645,6 +645,71 @@ def _summarize_codex_item_data(
         else _summarize_tool_call(summary_tool_name, tool_input, cwd=cwd)
     )
     return "tool_use", summary, _build_tool_metadata(tool_name, tool_input, cwd, summary, extra or None)
+
+
+def _format_session_summary(
+    record: SessionRecord, status: SessionStatus, exit_code: Optional[int], pending_count: int
+) -> Dict[str, Any]:
+    data = record.to_dict()
+    data["status"] = status.value
+    data["exit_code"] = exit_code
+    data["pid"] = None
+    data["pending_approval_count"] = pending_count
+    return data
+
+
+def _find_last_assistant_uuid(messages: List[ChatMessage], min_seq: Optional[int] = None) -> Optional[str]:
+    for msg in reversed(messages):
+        if min_seq is not None and msg.seq < min_seq:
+            break
+        if msg.role == "assistant":
+            raw_uuid = msg.metadata.get("provider_uuid")
+            if isinstance(raw_uuid, str) and raw_uuid.strip():
+                return raw_uuid.strip()
+    return None
+
+
+def _is_steered_message(msg: ChatMessage) -> bool:
+    return bool((msg.metadata or {}).get("steered"))
+
+
+def _build_user_msg_meta(
+    extra_metadata: Optional[Dict[str, Any]], attachments: List[Attachment], *, steered: bool = False
+) -> Dict[str, Any]:
+    meta: Dict[str, Any] = dict(extra_metadata) if extra_metadata else {}
+    if steered:
+        meta["steered"] = True
+    if attachments:
+        meta["attachments"] = [att.to_public_dict() for att in attachments]
+    return meta
+
+
+def _clone_message_attachments(
+    meta: Dict[str, Any],
+    target_sid: str,
+    parent_sid: str,
+    clone_fn: Optional[Callable[[str, str, str], Optional[Attachment]]],
+    cache: Dict[str, Dict[str, Any]],
+) -> None:
+    raw_atts = meta.get("attachments")
+    if not isinstance(raw_atts, list) or clone_fn is None:
+        return
+    next_atts: List[Dict[str, Any]] = []
+    for item in raw_atts:
+        if not isinstance(item, dict):
+            continue
+        src_id = str(item.get("id") or "").strip()
+        if not src_id:
+            continue
+        if src_id in cache:
+            next_atts.append(dict(cache[src_id]))
+            continue
+        cloned = clone_fn(src_id, target_sid, parent_sid)
+        if cloned is not None:
+            pub = cloned.to_public_dict()
+            cache[src_id] = pub
+            next_atts.append(dict(pub))
+    meta["attachments"] = next_atts
 
 
 __all__ = [

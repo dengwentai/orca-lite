@@ -17,11 +17,13 @@ from ..models import (
 )
 from ..store import Store
 from ..websocket import WebSocketConnection, broadcast_json, close_all_sockets
+from .aside import AsideManager
 from .claude_adapter import ClaudeStreamAdapter
 from .codex_adapter import CodexAppServerAdapter, fork_codex_thread
 from .common import (
     ControlEnvProvider, SessionUpdatedCallback, StatusCallback,
-    derive_session_title, rewrite_ctl_command,
+    _build_user_msg_meta, _clone_message_attachments, _find_last_assistant_uuid,
+    _format_session_summary, _is_steered_message, derive_session_title, rewrite_ctl_command,
 )
 from .process import _AppServerUnavailableError, _BaseChatAdapter
 from .queue import SessionQueue
@@ -37,71 +39,6 @@ _CODEX_MID_REWIND_ERROR = (
 _MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 
-def _format_session_summary(
-    record: SessionRecord, status: SessionStatus, exit_code: Optional[int], pending_count: int
-) -> Dict[str, Any]:
-    data = record.to_dict()
-    data["status"] = status.value
-    data["exit_code"] = exit_code
-    data["pid"] = None
-    data["pending_approval_count"] = pending_count
-    return data
-
-
-def _find_last_assistant_uuid(messages: List[ChatMessage], min_seq: Optional[int] = None) -> Optional[str]:
-    for msg in reversed(messages):
-        if min_seq is not None and msg.seq < min_seq:
-            break
-        if msg.role == "assistant":
-            raw_uuid = msg.metadata.get("provider_uuid")
-            if isinstance(raw_uuid, str) and raw_uuid.strip():
-                return raw_uuid.strip()
-    return None
-
-
-def _is_steered_message(msg: ChatMessage) -> bool:
-    return bool((msg.metadata or {}).get("steered"))
-
-
-def _build_user_msg_meta(
-    extra_metadata: Optional[Dict[str, Any]], attachments: List[Attachment], *, steered: bool = False
-) -> Dict[str, Any]:
-    meta: Dict[str, Any] = dict(extra_metadata) if extra_metadata else {}
-    if steered:
-        meta["steered"] = True
-    if attachments:
-        meta["attachments"] = [att.to_public_dict() for att in attachments]
-    return meta
-
-
-def _clone_message_attachments(
-    meta: Dict[str, Any],
-    target_sid: str,
-    parent_sid: str,
-    clone_fn: Optional[Callable[[str, str, str], Optional[Attachment]]],
-    cache: Dict[str, Dict[str, Any]],
-) -> None:
-    raw_atts = meta.get("attachments")
-    if not isinstance(raw_atts, list) or clone_fn is None:
-        return
-    next_atts: List[Dict[str, Any]] = []
-    for item in raw_atts:
-        if not isinstance(item, dict):
-            continue
-        src_id = str(item.get("id") or "").strip()
-        if not src_id:
-            continue
-        if src_id in cache:
-            next_atts.append(dict(cache[src_id]))
-            continue
-        cloned = clone_fn(src_id, target_sid, parent_sid)
-        if cloned is not None:
-            pub = cloned.to_public_dict()
-            cache[src_id] = pub
-            next_atts.append(dict(pub))
-    meta["attachments"] = next_atts
-
-
 class ChatSession:
     def __init__(
         self,
@@ -111,6 +48,9 @@ class ChatSession:
         on_session_updated: Optional[SessionUpdatedCallback] = None,
         env_overrides: Optional[Dict[str, str]] = None,
         control_env_provider: Optional[ControlEnvProvider] = None,
+        on_aside_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        asides_provider: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
+        on_rewind_cleanup: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.record = record
         self.store = store
@@ -120,6 +60,9 @@ class ChatSession:
         self._control_env_provider = control_env_provider
         self._on_status_change = on_status_change
         self._on_session_updated = on_session_updated
+        self._on_aside_event = on_aside_event
+        self._asides_provider = asides_provider
+        self._on_rewind_cleanup = on_rewind_cleanup
         self._lock = threading.Lock()
         self._adapter_lifecycle_lock = threading.Lock()
         self._broadcast_lock = threading.Lock()
@@ -250,6 +193,7 @@ class ChatSession:
         with self._lock:
             ctx, todos = copy.deepcopy(self.context_usage), copy.deepcopy(self.todos)
             todos_expl, activity = self._todos_explanation, self.activity
+        asides = self._asides_provider(self.record.id) if self._asides_provider is not None else []
         return {
             "type": "snapshot",
             "session": self.summary(),
@@ -260,6 +204,7 @@ class ChatSession:
             "todos_explanation": todos_expl,
             "activity": activity,
             "queue": self.queue_snapshot(),
+            "asides": asides,
         }
 
     def subscribe(self, ws: WebSocketConnection) -> None:
@@ -276,7 +221,13 @@ class ChatSession:
         with self._lock:
             self._subscribers.discard(ws)
 
+    def broadcast_event(self, payload: Dict[str, Any]) -> None:
+        self._broadcast(payload)
+
     def _broadcast(self, payload: Dict[str, Any]) -> None:
+        if self._on_aside_event is not None:
+            self._on_aside_event(payload)
+            return
         with self._broadcast_lock:
             with self._lock:
                 targets = list(self._subscribers)
@@ -296,13 +247,14 @@ class ChatSession:
     def _emit_status_events(
         self, sid: str, wt_id: str, new_status: SessionStatus, exit_code: Optional[int], changed: bool, cleared_activity: bool
     ) -> None:
-        if cleared_activity:
+        is_aside = bool(self.record.aside_anchor_session_id)
+        if cleared_activity and not (is_aside and changed):
             self._broadcast({"type": "activity", "activity": ""})
         if changed:
             self._broadcast({"type": "status", "status": new_status.value, "exit_code": exit_code})
             if self._on_status_change is not None:
                 self._on_status_change(sid, wt_id, new_status, exit_code)
-        if new_status == SessionStatus.IDLE:
+        if new_status == SessionStatus.IDLE and not is_aside:
             self._queue.schedule_drain(self)
 
     def set_status(self, new_status: SessionStatus, exit_code: Optional[int] = None) -> None:
@@ -347,7 +299,7 @@ class ChatSession:
             raise NotFoundError(f"Session not found: {self.record.id}")
         with self._lock:
             self.record = updated
-        if broadcast:
+        if broadcast and not updated.aside_anchor_session_id:
             summary = self.summary()
             self._broadcast({"type": "session_updated", "session": summary})
             if self._on_session_updated is not None:
@@ -372,12 +324,16 @@ class ChatSession:
         if fields:
             self.update_record_fields(**fields)
 
+    def user_env_overrides(self) -> Dict[str, str]:
+        with self._lock:
+            return dict(self._env_overrides)
+
     def adapter_env_overrides(self) -> Dict[str, str]:
         with self._lock:
             rec, merged = self.record, dict(self._env_overrides)
         for key in ORCA_CTL_ENV_KEYS:
             merged.pop(key, None)
-        if self._control_env_provider is None:
+        if rec.aside_anchor_session_id or self._control_env_provider is None:
             return merged
         control_env = self._control_env_provider(rec.id, rec.worktree_id, rec.parent_session_id)
         if not control_env:
@@ -574,7 +530,7 @@ class ChatSession:
     def send_user_message(
         self, text: str, attachment_ids: Optional[List[str]] = None,
         setting_updates: Optional[Dict[str, Any]] = None, extra_metadata: Optional[Dict[str, Any]] = None,
-        before_send: Optional[Callable[[], None]] = None,
+        before_send: Optional[Callable[[], None]] = None, provider_text: Optional[str] = None,
     ) -> ChatMessage:
         if not text.strip() and not attachment_ids:
             raise ValidationError("Message text or attachments are required")
@@ -588,6 +544,8 @@ class ChatSession:
                 saved_resume_at = (self._resume_at_uuid or prev_record.pending_resume_at or "").strip()
 
             adapter_text, title_text, resolved_attachments = self._prepare_turn_input(text, attachment_ids)
+            if provider_text is not None:
+                adapter_text = provider_text
             rollback_settings: Dict[str, Any] = {}
             if setting_updates:
                 for key in setting_updates:
@@ -667,6 +625,14 @@ class ChatSession:
             adapter, self._adapter = self._adapter, None
         if adapter is not None:
             adapter.stop()
+
+    def stop_idle_adapter(self) -> bool:
+        with self._adapter_lifecycle_lock:
+            with self._lock:
+                if self.status != SessionStatus.IDLE or self._adapter is None:
+                    return False
+            self._stop_adapter_unlocked()
+            return True
 
     def _rewind_codex_unlocked(self, target: ChatMessage, is_first_user_turn: bool) -> None:
         target_turn_id = str(target.metadata.get("turn_id") or "").strip()
@@ -749,6 +715,8 @@ class ChatSession:
                 self._rewind_claude_unlocked(is_first_user_turn, _find_last_assistant_uuid(prior_msgs))
 
             self.store.delete_chat_messages_from_seq(self.record.id, target.seq)
+            if self._on_rewind_cleanup is not None:
+                self._on_rewind_cleanup(self.record.id)
             self._refresh_record()
             with self._lock:
                 self.context_usage, self.todos, self._todos_explanation = None, [], ""
@@ -764,6 +732,7 @@ class ChatSession:
         return {
             "ok": True, "rewound_text": target.content, "session": snap["session"],
             "messages": snap["messages"], "todos": snap["todos"], "context_usage": snap["context_usage"],
+            "asides": snap["asides"],
         }
 
     def resolve_approval(
@@ -896,6 +865,7 @@ class ChatManager:
         self._attachments = attachments
         self._lock = threading.Lock()
         self._sessions: Dict[str, ChatSession] = {}
+        self.asides = AsideManager(self, store)
 
     def _build_session(
         self, record: SessionRecord, env_overrides: Optional[Dict[str, str]] = None
@@ -904,6 +874,24 @@ class ChatManager:
             record=record, store=self._store, on_status_change=self._on_status_change,
             on_session_updated=self._on_session_updated, env_overrides=env_overrides,
             control_env_provider=self._control_env_provider,
+            asides_provider=self.asides.list_asides_serialized,
+            on_rewind_cleanup=self.asides.cleanup_orphaned_asides,
+        )
+
+    def build_aside_session(
+        self,
+        record: SessionRecord,
+        env_overrides: Optional[Dict[str, str]] = None,
+        on_aside_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> ChatSession:
+        return ChatSession(
+            record=record,
+            store=self._store,
+            on_status_change=None,
+            on_session_updated=None,
+            env_overrides=env_overrides,
+            control_env_provider=None,
+            on_aside_event=on_aside_event,
         )
 
     def create_session(
@@ -960,7 +948,7 @@ class ChatManager:
         if existing is not None:
             return existing
         record = self._store.get_session(session_id)
-        if record is None:
+        if record is None or record.aside_anchor_session_id:
             raise NotFoundError(f"Session not found: {session_id}")
         if record.mode != SessionMode.CHAT.value:
             raise ValidationError(f"Session {session_id} is not a chat session")
@@ -1165,14 +1153,17 @@ class ChatManager:
             session = self._sessions.pop(session_id, None)
         if session is not None:
             session.terminate(close_code=1000)
+        self.asides.cleanup_for_main_session(session_id)
 
     def terminate_for_worktree(self, worktree_id: str) -> None:
         with self._lock:
             matching_ids = [sid for sid, sess in self._sessions.items() if sess.record.worktree_id == worktree_id]
         for sid in matching_ids:
             self.terminate_session(sid)
+        self.asides.cleanup_for_worktree(worktree_id)
 
     def shutdown_all(self) -> None:
+        self.asides.close_all()
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()

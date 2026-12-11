@@ -324,6 +324,36 @@ export const api = {
     });
   },
 
+  createChatAside(sessionId, { message_id, quote = "", prompt = "" } = {}) {
+    return request(`/api/sessions/${encodeURIComponent(sessionId)}/asides`, {
+      method: "POST",
+      body: {
+        message_id: message_id ?? "",
+        quote,
+        prompt,
+      },
+    });
+  },
+
+  sendChatAsideMessage(sessionId, asideId, text) {
+    return request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/asides/${encodeURIComponent(asideId)}/messages`,
+      {
+        method: "POST",
+        body: { text },
+      }
+    );
+  },
+
+  deleteChatAside(sessionId, asideId) {
+    return request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/asides/${encodeURIComponent(asideId)}`,
+      {
+        method: "DELETE",
+      }
+    );
+  },
+
   listNativeSessions(worktreeId) {
     return request(`/api/worktrees/${encodeURIComponent(worktreeId)}/native-sessions`);
   },

@@ -372,7 +372,7 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
         app = self._app()
         live = app.pty_manager.get(session_id)
         rec = app.store.get_session(session_id) if live is None else None
-        if live is None and rec is None:
+        if live is None and (rec is None or rec.aside_anchor_session_id):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Session not found: {session_id}"})
             return
         if live is None and rec is not None:
@@ -1022,6 +1022,25 @@ class OrcaRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_json(HTTPStatus.OK, {"ok": True})
             return True
+
+        if action == "asides":
+            if len(parts) == 4 and method == "POST":
+                body = self._read_json_body()
+                aside = app.chat_manager.asides.create_aside(
+                    sid, body.get("message_id"), body.get("quote"), body.get("prompt")
+                )
+                self._send_json(HTTPStatus.CREATED, {"aside": aside})
+                return True
+            if len(parts) == 6 and parts[5] == "messages" and method == "POST":
+                body = self._read_json_body()
+                result = app.chat_manager.asides.send_aside_message(sid, parts[4], body.get("text"))
+                self._send_json(HTTPStatus.OK, result)
+                return True
+            if len(parts) == 5 and method == "DELETE":
+                app.chat_manager.asides.delete_aside(sid, parts[4])
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return True
+            return False
 
         if len(parts) == 4 and action == "input" and method == "POST":
             body = self._read_json_body()
