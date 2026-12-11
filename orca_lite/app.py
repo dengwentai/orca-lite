@@ -261,7 +261,7 @@ class OrcaApp:
 
     def require_session(self, sid: str) -> SessionRecord:
         rec = self.store.get_session(sid)
-        if rec is None:
+        if rec is None or rec.aside_anchor_session_id:
             raise NotFoundError(f"Session not found: {sid}")
         return rec
 
@@ -540,6 +540,8 @@ class OrcaApp:
 
     def delete_session(self, sid: str, *, kill_tmux: bool = True) -> None:
         db_rec = self.store.get_session(sid)
+        if db_rec is not None and db_rec.aside_anchor_session_id:
+            raise NotFoundError(f"Session not found: {sid}")
         existed_live = (
             self.pty_manager.get(sid) is not None or self.chat_manager.get(sid) is not None
         )
@@ -572,6 +574,7 @@ class OrcaApp:
             "todos": todos,
             "activity": activity,
             "queue": queue,
+            "asides": self.chat_manager.asides.list_asides_serialized(sid),
         }
 
     def fork_session(

@@ -181,7 +181,7 @@ function extractFilePathFromTool(toolName, input, meta) {
   return "";
 }
 
-function summarizeToolCall(msg) {
+export function summarizeToolCall(msg) {
   const meta = msg.metadata || {};
   const input = meta.input && typeof meta.input === "object" ? meta.input : {};
   const toolName = String(meta.tool_name || meta.name || "Tool");
@@ -676,9 +676,14 @@ export function renderMessageItemHtml(
   }
 
   if (msg.role === "assistant" && msg.kind === "text") {
+    const asidesHtml =
+      state && typeof state.renderAsidesHtml === "function"
+        ? state.renderAsidesHtml(msg.id)
+        : "";
     return `
       <div class="chat-msg chat-msg-assistant${isIntermediate ? " is-intermediate" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-testid="chat-msg-assistant">
         <div class="md-prose" data-role="prose">${renderMarkdown(msg.content || "")}</div>
+        ${asidesHtml}
       </div>
     `;
   }

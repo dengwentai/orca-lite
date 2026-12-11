@@ -66,7 +66,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     pending_fork_resume_at TEXT NOT NULL DEFAULT '',
     pending_resume_at TEXT NOT NULL DEFAULT '',
     archived INTEGER NOT NULL DEFAULT 0,
-    parent_session_id TEXT NOT NULL DEFAULT ''
+    parent_session_id TEXT NOT NULL DEFAULT '',
+    aside_anchor_session_id TEXT NOT NULL DEFAULT '',
+    aside_anchor_message_id TEXT NOT NULL DEFAULT '',
+    aside_quote TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -118,6 +121,9 @@ _SESSION_V2_COLUMNS = (
     ("pending_resume_at", "TEXT NOT NULL DEFAULT ''"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
     ("parent_session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("aside_anchor_session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("aside_anchor_message_id", "TEXT NOT NULL DEFAULT ''"),
+    ("aside_quote", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _UPDATABLE_SESSION_FIELDS = frozenset(
@@ -194,6 +200,9 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         pending_resume_at=row["pending_resume_at"] or "",
         archived=bool(row["archived"]),
         parent_session_id=row["parent_session_id"] or "",
+        aside_anchor_session_id=row["aside_anchor_session_id"] or "",
+        aside_anchor_message_id=row["aside_anchor_message_id"] or "",
+        aside_quote=row["aside_quote"] or "",
     )
 
 
@@ -296,6 +305,9 @@ class Store:
             "WHERE permission_mode IS NULL OR permission_mode NOT IN ('full', 'read_only')"
         )
         self._conn.execute("DROP TABLE IF EXISTS diff_notes")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_aside_anchor ON sessions(aside_anchor_session_id)"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -478,8 +490,9 @@ class Store:
                     "env_overrides_json, created_at, mode, provider_session_id, model, "
                     "reasoning_effort, permission_mode, title_source, updated_at, resolved_model, "
                     "fork_parent_session_id, pending_fork_session_id, pending_fork_resume_at, "
-                    "pending_resume_at, archived, parent_session_id"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "pending_resume_at, archived, parent_session_id, "
+                    "aside_anchor_session_id, aside_anchor_message_id, aside_quote"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.id,
                         record.worktree_id,
@@ -504,6 +517,9 @@ class Store:
                         record.pending_resume_at,
                         1 if record.archived else 0,
                         record.parent_session_id,
+                        record.aside_anchor_session_id,
+                        record.aside_anchor_message_id,
+                        record.aside_quote,
                     ),
                 )
             return record
@@ -538,10 +554,21 @@ class Store:
 
     def list_sessions(self, worktree_id: Optional[str] = None) -> List[SessionRecord]:
         if worktree_id is None:
-            return self._fetch_all("SELECT * FROM sessions ORDER BY created_at ASC", (), _row_to_session)
+            return self._fetch_all(
+                "SELECT * FROM sessions WHERE aside_anchor_session_id = '' ORDER BY created_at ASC",
+                (),
+                _row_to_session,
+            )
         return self._fetch_all(
-            "SELECT * FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC",
+            "SELECT * FROM sessions WHERE worktree_id = ? AND aside_anchor_session_id = '' ORDER BY created_at ASC",
             (worktree_id,),
+            _row_to_session,
+        )
+
+    def list_asides(self, anchor_session_id: str) -> List[SessionRecord]:
+        return self._fetch_all(
+            "SELECT * FROM sessions WHERE aside_anchor_session_id = ? ORDER BY created_at ASC",
+            (anchor_session_id,),
             _row_to_session,
         )
 
@@ -549,7 +576,34 @@ class Store:
         return self._fetch_one("SELECT * FROM sessions WHERE id = ?", (session_id,), _row_to_session)
 
     def delete_session(self, session_id: str) -> bool:
-        return self._delete_by_id("sessions", session_id)
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM sessions WHERE aside_anchor_session_id = ?",
+                    (session_id,),
+                )
+                cur = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            return cur.rowcount > 0
+
+    def delete_orphaned_asides(self, anchor_session_id: str) -> List[str]:
+        with self._lock:
+            with self._conn:
+                rows = self._conn.execute(
+                    "SELECT id FROM sessions "
+                    "WHERE aside_anchor_session_id = ? "
+                    "AND aside_anchor_message_id NOT IN ("
+                    "SELECT id FROM chat_messages WHERE session_id = ?"
+                    ")",
+                    (anchor_session_id, anchor_session_id),
+                ).fetchall()
+                orphan_ids = [str(row["id"]) for row in rows]
+                if orphan_ids:
+                    placeholders = ",".join("?" for _ in orphan_ids)
+                    self._conn.execute(
+                        f"DELETE FROM sessions WHERE id IN ({placeholders})",
+                        orphan_ids,
+                    )
+            return orphan_ids
 
     def list_chat_messages(self, session_id: str) -> List[ChatMessage]:
         return self._fetch_all(

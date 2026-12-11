@@ -93,7 +93,9 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             claude_bin, "-p", "--input-format", "stream-json",
             "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         ]
-        if rec.permission_mode == PermissionMode.FULL.value:
+        if rec.aside_anchor_session_id:
+            argv.extend(["--tools", "Read,Glob,Grep", "--strict-mcp-config", "--dangerously-skip-permissions"])
+        elif rec.permission_mode == PermissionMode.FULL.value:
             argv.append("--dangerously-skip-permissions")
         else:
             argv.extend(["--permission-prompt-tool", "stdio", "--permission-mode", "plan"])
@@ -101,7 +103,7 @@ class ClaudeStreamAdapter(_BaseChatAdapter):
             argv.extend(["--model", rec.model])
         if rec.reasoning_effort:
             argv.extend(["--effort", rec.reasoning_effort])
-        if self._env_overrides.get("ORCA_LITE_URL"):
+        if not rec.aside_anchor_session_id and self._env_overrides.get("ORCA_LITE_URL"):
             argv.extend(["--append-system-prompt", build_orca_ctl_pointer()])
         if rec.pending_fork_session_id:
             argv.extend(["--resume", rec.pending_fork_session_id, "--fork-session"])

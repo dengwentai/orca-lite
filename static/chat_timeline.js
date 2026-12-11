@@ -195,6 +195,7 @@ export class ChatTimelineController {
       onHiddenMessage: (msg, childrenMap, depth) => this.setNestedHiddenIds(msg, childrenMap, true, depth),
       userCtx: this.getUserCardContext(),
       getSessionById: this.opts.getSessionById || null,
+      renderAsidesHtml: (msgId) => this.opts.renderMessageAsidesHtml?.(msgId) || "",
     };
   }
 
@@ -503,6 +504,16 @@ export class ChatTimelineController {
     if (!active || !this.timelineEl.contains(active)) {
       return null;
     }
+    const isAsideDraft = active.dataset?.testid === "chat-aside-draft-input";
+    const asideFollowupId = active.dataset?.asideFollowupInput || "";
+    if (isAsideDraft || asideFollowupId) {
+      return {
+        kind: isAsideDraft ? "aside-draft" : "aside-followup",
+        asideId: asideFollowupId,
+        selectionStart: typeof active.selectionStart === "number" ? active.selectionStart : null,
+        selectionEnd: typeof active.selectionEnd === "number" ? active.selectionEnd : null,
+      };
+    }
     const isFeedback = active.dataset?.role === "deny-feedback";
     const isQuestionOther = active.dataset?.action === "question-other-input";
     if (!isFeedback && !isQuestionOther) {
@@ -530,7 +541,11 @@ export class ChatTimelineController {
         ? CSS.escape(val)
         : String(val).replace(/["\\]/g, "\\$&");
     let selector = "";
-    if (focusState.kind === "deny-feedback") {
+    if (focusState.kind === "aside-draft") {
+      selector = '[data-testid="chat-aside-draft-input"]';
+    } else if (focusState.kind === "aside-followup") {
+      selector = `[data-aside-followup-input="${esc(focusState.asideId)}"]`;
+    } else if (focusState.kind === "deny-feedback") {
       selector = `[data-role="deny-feedback"][data-request-id="${esc(focusState.requestId)}"]`;
     } else if (focusState.kind === "question-other-input") {
       selector = `[data-action="question-other-input"][data-request-id="${esc(focusState.requestId)}"][data-question-key="${esc(focusState.questionKey)}"]`;

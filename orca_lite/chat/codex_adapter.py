@@ -85,7 +85,8 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         )
 
     def _permission_policy(self) -> Tuple[str, str]:
-        return _codex_permission_policy(self._session.record.permission_mode)
+        rec = self._session.record
+        return _codex_permission_policy(rec.permission_mode, is_aside=bool(rec.aside_anchor_session_id))
 
     def _build_thread_params(self) -> Dict[str, Any]:
         rec = self._session.record
@@ -93,11 +94,12 @@ class CodexAppServerAdapter(_BaseChatAdapter):
         base_params: Dict[str, Any] = {"cwd": rec.cwd, "approvalPolicy": approval_policy, "sandbox": sandbox}
         if rec.model:
             base_params["model"] = rec.model
-        ctl_cfg = _codex_orca_ctl_shell_config(self._env_overrides)
-        if ctl_cfg is not None:
-            base_params["developerInstructions"] = build_orca_ctl_pointer()
-            if ctl_cfg:
-                base_params["config"] = ctl_cfg
+        if not rec.aside_anchor_session_id:
+            ctl_cfg = _codex_orca_ctl_shell_config(self._env_overrides)
+            if ctl_cfg is not None:
+                base_params["developerInstructions"] = build_orca_ctl_pointer()
+                if ctl_cfg:
+                    base_params["config"] = ctl_cfg
         return base_params
 
     def _write_json(self, obj: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
@@ -861,6 +863,18 @@ class CodexAppServerAdapter(_BaseChatAdapter):
                 self._session.append_message(role="assistant", kind="error", content=str(err_msg), status="error")
 
     def _handle_server_request(self, rpc_id: Any, method: str, params: Dict[str, Any]) -> None:
+        if self._session.record.aside_anchor_session_id:
+            if method == "item/tool/requestUserInput" or "requestUserInput" in method:
+                result_obj: Dict[str, Any] = {"answers": {}}
+            elif "permissions" in method:
+                result_obj = {"permissions": {}, "scope": "turn"}
+            else:
+                result_obj = {"decision": "decline"}
+            try:
+                self._write_json({"jsonrpc": "2.0", "id": rpc_id, "result": result_obj})
+            except _AppServerUnavailableError:
+                pass
+            return
         req_id = f"rpc-{rpc_id}"
         if method == "item/tool/requestUserInput" or "requestUserInput" in method:
             questions = _normalize_questions(params.get("questions"))
@@ -944,11 +958,12 @@ def fork_codex_thread(
     model: str = "",
     last_turn_id: Optional[str] = None,
     env_overrides: Optional[Dict[str, str]] = None,
+    is_aside: bool = False,
 ) -> str:
     codex_bin = resolve_binary("codex")
     if not codex_bin:
         raise ValidationError("Executable not found on PATH: codex")
-    approval_policy, sandbox = _codex_permission_policy(permission_mode)
+    approval_policy, sandbox = _codex_permission_policy(permission_mode, is_aside=is_aside)
     fork_params: Dict[str, Any] = {
         "threadId": source_thread_id,
         "cwd": cwd,

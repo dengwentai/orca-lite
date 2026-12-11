@@ -79,7 +79,9 @@ def _compact_line(value: Any, limit: int = 100) -> str:
     return text
 
 
-def _codex_permission_policy(mode: str) -> Tuple[str, str]:
+def _codex_permission_policy(mode: str, *, is_aside: bool = False) -> Tuple[str, str]:
+    if is_aside:
+        return "never", "read-only"
     if mode == PermissionMode.READ_ONLY.value:
         return "on-request", "read-only"
     return "never", "danger-full-access"

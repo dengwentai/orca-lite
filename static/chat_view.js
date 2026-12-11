@@ -1,4 +1,5 @@
 import { api, buildWsUrl } from "./api.js";
+import { createAsideController } from "./chat_aside.js";
 import { renderTodoDockHtml } from "./chat_cards.js";
 import { ChatComposerController, PERMISSION_OPTIONS } from "./chat_composer.js";
 import { closeActiveImageLightbox, openImageLightbox } from "./chat_media.js";
@@ -126,10 +127,22 @@ class ChatPane {
       isBusy: () => this.isBusy(),
       isDisposed: () => this.disposed,
       getSessionById: callbacks.getSessionById || null,
+      renderMessageAsidesHtml: (msgId) => this.aside?.renderForMessage(msgId) || "",
       onSessionForked: callbacks.onSessionForked || null,
       onRewindApplied: (res, opts) => this.handleRewindApplied(res, opts),
       onSyncControls: () => this.composer.syncControls(),
       onToast: callbacks.onToast || null,
+    });
+
+    this.aside = createAsideController({
+      hostEl: this.hostEl,
+      timelineEl: this.timeline.timelineEl,
+      getSession: () => this.session,
+      getMessages: () => this.messages,
+      isTurnActive: () => this.isTurnActive(),
+      onRenderTimeline: (opts) => this.timeline.renderTimeline(opts),
+      onToast: callbacks.onToast || null,
+      onRenderMermaid: (el) => this.timeline.media.renderMermaidBlocks(el),
     });
 
     this.composer = new ChatComposerController({
@@ -218,6 +231,9 @@ class ChatPane {
     } else if (typeof nextSession.activity === "string") {
       this.activity = nextSession.activity.trim();
     }
+    if (this.isTurnActive() || this.session.status === "exited") {
+      this.aside.hideTrigger();
+    }
     if (this.isTurnActive()) {
       this.timeline.clearArmedRewind();
     }
@@ -243,6 +259,9 @@ class ChatPane {
       this.callbacks.onSessionUpdated?.(this.session);
     }
     if (Array.isArray(res.messages)) this.messages = res.messages.map((m) => ({ ...m }));
+    if (Array.isArray(res.asides)) {
+      this.aside.setSnapshotAsides(res.asides);
+    }
     if (res.todos !== undefined) {
       this.todos = Array.isArray(res.todos) ? res.todos : [];
       this.todosExplanation = "";
@@ -517,6 +536,9 @@ class ChatPane {
         return;
       }
       default:
+        if (await this.aside.handleAction(action, el, event)) {
+          return;
+        }
         await this.composer.handleAction(action, el, event);
         return;
     }
@@ -531,6 +553,9 @@ class ChatPane {
     });
 
     this.hostEl.addEventListener("input", (event) => {
+      if (this.aside.handleInput(event.target)) {
+        return;
+      }
       const otherInput = event.target.closest('[data-action="question-other-input"]');
       if (otherInput) {
         this.timeline.handleQuestionOtherInput(otherInput);
@@ -540,6 +565,10 @@ class ChatPane {
       if (feedbackInput) {
         this.timeline.handleFeedbackInput(feedbackInput);
       }
+    });
+
+    this.hostEl.addEventListener("keydown", (event) => {
+      this.aside.handleKeyDown(event);
     });
 
     this.hostEl.addEventListener("click", async (event) => {
@@ -619,6 +648,7 @@ class ChatPane {
         this.session = { ...this.session, ...event.session };
       }
       this.messages = Array.isArray(event.messages) ? event.messages.map((m) => ({ ...m })) : [];
+      this.aside.setSnapshotAsides(event.asides || []);
       this.timeline.applySnapshotApprovals(event.pending_approvals || []);
       this.contextUsage = normalizeContextUsage(event.context_usage);
       this.activity =
@@ -725,6 +755,10 @@ class ChatPane {
       return;
     }
 
+    if (this.aside.handleWsEvent(event)) {
+      return;
+    }
+
     if (event.type === "status") {
       this.session.status = event.status || "idle";
       this.session.exit_code = event.exit_code ?? null;
@@ -733,6 +767,9 @@ class ChatPane {
         if (this.timeline.pendingApprovals.size > 0) {
           this.timeline.clearPendingApprovals();
         }
+      }
+      if (this.isTurnActive() || this.session.status === "exited") {
+        this.aside.hideTrigger();
       }
       if (this.isTurnActive()) {
         this.timeline.clearArmedRewind();
@@ -765,6 +802,7 @@ class ChatPane {
   dispose() {
     this.disposed = true;
     closeActiveImageLightbox(this.sessionId);
+    this.aside?.dispose();
     this.timeline.dispose();
     this.composer.dispose();
     if (this.boundOutsideClick) {
