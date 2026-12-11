@@ -78,9 +78,8 @@ button.chat-sender-badge.is-clickable:focus-visible {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 20px 14px 36px;
-  container-type: inline-size;
-  container-name: chat-timeline;
 }
 
 .chat-timeline-inner {
@@ -89,12 +88,6 @@ button.chat-sender-badge.is-clickable:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 14px;
-}
-
-.chat-timeline-inner.has-asides {
-  --aside-col-width: clamp(190px, 34%, 310px);
-  --aside-col-gap: 16px;
-  max-width: 1120px;
 }
 
 .chat-turn {
