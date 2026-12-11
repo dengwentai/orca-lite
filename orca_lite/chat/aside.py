@@ -22,6 +22,7 @@ from ..models import (
 )
 from ..store import Store
 from .codex_adapter import fork_codex_thread
+from .common import _find_last_assistant_uuid, _is_steered_message
 
 if TYPE_CHECKING:
     from .session import ChatManager, ChatSession
@@ -274,11 +275,12 @@ class AsideManager:
                 raise ValidationError("Send at least one completed turn before creating an aside")
 
             all_msgs = self._store.list_chat_messages(parent_rec.id)
-            latest_asst = next(
+            anchor_msg = next(
                 (
                     m
-                    for m in reversed(all_msgs)
-                    if m.role == "assistant"
+                    for m in all_msgs
+                    if m.id == clean_msg_id
+                    and m.role == "assistant"
                     and m.kind == "text"
                     and m.status not in ("running", "streaming")
                     and not (m.metadata or {}).get("parent_tool_use_id")
@@ -286,16 +288,41 @@ class AsideManager:
                 ),
                 None,
             )
-            if latest_asst is None or latest_asst.id != clean_msg_id:
-                raise ValidationError("Asides can only be created on the latest completed assistant response")
+            if anchor_msg is None:
+                raise ValidationError("Side chat can only be created on a completed assistant response")
+
+            target_turn_msg = next(
+                (
+                    m
+                    for m in reversed(all_msgs)
+                    if m.seq < anchor_msg.seq and m.role == "user" and not _is_steered_message(m)
+                ),
+                None,
+            )
+            next_user_seq = next(
+                (
+                    m.seq
+                    for m in all_msgs
+                    if m.seq > anchor_msg.seq and m.role == "user" and not _is_steered_message(m)
+                ),
+                None,
+            )
+            is_last_turn = next_user_seq is None
+            included_msgs = all_msgs if is_last_turn else [m for m in all_msgs if m.seq < next_user_seq]
 
             aside_env = _strip_orca_ctl_env(parent_env)
             if parent_rec.agent_type == AgentType.CODEX.value:
+                last_turn_id: Optional[str] = None
+                if not is_last_turn and target_turn_msg is not None:
+                    raw_tid = str((target_turn_msg.metadata or {}).get("turn_id") or "").strip()
+                    if raw_tid:
+                        last_turn_id = raw_tid
                 new_provider_sid = fork_codex_thread(
                     cwd=parent_rec.cwd,
                     source_thread_id=source_sid,
                     permission_mode=PermissionMode.READ_ONLY.value,
                     model=parent_rec.model,
+                    last_turn_id=last_turn_id,
                     env_overrides=aside_env,
                     is_aside=True,
                 )
@@ -304,10 +331,23 @@ class AsideManager:
             else:
                 new_provider_sid = ""
                 pending_fork_sid = source_sid
-                pending_fork_resume_at = (
-                    parent_resume_at_uuid
-                    or (parent_rec.pending_fork_resume_at if not parent_rec.provider_session_id else "")
-                )
+                if not is_last_turn:
+                    anchor_uuid = str((anchor_msg.metadata or {}).get("provider_uuid") or "").strip()
+                    min_seq = target_turn_msg.seq if target_turn_msg is not None else 0
+                    fallback_resume = (
+                        parent_resume_at_uuid
+                        or (parent_rec.pending_fork_resume_at if not parent_rec.provider_session_id else "")
+                    )
+                    pending_fork_resume_at = (
+                        _find_last_assistant_uuid(included_msgs, min_seq=min_seq)
+                        or anchor_uuid
+                        or fallback_resume
+                    )
+                else:
+                    pending_fork_resume_at = (
+                        parent_resume_at_uuid
+                        or (parent_rec.pending_fork_resume_at if not parent_rec.provider_session_id else "")
+                    )
 
             now = utc_now_iso()
             aside_rec = replace(

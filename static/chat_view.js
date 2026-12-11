@@ -128,6 +128,7 @@ class ChatPane {
       isDisposed: () => this.disposed,
       getSessionById: callbacks.getSessionById || null,
       renderMessageAsidesHtml: (msgId) => this.aside?.renderForMessage(msgId) || "",
+      onAfterRenderTimeline: () => this.aside?.syncLayout(),
       onSessionForked: callbacks.onSessionForked || null,
       onRewindApplied: (res, opts) => this.handleRewindApplied(res, opts),
       onSyncControls: () => this.composer.syncControls(),

@@ -49,6 +49,7 @@ export class ChatTimelineController {
       getTheme: () => (typeof opts.getTheme === "function" ? opts.getTheme() : getDocumentTheme()),
       isDisposed: opts.isDisposed,
       onRendered: () => {
+        this.opts.onAfterRenderTimeline?.();
         if (this.pinnedToBottom) {
           this.scrollToBottom();
         }
@@ -86,6 +87,7 @@ export class ChatTimelineController {
   }
 
   onMount() {
+    this.opts.onAfterRenderTimeline?.();
     this.media.renderMermaidBlocks(this.timelineEl);
     if (this.pinnedToBottom) {
       this.scrollToBottom();
@@ -677,6 +679,7 @@ export class ChatTimelineController {
       foldEl.insertAdjacentHTML("beforeend", this.renderFoldBodyHtml(matchedSeg, foldInfo));
       this.media.renderMermaidBlocks(foldEl);
     }
+    this.opts.onAfterRenderTimeline?.();
     this.turnRail.render(this.lastTurns);
   }
 
@@ -978,6 +981,14 @@ export class ChatTimelineController {
     }
 
     this.timelineEl.innerHTML = `<div class="chat-timeline-inner">${parts.join("")}</div>`;
+    const innerEl = this.timelineEl.firstElementChild;
+    if (innerEl) {
+      innerEl.classList.toggle(
+        "has-asides",
+        Boolean(innerEl.querySelector(".chat-turn > .chat-msg-assistant.has-asides"))
+      );
+    }
+    this.opts.onAfterRenderTimeline?.();
     this.turnRail.render(turns);
     this.media.renderMermaidBlocks(this.timelineEl);
 
