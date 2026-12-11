@@ -24,7 +24,7 @@ Run structured Claude Code and Codex sessions side by side with Git worktrees, d
 
 ## Core capabilities
 
-- **Native Claude Code and Codex sessions**: Connects directly to Claude Code (`stream-json`) and Codex (`codex app-server` JSON-RPC 2.0, with `codex exec` fallback) without prompt wrapping. Supports streaming Markdown, KaTeX and Mermaid rendering, image attachments, interactive approvals, FIFO follow-up queueing and mid-turn steer, rewind, fork, local transcript import, and companion `tmux`/PTY shells.
+- **Native Claude Code and Codex sessions**: Connects directly to Claude Code (`stream-json`) and Codex (`codex app-server` JSON-RPC 2.0) without prompt wrapping. Supports streaming Markdown, KaTeX and Mermaid rendering, image attachments, interactive approvals, FIFO follow-up queueing and mid-turn steer, rewind, fork, local transcript import, and companion `tmux`/PTY shells.
 - **Multi-repo Git worktree IDE**: Organizes repositories, Git worktrees, and sessions in a three-pane workspace (`Single` / `Split 2` / `Grid 4`) with Diff / Stage / Commit review, syntax-highlighted code viewing and worktree editing, `@file` chat mentions, and read-only browsing for any host path (compact directory lists and image preview via chat links or the `Files` bar).
 - **Cross-session orchestration (`orca-ctl`)**: Chat sessions receive `orca-ctl` on `PATH` by default so agents can add repositories, dispatch parallel sessions into new or existing worktrees, inspect sibling status, and render cross-session jump cards.
 - **Dynamic discovery, zero hardcoded presets**: Probes installed `claude` and `codex` CLIs, local configs, and environment variables for models, reasoning effort, `/` commands, and `$` skills.

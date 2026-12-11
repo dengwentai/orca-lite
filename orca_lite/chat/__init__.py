@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from .claude_adapter import ClaudeStreamAdapter
 from .codex_adapter import CodexAppServerAdapter
-from .codex_exec import CodexExecAdapter
 from .common import derive_session_title
 from .discovery import (
     clear_cli_capability_cache,
@@ -18,7 +17,6 @@ __all__ = [
     "ChatSession",
     "ClaudeStreamAdapter",
     "CodexAppServerAdapter",
-    "CodexExecAdapter",
     "clear_cli_capability_cache",
     "derive_session_title",
     "discover_available_models",

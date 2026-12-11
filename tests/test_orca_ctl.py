@@ -9,7 +9,7 @@ import unittest
 from typing import List, Optional
 from unittest import mock
 
-from orca_lite.chat.codex_exec import CodexExecAdapter
+from orca_lite.chat.codex_adapter import CodexAppServerAdapter
 from orca_lite.chat.common import build_orca_ctl_pointer, orca_ctl_skill_path
 from orca_lite.store import Store
 
@@ -467,7 +467,7 @@ class TestOrcaCtl(ChatTestBase):
             self.request("DELETE", f"/api/sessions/{parent_sid}")
             self.request("DELETE", f"/api/repos/{repo2_id}")
 
-    def test_orca_ctl_adversarial_fixes_pty_isolation_symlink_path_codex_exec_and_validation(self) -> None:
+    def test_orca_ctl_adversarial_fixes_pty_isolation_symlink_path_codex_and_validation(self) -> None:
         env_out = self.tmp_dir / "pty_disabled_env.txt"
         st_pty, _, pty_body = self.request(
             "POST",
@@ -559,10 +559,10 @@ class TestOrcaCtl(ChatTestBase):
         try:
             cx_live = self.app.chat_manager.get(cx_sid)
             assert cx_live is not None
-            exec_adapter = CodexExecAdapter(cx_live, env_overrides=cx_live.adapter_env_overrides())
-            argv = exec_adapter._build_argv()
-            self.assertTrue(any(a.startswith("developer_instructions=") for a in argv))
-            self.assertTrue(any(a.startswith("shell_environment_policy.set.ORCA_LITE_URL=") for a in argv))
+            app_adapter = CodexAppServerAdapter(cx_live, env_overrides=cx_live.adapter_env_overrides())
+            params = app_adapter._build_thread_params()
+            self.assertIn("developerInstructions", params)
+            self.assertIn("shell_environment_policy.set.ORCA_LITE_URL", params.get("config", {}))
         finally:
             self.request("DELETE", f"/api/sessions/{cx_sid}")
 

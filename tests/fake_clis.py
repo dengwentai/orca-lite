@@ -456,34 +456,3 @@ def create_mock_codex_app_server(bin_dir: Path, log_file: Path) -> Path:
         log_file=log_file,
         extra_imports="time",
     )
-
-
-def create_mock_codex_exec_only(bin_dir: Path, log_file: Path) -> Path:
-    return write_codex_script(
-        bin_dir,
-        """
-        record({"argv": args})
-
-        if args and args[0] == "app-server":
-            sys.stderr.write("error: unrecognized subcommand 'app-server'\\n")
-            sys.exit(2)
-
-        if args and args[0] == "exec":
-            prompt = sys.stdin.read().strip()
-            is_resume = len(args) > 1 and args[1] == "resume"
-            tid = args[3] if is_resume and len(args) > 3 else "thr_exec_fallback_99"
-            for ev in (
-                {"type": "thread.started", "thread_id": tid},
-                {"type": "item.started", "item": {"id": "e1", "type": "agent_message", "text": ""}},
-                {"type": "item.completed", "item": {"id": "e1", "type": "agent_message", "text": "Exec fallback reply: " + prompt}},
-                {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 12}},
-            ):
-                emit(ev)
-            sys.exit(0)
-
-        sys.exit(1)
-        """,
-        version="codex-cli 0.140.0",
-        log_file=log_file,
-        app_server_help=False,
-    )
